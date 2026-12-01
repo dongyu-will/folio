@@ -1,0 +1,22 @@
+name: Windows MarginNote import
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-import.yml"
+      - "go.mod"
+      - "go.sum"
+      - "internal/notebook/**"
+
+permissions:
+  contents: read
+
+jobs:
+  import:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -count=1 -v -run '^TestImportMarginNotePaths$' ./internal/notebook

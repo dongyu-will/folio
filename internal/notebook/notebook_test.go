@@ -245,6 +245,47 @@ func createTestMarginDB(t *testing.T, path, topicID, topicTitle string, notes []
 	}
 }
 
+func TestImportMarginNotePaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	const filename = "讲义 #100%.marginnotes"
+	dbPath := filepath.Join(dir, filename)
+	createTestMarginDB(t, dbPath, "topic", "讲义", []fixtureNote{{id: "n1", body: "原文"}}, nil)
+
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	if err := zw.AddFS(os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pkgPath := filepath.Join(dir, "讲义 #100%.marginpkg")
+	if err := os.WriteFile(pkgPath, archive.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ name, path string }{
+		{"absolute", dbPath},
+		{"relative", filename},
+		{"package", pkgPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := NewStore(t.TempDir()).Import(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Library.Books) != 1 {
+				t.Fatalf("got %d books, want 1", len(result.Library.Books))
+			}
+			notes := result.Library.Books[0].Notes
+			if len(notes) != 1 || notes[0].Body != "原文" {
+				t.Fatalf("unexpected imported notes: %+v", notes)
+			}
+		})
+	}
+}
+
 func makePNG(t *testing.T, w, h int, seed byte) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
