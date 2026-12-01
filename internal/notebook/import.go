@@ -327,8 +327,20 @@ func readMarginNoteWithCtx(ctx context.Context, path, ink string, sink mediaSink
 }
 
 func loadMarginSQLite(parentCtx context.Context, dbPath string, dbSize int64, media *mediaImport, showText func([]sourceTopic, []rawSourceNote)) ([]sourceTopic, []rawSourceNote, *bookConfigIndex, error) {
-	uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath)}).String()
-	db, err := sql.Open("sqlite", uri+"?mode=ro&immutable=1&_pragma=trusted_schema(OFF)")
+	if !filepath.IsAbs(dbPath) {
+		var err error
+		dbPath, err = filepath.Abs(dbPath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	// Keep the drive letter in the URI path (file:///C:/...) on Windows.
+	uri := url.URL{
+		Scheme:   "file",
+		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(dbPath), "/"),
+		RawQuery: "mode=ro&immutable=1&_pragma=trusted_schema(OFF)",
+	}
+	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, nil, nil, err
 	}
