@@ -1,12 +1,13 @@
 # Folio
 
-基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的离线优先（Local-first）MarginNote 笔记阅读、PDF 批注与思维导图工作台，支持 Android 平板/手机与 macOS。
+基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的离线优先（Local-first）MarginNote 笔记阅读、PDF 批注与思维导图工作台，支持 Android 平板/手机、macOS 与 Windows。
 
 ## 下载安装
 
 前往 [GitHub Releases](https://github.com/dongyu-will/folio/releases) 下载最新版本：
 - **Android（手机 / 平板）**：下载 `arm64` APK 安装包直接安装。
-- **macOS（12.0+）**：下载 `.dmg` 镜像并拖入「应用程序」。
+- **macOS（12.0+，Apple Silicon）**：下载 `.dmg` 镜像并拖入「应用程序」。
+- **Windows（x64）**：下载文件名含 `setup` 的 `.exe` 安装程序。
 - **应用内自动更新**：应用启动后会自动节流检查新版本并提示，也可在「设置 → 关于 Folio」中手动检查与下载更新。
 
 ## 核心特性
@@ -22,7 +23,8 @@
 | 平台 | 实现方式与原生能力 |
 | --- | --- |
 | **Android（平板 / 手机）** | MyGo 原生 UI + Kotlin 插件（`PdfRenderer` 渲染、触控笔压感与防误触、Intent 打开/分享导入、应用内 APK 安装），PencilKit 手写由纯 Go 引擎光栅化 |
-| **macOS（12.0+）** | MyGo 原生应用（`.app` / `.dmg`），支持拖拽与文件关联导入，通过原生 `PDFKit` / `PencilKit` 渲染器与 `mygo.Updater` 检查更新 |
+| **macOS（12.0+，Apple Silicon）** | MyGo 原生应用（`.app` / `.dmg`），支持拖拽与文件关联导入，通过原生 `PDFKit` / `PencilKit` 渲染器与 `mygo.Updater` 检查更新 |
+| **Windows（x64）** | MyGo 应用；PDF 优先使用打包的 WinRT 辅助程序，未能使用时回退到可用的系统或命令行渲染器 |
 
 ## 快速开始
 
