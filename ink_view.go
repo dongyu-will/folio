@@ -722,7 +722,10 @@ func (a *workspace) inkButtonTip(p palette, size, height float32, icon *ui.SVG, 
 	fg := p.secondary
 	var activeAttr, hoverAttr s.Attr
 	if active {
-		activeAttr = s.Of(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder))
+		activeAttr = s.Of(
+			s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+			s.Checked(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
+		)
 		fg = p.accent
 	} else {
 		hoverAttr = s.Hover(s.Background(p.hover))
@@ -781,6 +784,7 @@ func (a *workspace) penOptions(p palette) {
 			ui.ButtonBase().Key(label).Style(
 				s.Width(swBtnW), s.Height(swBtnH),
 				s.Align(s.Center), s.Justify(s.Center),
+				s.Checked(s.Background(s.Color{})),
 				selectScalePoseAttr(func() bool { return selected }),
 			).Label(label).Selected(selected).OnClick(func() {
 				d.color = i
@@ -802,7 +806,10 @@ func (a *workspace) penOptions(p palette) {
 			var activeAttr, hoverAttr s.Attr
 			dotColor := p.quiet
 			if selected {
-				activeAttr = s.Of(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder))
+				activeAttr = s.Of(
+					s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+					s.Checked(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
+				)
 				dotColor = p.accent
 			} else {
 				hoverAttr = s.Hover(s.Background(p.hover))

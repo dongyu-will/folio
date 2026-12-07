@@ -3849,3 +3849,32 @@ func TestCleanupBatch1NoDuplicateWorkspaceControls(t *testing.T) {
 		t.Fatalf("unexpected static effects: %v", se)
 	}
 }
+
+func TestPDFDaemonRequestEncodesPageZero(t *testing.T) {
+	zero := 0
+	raw, err := json.Marshal(pdfDaemonRequest{
+		Path:    "a.pdf",
+		Page:    &zero,
+		MaxSide: 1000,
+		Output:  "out.png",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"page":0`) {
+		t.Fatalf("expected page 0 to be serialized explicitly, got %s", raw)
+	}
+
+	searchRaw, err := json.Marshal(pdfDaemonRequest{
+		Action:  "search",
+		Path:    "a.pdf",
+		Query:   "note",
+		MaxHits: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(searchRaw), `"page"`) {
+		t.Fatalf("expected search request with nil Page to omit page field, got %s", searchRaw)
+	}
+}

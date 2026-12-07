@@ -61,7 +61,7 @@ type pdfRenderResult struct {
 type pdfDaemonRequest struct {
 	Action  string `json:"action,omitempty"`
 	Path    string `json:"path"`
-	Page    int    `json:"page,omitempty"`
+	Page    *int   `json:"page,omitempty"`
 	MaxSide int    `json:"maxSide,omitempty"`
 	Output  string `json:"output,omitempty"`
 	Query   string `json:"query,omitempty"`
@@ -238,7 +238,7 @@ func (s *pdfDaemonSlot) request(ctx context.Context, renderer string, args []str
 func (s *pdfDaemonSlot) render(ctx context.Context, renderer, path string, page, maxSide int, output string, args ...string) (pdfRenderResult, error) {
 	res, err := s.request(ctx, renderer, args, pdfDaemonRequest{
 		Path:    path,
-		Page:    page,
+		Page:    &page,
 		MaxSide: maxSide,
 		Output:  output,
 	})

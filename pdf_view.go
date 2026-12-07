@@ -1539,6 +1539,7 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 				}),
 				s.Hover(s.Background(p.hover), s.BorderColor(p.border), s.TextColor(p.ink)),
 				s.Pressed(s.Background(p.pressed), s.BorderColor(p.border), s.TextColor(p.ink)),
+				s.Checked(s.Background(p.tint), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
 				pressPoseAttr(false),
 			).Label("目录").Selected(a.sigPDFTOC.Get).FocusRingColor(p.accent).
 				OnClick(func() { a.setPDFTOC(!a.pdfTOCOpen) })
@@ -1793,6 +1794,7 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 							}
 							return hoverPressSurfaceAttrs(p, false, p.canvas, p.rule, p.selectedBg, p.accent.Alpha(.45))
 						}),
+						s.Checked(s.Background(p.selectedBg), s.BorderColor(p.accent.Alpha(.45))),
 					).Selected(activeFn).OnClick(func() { a.jumpPDFSearchHit(h.idx) }).Children(func() {
 						ui.Textf("P.%d", h.page+1).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(p.accent), s.SingleLine(true), s.NoShrink(true))
 						ui.Text(h.snippet).Style(s.FontSize(11.5), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))

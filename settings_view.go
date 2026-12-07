@@ -176,7 +176,9 @@ func segmentsSized[T comparable](p palette, touch bool, options []segment[T], se
 			b := ui.ButtonBase().Key(opt.title).Style(
 				style.Height(btnH), style.Padding(0, padX, 0, padX), style.Radius(btnR),
 				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
-				style.TextColor(fg), hoverAttr, pressAttr, pressPoseAttr(false),
+				style.TextColor(fg), hoverAttr, pressAttr,
+				style.Checked(style.Background(style.Color{}), style.TextColor(p.ink)),
+				pressPoseAttr(false),
 			).Label(opt.title).Selected(active).OnClick(func() { change(opt.value) })
 			b.Children(func() {
 				if active {

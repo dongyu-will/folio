@@ -1306,6 +1306,9 @@ func (a *workspace) graph(p palette, width, height float32) {
 				// Initial open stays crisp & readable rather than shrinking huge maps to tiny dots.
 				a.scale = clamp(fitW, .64, 1)
 			}
+			if prevScale == 0 && a.scale > 0 {
+				c.Post(func() { a.notifyCanvas() })
+			}
 		}
 		if a.focusSelected && a.canvasReady {
 			focused := false
