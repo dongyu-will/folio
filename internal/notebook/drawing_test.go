@@ -31,9 +31,13 @@ func TestDrawingJournalReplayAndCheckpoint(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(current, legacy) {
 		t.Fatalf("legacy drawing: %+v, %v", current, err)
 	}
-	pdfRegion := PDFRegion{Document: "pdf", Page: 1, X: .2, Y: .3, W: .1, H: .2}
-	card := CanvasCard{ID: "excerpt", Excerpt: &pdfRegion}
-	next := Drawing{Cards: []CanvasCard{card}, Pages: current.Pages}
+	pageStroke := Stroke{Color: "#0a66ff", Points: []InkPoint{{X: 5, Y: 7, Pressure: .6}}}
+	next := Drawing{
+		Pages: map[string][]Stroke{
+			"pdf:1": current.Pages["pdf:1"],
+			"pdf:2": {pageStroke},
+		},
+	}
 	if err := store.SaveDrawingChange(id, current, next); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +46,7 @@ func TestDrawingJournalReplayAndCheckpoint(t *testing.T) {
 	}
 	reopen := NewStore(dir)
 	read, err := reopen.ReadDrawing(id)
-	if err != nil || len(read.Ink) != 0 || len(read.Cards) != 1 || !reflect.DeepEqual(read.Cards[0], card) || len(read.Pages["pdf:1"]) != 1 {
+	if err != nil || len(read.Ink) != 0 || len(read.Pages["pdf:1"]) != 1 || len(read.Pages["pdf:2"]) != 1 || !reflect.DeepEqual(read.Pages["pdf:2"][0], pageStroke) {
 		t.Fatalf("replay across a legacy snapshot: %+v, %v", read, err)
 	}
 	if rewrite, err := os.ReadFile(path); err != nil || string(rewrite) != string(oldJSON) {

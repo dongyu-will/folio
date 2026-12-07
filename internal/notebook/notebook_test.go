@@ -458,7 +458,7 @@ func TestConnectNotesCycleAndZipValidationAndMarkdown(t *testing.T) {
 	notes, roots := connectNotes([]sourceNote{
 		{Note: Note{ID: "a", Title: "Root A", Children: []string{"b"}}},
 		{Note: Note{ID: "b", Title: "Child B", Children: []string{"a"}}}, // cycle back to a
-		{Note: Note{ID: "c", Title: "Grouped C"}, parent: "a"},            // linked via parent fallback
+		{Note: Note{ID: "c", Title: "Grouped C"}, parent: "a"},           // linked via parent fallback
 		{Note: Note{ID: "x", Title: "Cycle X", Children: []string{"y"}}},
 		{Note: Note{ID: "y", Title: "Cycle Y", Children: []string{"x"}}},
 	}, []string{"a"})

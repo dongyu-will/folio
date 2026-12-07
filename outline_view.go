@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -79,6 +80,78 @@ func (a *workspace) setAllExpanded(expand bool) {
 	}
 }
 
+type outlineRowItem struct {
+	id        string
+	depth     int
+	expanded  bool
+	editing   bool
+	recite    bool
+	revealed  bool
+	kidCount  int
+	title     string
+	body      string
+	tagsSig   string
+	blocksSig string
+	colorSet  bool
+	colorVal  int
+	hasPage   bool
+	pageVal   int64
+	clip      string
+	hasDocs   bool
+	animate   bool
+}
+
+func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
+	raw := a.outlineItems()
+	animate := len(raw) <= animateThreshold
+	editing := a.editing()
+	hasDocs := len(a.tree.book.Documents) > 0
+	out := make([]outlineRowItem, 0, len(raw))
+	for _, it := range raw {
+		n := a.tree.notes[it.id]
+		var colorSet bool
+		var colorVal int
+		if n.Color != nil {
+			colorSet = true
+			colorVal = *n.Color
+		}
+		var hasPage bool
+		var pageVal int64
+		if n.Page != nil {
+			hasPage = true
+			pageVal = *n.Page
+		}
+		var bsig strings.Builder
+		for _, blk := range n.Blocks {
+			bsig.WriteString(blk.Image)
+			bsig.WriteByte(0)
+			bsig.WriteString(blk.Text)
+			bsig.WriteByte(1)
+		}
+		out = append(out, outlineRowItem{
+			id:        it.id,
+			depth:     it.depth,
+			expanded:  a.expanded != nil && a.expanded[it.id],
+			editing:   editing,
+			recite:    a.reciteMode,
+			revealed:  a.revealedNotes[it.id],
+			kidCount:  len(a.visibleKids(it.id)),
+			title:     noteTitle(n),
+			body:      n.Body,
+			tagsSig:   strings.Join(n.Tags, "\x00"),
+			blocksSig: bsig.String(),
+			colorSet:  colorSet,
+			colorVal:  colorVal,
+			hasPage:   hasPage,
+			pageVal:   pageVal,
+			clip:      n.Clip,
+			hasDocs:   hasDocs,
+			animate:   animate,
+		})
+	}
+	return out
+}
+
 func (a *workspace) outlineView(p palette, width, height float32) {
 	padX := float32(28)
 	if width < 520 {
@@ -86,31 +159,24 @@ func (a *workspace) outlineView(p palette, width, height float32) {
 	}
 	streamW := min(800, max(240, width-2*padX))
 
-	ui.ScrollView().Key("outline-scroll").Style(
-		s.Width(s.Fill), s.Height(s.Fill),
-		s.Background(p.canvas), s.Align(s.Center), s.Gap(10),
-		s.Padding(20, padX, 40),
-	).TrackScroll(a.outlineScroll).Children(func() {
-		ui.Dynamic(func() {
-			a.trackUI()
-			items := a.outlineItems()
-			ui.Row().Style(s.Width(streamW), s.NoShrink(true), s.Align(s.Center), s.Gap(8), s.Padding(0, 2, 6)).Children(func() {
-				badgePill(p, fmt.Sprintf("%d 条笔记", len(items)))
-				ui.Box().Style(s.Grow(1), s.MinWidth(0))
-				if a.hasExpandableBranches() {
-					collapsed := a.hasCollapsedBranches()
-					label := "全部收起"
-					if collapsed {
-						label = "全部展开"
-					}
-					pillButton(p, label, icLayers, false, a.editing(), func() {
-						a.setAllExpanded(collapsed)
-						a.notify()
-					})
-				}
-			})
+	itemsMemo := ui.NewMemoFunc(func() []outlineRowItem {
+		a.trackUI()
+		return a.outlineRowItems(60)
+	}, func(x, y []outlineRowItem) bool { return slices.Equal(x, y) })
+	selectedMemo := ui.NewMemo(func() string {
+		a.trackUI()
+		return a.selected
+	})
+	isSelected := ui.NewSelector(selectedMemo)
 
-			if len(items) == 0 {
+	ui.Column().Key("outline-scroll").Style(
+		s.Width(s.Fill), s.Height(s.Fill),
+		s.Background(p.canvas), s.Align(s.Center),
+		s.Padding(20, 0, 0, 0),
+	).Children(func() {
+		ui.Show(func() bool { return len(itemsMemo.Get()) == 0 }, func() {
+			ui.Dynamic(func() {
+				a.trackUI()
 				ui.Box().Style(s.Width(streamW), s.Padding(28), s.Radius(12), s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.rule), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 					if a.hasActiveFilter() {
 						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
@@ -124,17 +190,21 @@ func (a *workspace) outlineView(p palette, width, height float32) {
 						ui.Text("当前分组暂无笔记").Style(s.FontSize(13), s.TextColor(p.quiet))
 					}
 				})
-				return
-			}
-
-			for _, item := range items {
-				a.outlineCard(p, item, streamW, len(items) <= 60)
-			}
+			})
+		}, func() {
+			list := ui.List(itemsMemo, func(it outlineRowItem) string { return it.id }, func(it outlineRowItem, _ ui.ListRow) {
+				a.outlineCard(p, outlineItem{id: it.id, depth: it.depth}, streamW, it.animate, isSelected)
+			}).
+				EstimatedRowHeight(110).
+				Overscan(4).
+				RowStyle(s.Of(s.Align(s.Center), s.Padding(0, padX, 10, padX))).
+				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+			list.Key("outline-list").TrackScroll(a.outlineScroll)
 		})
 	})
 }
 
-func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, animateRow bool) {
+func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, animateRow bool, isSelected *ui.Selector[string]) {
 	n := a.tree.notes[item.id]
 	title := noteTitle(n)
 	rawTitle := strings.TrimSpace(n.Title)
@@ -143,7 +213,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 	ct := cardThemeFor(p, n)
 	kids := a.visibleKids(item.id)
 	hasKids := len(kids) > 0
-	selected := item.id == a.selected
+	selectedFn := func() bool { return isSelected.Is(item.id) }
 	indent := float32(min(item.depth, 4)) * 22
 	expanded := a.expanded != nil && a.expanded[item.id]
 	hasBody := bodyText != "" || len(imgs) > 0 || len(n.Tags) > 0
@@ -154,36 +224,42 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 	}
 	ui.Row().Key("orow-"+item.id).Style(s.Width(streamW), s.NoShrink(true), s.Padding(0, 0, 0, indent), s.Gap(8), s.Align(s.Stretch), rowAnim).Children(func() {
 		if item.depth > 0 {
-			railColor := ct.accent.Alpha(.45)
+			baseRail := ct.accent.Alpha(.45)
 			if !ct.tinted {
-				railColor = p.rule
+				baseRail = p.rule
 			}
-			if selected {
-				railColor = p.accent
-			}
-			ui.Box().Style(s.Width(2.5), s.Radius(1.5), s.Background(railColor), s.Margin(6, 0), s.NoShrink(true), trColorMicro)
+			ui.Box().Style(
+				s.Width(2.5), s.Radius(1.5),
+				s.Background(func() s.Color {
+					if selectedFn() {
+						return p.accent
+					}
+					return baseRail
+				}),
+				s.Margin(6, 0), s.NoShrink(true), trColorMicro,
+			)
 		}
 
-		border := ct.border
-		if selected {
-			border = p.accent
-		}
 		cardBg := ct.bodyBg
 		if !hasBody {
 			cardBg = ct.headerBg
 		}
 		cardW := max(180, streamW-indent-10)
-		cardShadow := s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: -1, Color: p.shadowSoft})
-		if selected {
-			cardShadow = s.Shadow(
-				s.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: .85, Color: p.accent},
-				s.BoxShadow{X: 0, Y: 3, Blur: 10, Spread: -2, Color: p.accent.Alpha(.18)},
-			)
-		}
+		idleShadow := s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: -1, Color: p.shadowSoft})
+		selShadow := s.Shadow(
+			s.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: .85, Color: p.accent},
+			s.BoxShadow{X: 0, Y: 3, Blur: 10, Spread: -2, Color: p.accent.Alpha(.18)},
+		)
 		ui.Column().Style(
 			s.Grow(1), s.MinWidth(0), s.Radius(12), s.Overflow(s.Clip),
-			s.Background(cardBg), s.BorderWidth(1.2), s.BorderColor(border),
-			cardShadow, trColorMicro,
+			s.Background(cardBg), s.BorderWidth(1.2),
+			s.Dynamic(func() s.Attr {
+				if selectedFn() {
+					return s.Of(s.BorderColor(p.accent), selShadow)
+				}
+				return s.Of(s.BorderColor(ct.border), idleShadow)
+			}),
+			trColorMicro,
 		).Children(func() {
 			// Header row with optional fold button on the left + clickable title area.
 			headerBg := ct.headerBg
@@ -222,9 +298,11 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 						a.openNote(item.id)
 						a.notify()
 					}).Children(func() {
-					titleColor := ct.headerInk
-					if selected {
-						titleColor = p.accent
+					titleColor := func() s.Color {
+						if selectedFn() {
+							return p.accent
+						}
+						return ct.headerInk
 					}
 					displayTitle := title
 					if rawTitle == "" && len(imgs) > 0 {
@@ -259,25 +337,6 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 				}
 				if hasKids {
 					badgePill(p, fmt.Sprintf("%d 项", len(kids)))
-				}
-				if !a.editing() {
-					selectAnd := func(fn func()) func() {
-						return func() {
-							a.selected = item.id
-							a.activeTrail = a.tree.trail(item.id)
-							fn()
-							a.notify()
-						}
-					}
-					actSz := float32(26)
-					if a.touchUI() {
-						actSz = 32
-					}
-					designToolbarButton(p, icEdit, "编辑笔记", actSz, false, a.busy, selectAnd(a.startEditNote))
-					designToolbarButton(p, icPlus, "新建子笔记", actSz, false, a.busy, selectAnd(a.startAddChild))
-					if item.id != "" {
-						iconButton(p, icSettingDelete, "删除笔记", false, a.busy, selectAnd(a.confirmDeleteNote))
-					}
 				}
 			})
 

@@ -492,7 +492,7 @@ func (c WebDAVConfig) syncImmutableFile(ctx context.Context, client *http.Client
 }
 
 func isEmptyDrawing(d Drawing) bool {
-	return len(d.Ink) == 0 && len(d.Pages) == 0 && len(d.Cards) == 0
+	return len(d.Ink) == 0 && len(d.Pages) == 0
 }
 
 func sha256Hex(data []byte) string {
@@ -606,7 +606,6 @@ func mergeDrawingsForSync(local, remote Drawing) Drawing {
 	out := Drawing{
 		Ink:   slices.Clone(local.Ink),
 		Pages: map[string][]Stroke{},
-		Cards: slices.Clone(local.Cards),
 	}
 	if len(remote.Ink) > len(out.Ink) {
 		out.Ink = slices.Clone(remote.Ink)
@@ -617,15 +616,6 @@ func mergeDrawingsForSync(local, remote Drawing) Drawing {
 	for k, rv := range remote.Pages {
 		if lv, ok := out.Pages[k]; !ok || len(rv) > len(lv) {
 			out.Pages[k] = slices.Clone(rv)
-		}
-	}
-	seenCards := make(map[string]bool, len(out.Cards))
-	for _, c := range out.Cards {
-		seenCards[c.ID] = true
-	}
-	for _, rc := range remote.Cards {
-		if !seenCards[rc.ID] {
-			out.Cards = append(out.Cards, rc)
 		}
 	}
 	return out

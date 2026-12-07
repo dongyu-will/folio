@@ -96,17 +96,26 @@ func TestWorkbenchCanvasGesturesAndSettings(t *testing.T) {
 }
 
 func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
-	app := &workspace{store: notebook.NewStore(t.TempDir())}
-	book := notebook.Book{ID: "book", Title: "函数", Documents: []notebook.Document{{ID: "doc", Title: "函数"}}}
-	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	store := notebook.NewStore(t.TempDir())
+	tmpPDF := filepath.Join(t.TempDir(), "函数.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+		t.Fatalf("write sample pdf: %v", err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatalf("import sample pdf: %v", err)
+	}
+	app := &workspace{store: store}
+	app.setLibrary(res.Library, res.BookID)
+	docID := app.tree.book.Documents[0].ID
 	const index = 2
 	app.setPDFPage(index)
 	pageImage := image.NewRGBA(image.Rect(0, 0, 450, 600))
-	draw.Draw(pageImage, pageImage.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	draw.Draw(pageImage, pageImage.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, draw.Src)
 	page := ui.NewBitmap(pageImage)
 	app.pdf.cache = map[pageRef]renderedPDFPage{
-		{"doc", index}:     {light: page, night: page, count: 12},
-		{"doc", index + 1}: {light: page, night: page, count: 12},
+		{docID, index}:     {light: page, night: page, raster: pageImage, count: 12},
+		{docID, index + 1}: {light: page, night: page, raster: pageImage, count: 12},
 	}
 	tester := ui.NewTester(app.view, 1280, 800)
 	tester.Frame()
@@ -130,7 +139,7 @@ func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
 	}
 	tester.UsePointer(ui.PointerPen, .55)
 	drag(sheet.X+50, sheet.Y+100, sheet.X+135, sheet.Y+150)
-	if len(app.drawing.data.Pages["doc:2"]) != 1 {
+	if len(app.drawing.data.Pages[docID+":2"]) != 1 {
 		t.Fatalf("PDF ink should belong to current page: %+v", app.drawing.data.Pages)
 	}
 	tester.UsePointer(ui.PointerMouse, 0)
@@ -139,24 +148,30 @@ func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
 	tester.FingerMove(ui.Point{X: sheet.X + 185, Y: sheet.Y + 210})
 	tester.FingerMove(ui.Point{X: sheet.X + 280, Y: sheet.Y + 260})
 	tester.FingerUp(ui.Point{X: sheet.X + 280, Y: sheet.Y + 260})
-	if len(app.drawing.data.Cards) != 1 || app.mode != pdfMode {
-		t.Fatalf("excerpt should stay in pdfMode without disrupting reading: cards=%+v mode=%d", app.drawing.data.Cards, app.mode)
+	if len(app.tree.book.Notes) != 1 || app.mode != pdfMode {
+		t.Fatalf("excerpt should create a real note while staying in pdfMode: notes=%+v mode=%d", app.tree.book.Notes, app.mode)
 	}
-	if !tester.HasText("已摘录到画布") || !tester.HasText("分屏查看") {
+	excerptNote := app.tree.book.Notes[0]
+	if !strings.HasPrefix(excerptNote.ID, "user-") || excerptNote.Page == nil || *excerptNote.Page != 3 || excerptNote.Clip == "" || len(excerptNote.HighlightRects) != 1 {
+		t.Fatalf("unexpected excerpt note metadata: %+v", excerptNote)
+	}
+	if store.MediaPath(excerptNote.Clip) == "" {
+		t.Fatalf("expected cropped clip PNG in media/, clip=%q", excerptNote.Clip)
+	}
+	if !tester.HasText("已摘录为笔记卡片") || !tester.HasText("分屏查看") {
 		t.Fatalf("expected action toast with 分屏查看, got texts=%v", tester.Texts())
 	}
 	click("分屏查看")
 	if app.mode != splitMode {
 		t.Fatalf("expected 分屏查看 action to enter splitMode, got %d", app.mode)
 	}
-	backlink := *app.drawing.data.Cards[0].Excerpt
 	click("下一页")
-	if app.pdf.page != index+1 || len(app.drawing.data.Pages["doc:3"]) != 0 {
+	if app.pdf.page != index+1 || len(app.drawing.data.Pages[docID+":3"]) != 0 {
 		t.Fatal("page navigation did not isolate annotations")
 	}
-	click("第 3 页 ↗")
-	if app.pdf.page != index || app.pdf.highlight == nil || *app.pdf.highlight != backlink {
-		t.Fatalf("backlink did not restore the exact source: page=%d region=%+v", app.pdf.page, app.pdf.highlight)
+	click("P.3 ↗")
+	if app.pdf.page != index || app.pdfHighlightNoteID != excerptNote.ID {
+		t.Fatalf("backlink did not restore source page and highlight note: page=%d hl=%q want=%q", app.pdf.page, app.pdfHighlightNoteID, excerptNote.ID)
 	}
 	grip, ok := tester.Find("拖动调整分屏宽度")
 	if !ok {
@@ -307,7 +322,7 @@ func TestMarkerOverlapAndPartialEraser(t *testing.T) {
 	}
 }
 
-func TestLassoCardPreservesVectorInk(t *testing.T) {
+func TestLassoRecolorAndDeleteInk(t *testing.T) {
 	app := &workspace{store: notebook.NewStore(t.TempDir())}
 	book := notebook.Book{ID: "book", Title: "数学"}
 	initial := notebook.Drawing{Ink: []inkStroke{{Width: 3, Points: []inkPoint{{X: -20, Y: 50}, {X: 130, Y: 50}}}}}
@@ -317,10 +332,17 @@ func TestLassoCardPreservesVectorInk(t *testing.T) {
 	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
 
 	app.selectInk([]inkPoint{{X: 30, Y: 35}, {X: 70, Y: 35}, {X: 70, Y: 65}, {X: 30, Y: 65}})
-	app.editLasso("card")
+	app.editLasso("color")
 	saved, err := app.store.ReadDrawing(book.ID)
-	if err != nil || len(saved.Ink) != 0 || len(saved.Cards) != 1 || len(saved.Cards[0].Ink) != 1 {
-		t.Fatalf("lasso did not transfer vector ink into a card: %+v, %v", saved, err)
+	if err != nil || len(saved.Ink) != 1 || saved.Ink[0].Color == "" {
+		t.Fatalf("lasso did not recolor selected stroke: %+v, %v", saved, err)
+	}
+
+	app.selectInk([]inkPoint{{X: 30, Y: 35}, {X: 70, Y: 35}, {X: 70, Y: 65}, {X: 30, Y: 65}})
+	app.editLasso("delete")
+	saved, err = app.store.ReadDrawing(book.ID)
+	if err != nil || len(saved.Ink) != 0 {
+		t.Fatalf("lasso did not delete selected stroke: %+v, %v", saved, err)
 	}
 }
 
@@ -403,7 +425,7 @@ func TestGraphLayoutModesAndMultiBranchExpansion(t *testing.T) {
 	tester.Key(0, ui.KeyEscape)
 
 	click("全部笔记")
-	click("设置")
+	click("视图样式：卡片树")
 	click("专题框架")
 	if app.settings.LayoutMode() != notebook.LayoutBoard {
 		t.Fatalf("expected board layout, got %q", app.settings.LayoutMode())
@@ -411,15 +433,13 @@ func TestGraphLayoutModesAndMultiBranchExpansion(t *testing.T) {
 	if _, sections, _ := app.mapLayout(); len(sections) != 2 {
 		t.Fatalf("expected 2 board framework sections, got %d", len(sections))
 	}
-	tester.Key(0, ui.KeyEscape)
 	click("定比点差法")
 	if _, sections, _ := app.mapLayout(); len(sections) != 2 {
 		t.Fatalf("clicking a card in board layout must not drop sibling sections, got %d", len(sections))
 	}
 
-	click("设置")
+	click("视图样式：专题框架")
 	click("大纲流")
-	tester.Key(0, ui.KeyEscape)
 	if app.settings.LayoutMode() != notebook.LayoutOutline {
 		t.Fatalf("expected outline layout, got %q", app.settings.LayoutMode())
 	}
@@ -432,10 +452,13 @@ func TestGraphLayoutModesAndMultiBranchExpansion(t *testing.T) {
 	}
 	tester.Key(0, ui.KeyEscape)
 
-	click("设置")
-	click("精简树")
+	click("视图样式：大纲流")
+	if tester.HasText("精简树") {
+		t.Fatal("layout switcher should no longer offer removed 精简树 option")
+	}
+	click("专题框架")
 	saved, err := app.store.ReadSettings()
-	if err != nil || saved.GraphLayout != notebook.LayoutCompact {
+	if err != nil || saved.GraphLayout != notebook.LayoutBoard {
 		t.Fatalf("graph layout did not persist: %+v, %v", saved, err)
 	}
 }
@@ -2788,7 +2811,7 @@ func TestWave2FriendlyErrorsLayoutScopeAndConditionalSettings(t *testing.T) {
 		t.Fatalf("expected friendly SHA-256 message, got %q", got)
 	}
 
-	// 2. Empty desktop workspace hides book management, stylus settings, and Outline canvas settings.
+	// 2. Empty desktop workspace hides book management, stylus settings, and removed low-value rows.
 	app := &workspace{store: notebook.NewStore(t.TempDir())}
 	tester := ui.NewTester(app.view, 1280, 800)
 	app.openPreferences()
@@ -2799,11 +2822,10 @@ func TestWave2FriendlyErrorsLayoutScopeAndConditionalSettings(t *testing.T) {
 	if tester.HasText("笔记本管理") {
 		t.Fatal("empty workspace should hide 笔记本管理 settings")
 	}
-	if err := tester.Click("大纲流"); err != nil {
-		t.Fatalf("switch to outline layout: %v", err)
-	}
-	if tester.HasText("画布默认缩放") || tester.HasText("画布点阵背景") {
-		t.Fatal("LayoutOutline should hide canvas zoom and grid settings")
+	for _, removed := range []string{"视图样式", "画布默认缩放", "画布点阵背景", "PDF 夜间智能反色", "键盘快捷键", "清理缓存", "导入与导出", "重命名当前笔记本"} {
+		if tester.HasText(removed) {
+			t.Fatalf("streamlined settings should not render %q", removed)
+		}
 	}
 
 	// 3. Toolbar layout switcher + unified scope across all layouts without silent mutation.
@@ -2843,15 +2865,9 @@ func TestWave2FriendlyErrorsLayoutScopeAndConditionalSettings(t *testing.T) {
 		t.Fatalf("selecting graph node must not overwrite scope, got %q", app.scope)
 	}
 
-	// Compact layout respects scope too, and toolbar layout switcher switches cleanly.
-	app.settings.GraphLayout = notebook.LayoutCompact
-	app.notifyAll()
-	nodes, _ := app.compactMapNodes()
-	if len(nodes) == 0 || nodes[0].id != "ch1" {
-		t.Fatalf("expected compactMapNodes root=ch1, got %+v", nodes)
-	}
+	// Toolbar layout switcher switches cleanly while preserving scope.
 	tester.Frame()
-	if err := tester.Click("视图样式：精简树"); err != nil {
+	if err := tester.Click("视图样式：卡片树"); err != nil {
 		t.Fatalf("open toolbar layout switcher: %v", err)
 	}
 	if err := tester.Click("大纲流"); err != nil {
@@ -3305,37 +3321,40 @@ func TestPhase1FiltersMetaEditingAndReciteReview(t *testing.T) {
 		t.Fatal("expected revealedMasks[g1:2:0] toggled true")
 	}
 
-	// 4. Flashcard review flow: open -> reveal -> 再记一遍 -> 已掌握 -> done.
+	// 4. Unified reciteMode masks mindmap cards in place and reveals on click (no separate 抽卡 modal).
 	app.page = browse
-	app.notify()
+	app.mode = canvasMode
+	app.settings.GraphLayout = notebook.LayoutCards
+	app.settings.SidebarCollapsed = true
+	app.revealedNotes = nil
+	app.notifyAll()
 	tester.Frame()
-	if err := tester.Click("抽卡"); err != nil {
-		t.Fatalf("open flashcard review: %v", err)
+	if tester.HasText("抽卡") {
+		t.Fatalf("toolbar should not render removed 抽卡 button; texts=%v", tester.Texts())
 	}
-	if !app.reviewOpen || len(app.reviewQueue) != 2 {
-		t.Fatalf("expected 2 review cards, open=%v queue=%v", app.reviewOpen, app.reviewQueue)
+	if !tester.HasText("点击揭晓内容") {
+		t.Fatalf("expected canvas card recite mask in reciteMode; texts=%v", tester.Texts())
 	}
-	tester.Key(0, ui.KeySpace)
-	if !app.reviewRevealed {
-		t.Fatal("expected Space to reveal answer")
+	if tester.HasText("折射定律 n1*sinθ1=n2*sinθ2") {
+		t.Fatalf("expected unrevealed canvas card body hidden in reciteMode; texts=%v", tester.Texts())
 	}
-	firstCard := app.reviewQueue[0]
-	if err := tester.Click("再记一遍"); err != nil {
-		t.Fatalf("click 再记一遍: %v", err)
+	if err := tester.Click("光学"); err != nil {
+		t.Fatalf("click masked canvas card 光学 to reveal: %v", err)
 	}
-	if app.reviewQueue[len(app.reviewQueue)-1] != firstCard || app.reviewRevealed {
-		t.Fatalf("expected 再记一遍 to move card to end and hide answer, queue=%v", app.reviewQueue)
+	if !app.revealedNotes["g2"] {
+		t.Fatal("expected clicking masked canvas card to set revealedNotes[g2]=true")
 	}
-	tester.Key(0, ui.KeySpace)
-	if err := tester.Click("已掌握"); err != nil {
-		t.Fatalf("click 已掌握 (1): %v", err)
+	if !tester.HasText("折射定律 n1*sinθ1=n2*sinθ2") {
+		t.Fatalf("expected canvas card body visible after reveal; texts=%v", tester.Texts())
 	}
-	tester.Key(0, ui.KeySpace)
-	if err := tester.Click("已掌握"); err != nil {
-		t.Fatalf("click 已掌握 (2): %v", err)
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
 	}
-	if !tester.HasText("本轮背诵已完成") {
-		t.Fatalf("expected review completion screen, texts=%v", tester.Texts())
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
 	}
 }
 
@@ -3430,5 +3449,403 @@ func TestPhase2PDFThumbsAndSearchInteraction(t *testing.T) {
 	}
 	if app.pdf.page != 3 || app.pdf.searchIndex != 1 {
 		t.Fatalf("expected jump to page 3 (hit 1), got page=%d idx=%d", app.pdf.page, app.pdf.searchIndex)
+	}
+}
+
+func TestBatch2TokenFieldTags(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{
+		ID:    "tok-book",
+		Title: "标签字段测试",
+		Roots: []string{"n1", "n2"},
+		Notes: []notebook.Note{
+			{ID: "n1", Title: "卡片一", Body: "正文一", Tags: []string{"重点"}},
+			{ID: "n2", Title: "卡片二", Body: "正文二", Tags: []string{"物理"}},
+		},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.openNote("n1")
+	app.startEditNote()
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	if app.editorDirty() {
+		t.Fatal("expected unmodified note editorDirty=false initially")
+	}
+
+	if err := tester.Click("标签"); err != nil {
+		t.Fatalf("focus TokenField: %v", err)
+	}
+	tester.Type("错题")
+	tester.Key(0, ui.KeyEnter)
+	if !app.editorDirty() {
+		t.Fatal("expected TokenField entry to mark editorDirty=true")
+	}
+	tags := parseTagsInput(app.draftTags)
+	if !slices.Contains(tags, "重点") || !slices.Contains(tags, "错题") {
+		t.Fatalf("expected [重点 错题] after TokenField Enter, got %q (%v)", app.draftTags, tags)
+	}
+	if tester.HasText("切换标签 物理") {
+		t.Fatal("editor should not render duplicate quick-toggle tag pills above TokenField")
+	}
+}
+
+func TestBatch2ScrubZoomAndPenWidth(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{
+		ID:    "scrub-book",
+		Title: "拖动调值测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "卡片一", Body: "正文一"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	if abs(app.scale-1.0) > 0.05 {
+		t.Fatalf("expected initial scale ~1.0, got %g", app.scale)
+	}
+
+	zoomBox, ok := tester.Find("重置为 100%")
+	if !ok {
+		t.Fatal("missing 重置为 100% button")
+	}
+	cx, cy := zoomBox.X+zoomBox.W/2, zoomBox.Y+zoomBox.H/2
+	tester.Press(ui.Point{X: cx, Y: cy}, 0)
+	tester.MoveTo(ui.Point{X: cx + 30, Y: cy})
+	tester.Release(ui.Point{X: cx + 30, Y: cy})
+	if app.scale <= 1.2 {
+		t.Fatalf("expected scrubbing right on 重置为 100%% to raise canvas scale > 1.2, got %g", app.scale)
+	}
+
+	// Clicking without dragging still resets zoom back to 100%.
+	if err := tester.Click("重置为 100%"); err != nil {
+		t.Fatalf("click 重置为 100%%: %v", err)
+	}
+	if abs(app.scale-1.0) > 0.01 {
+		t.Fatalf("expected click to reset scale to 1.0, got %g", app.scale)
+	}
+
+	// Pen options keep the 3 width presets without the duplicate scrub pill.
+	app.drawing.dockOpen = true
+	app.drawing.tool = penTool
+	app.drawing.toolPrefs = true
+	app.notifyInk()
+	tester.Frame()
+	if tester.HasText("笔触粗细") {
+		t.Fatal("penOptions should not render duplicate pen-width scrub pill")
+	}
+	if err := tester.Click("粗"); err != nil {
+		t.Fatalf("click 粗 pen width preset: %v", err)
+	}
+	if app.drawing.penWidth != 6 {
+		t.Fatalf("expected 粗 preset to set penWidth=6, got %g", app.drawing.penWidth)
+	}
+}
+
+func TestBatch2InlineBookRename(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	app := &workspace{store: store}
+	uiCh := make(chan func(), 8)
+	app.postUI = func(fn func()) { uiCh <- fn }
+
+	tmpPDF := filepath.Join(t.TempDir(), "原笔记本标题.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+		t.Fatalf("write sample pdf: %v", err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatalf("seed book via import: %v", err)
+	}
+	app.setLibrary(res.Library, res.BookID)
+	app.settings.SidebarCollapsed = true
+
+	origTitle := app.tree.book.Title
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	titleBox, ok := tester.Find(origTitle)
+	if !ok {
+		t.Fatalf("missing toolbar book title %q; texts=%v", origTitle, tester.Texts())
+	}
+	tester.ClickCount(ui.Point{X: titleBox.X + titleBox.W/2, Y: titleBox.Y + titleBox.H/2}, 2)
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Type("新笔记本标题")
+	tester.Key(0, ui.KeyEnter)
+
+	select {
+	case fn := <-uiCh:
+		fn()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for inline renameBook task")
+	}
+	tester.Frame()
+	if app.tree.book.Title != "新笔记本标题" {
+		t.Fatalf("expected renamed book title 新笔记本标题, got %q", app.tree.book.Title)
+	}
+}
+
+func TestBatch3VirtualizationAndReactiveGuards(t *testing.T) {
+	const totalNotes = 400
+	roots := make([]string, totalNotes)
+	notes := make([]notebook.Note, totalNotes)
+	for i := 0; i < totalNotes; i++ {
+		id := fmt.Sprintf("n%d", i)
+		roots[i] = id
+		notes[i] = notebook.Note{
+			ID:    id,
+			Title: fmt.Sprintf("大纲节点 %d", i),
+			Body:  fmt.Sprintf("正文内容 %d", i),
+		}
+	}
+	docID := "doc-virt"
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{
+		ID:        "virt-book",
+		Title:     "虚拟化性能测试",
+		Roots:     roots,
+		Notes:     notes,
+		Documents: []notebook.Document{{ID: docID, Title: "长文档", LastPage: 150}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.settings.GraphLayout = notebook.LayoutOutline
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// Both outline and sidebar virtualize: head row exists, tail row 399 is off-screen and not mounted.
+	if !tester.HasText("大纲节点 0") {
+		t.Fatal("expected head row 大纲节点 0 mounted")
+	}
+	if tester.HasText("大纲节点 399") {
+		t.Fatal("expected tail row 大纲节点 399 to stay virtualized off-screen")
+	}
+
+	// Selection change via ui.NewSelector stays O(1) instead of rebuilding 400 outline cards.
+	before := tester.Stats()
+	app.setNote("n1")
+	app.notify()
+	tester.Frame()
+	after := tester.Stats()
+	if made := after.Made - before.Made; made > 4 {
+		t.Fatalf("expected O(1) element budget on outline selection change across 400 notes, got made=%d", made)
+	}
+
+	// PDF search hits list removes 80-item cap and virtualizes 150 hits.
+	app.setMode(pdfMode)
+	app.pdf.searchOpen = true
+	hits := make([]pdfSearchHit, 150)
+	for i := range hits {
+		hits[i] = pdfSearchHit{Page: i, Snippet: fmt.Sprintf("第 %d 页命中摘要", i+1)}
+	}
+	app.applyPDFSearchResult(app.pdf.searchSeq, docID, hits, nil)
+	app.notifyAll()
+	tester.Frame()
+
+	if !tester.HasText("1/150") {
+		t.Fatalf("expected 1/150 search counter without 80-hit truncation, texts=%v", tester.Texts())
+	}
+	if tester.HasText("第 150 页命中摘要") {
+		t.Fatal("expected off-screen PDF search hit 150 to be virtualized")
+	}
+	if err := tester.Click("下一处"); err != nil {
+		t.Fatalf("click 下一处: %v", err)
+	}
+	if !tester.HasText("2/150") || app.pdf.searchIndex != 1 {
+		t.Fatalf("expected counter 2/150 and searchIndex=1, idx=%d texts=%v", app.pdf.searchIndex, tester.Texts())
+	}
+
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected reactive owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects reading no signals: %v", se)
+	}
+}
+
+func TestBatch4FixedShortcutsAndStreamlinedSettings(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:    "sc-book",
+		Title: "快捷键设置测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "节点一", Body: "节点正文"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// Default shortcuts work out of the box: Cmd+\ toggles sidebar, Cmd+Shift+R toggles recite, Cmd+, opens Settings, Cmd+F focuses search.
+	tester.Key(ui.Cmd, ui.KeyBackslash)
+	if !app.settings.SidebarCollapsed {
+		t.Fatal("expected default Cmd+\\ to collapse sidebar")
+	}
+	tester.Key(ui.Cmd, ui.KeyBackslash)
+	if app.settings.SidebarCollapsed {
+		t.Fatal("expected second Cmd+\\ to expand sidebar")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyR)
+	if !app.reciteMode {
+		t.Fatal("expected default Cmd+Shift+R to toggle recite mode")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyR)
+	tester.Key(ui.Cmd, ui.KeyF)
+	if !tester.HasText("搜索笔记") {
+		t.Fatal("expected search field visible after Cmd+F")
+	}
+
+	tester.Key(ui.Cmd, ui.KeyComma)
+	if !app.preferencesOpen {
+		t.Fatal("expected default Cmd+, to open Settings")
+	}
+	if tester.HasText("键盘快捷键") || tester.HasText("恢复默认快捷键") {
+		t.Fatalf("settings should not render removed shortcut customization; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEscape)
+	if app.preferencesOpen {
+		t.Fatal("expected Escape to close Settings")
+	}
+}
+
+func TestCleanupBatch1NoDuplicateWorkspaceControls(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:    "dup-book",
+		Title: "去重验证",
+		Roots: []string{"p1", "p2"},
+		Notes: []notebook.Note{
+			{ID: "p1", Title: "父节点", Body: "父正文", Clip: "dummy.png", Children: []string{"c1"}},
+			{ID: "c1", Title: "子节点", Body: "子正文"},
+			{ID: "p2", Title: "兄弟节点", Body: "兄弟正文"},
+		},
+		Documents: []notebook.Document{{ID: "doc1", Title: "参考文档"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.settings.GraphLayout = notebook.LayoutCards
+	app.setPDFDocument("doc1")
+	app.setMode(splitMode)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. Split mode with expanded sidebar renders only one "设置" entry (in sidebar).
+	countButtonsNamed := func(label string) int {
+		count := 0
+		for _, n := range tester.AccessAll() {
+			if n.Role == ui.RoleButton && n.Name == label {
+				count++
+			}
+		}
+		return count
+	}
+	countTextsExact := func(target string) int {
+		count := 0
+		for _, txt := range tester.Texts() {
+			if txt == target {
+				count++
+			}
+		}
+		return count
+	}
+	if n := countButtonsNamed("设置"); n != 1 {
+		t.Fatalf("expected exactly 1 设置 button when sidebar visible in split mode, got %d", n)
+	}
+	if n := countButtonsNamed("背诵"); n != 1 {
+		t.Fatalf("expected exactly 1 背诵 button in split mode (main toolbar only), got %d", n)
+	}
+	app.setMode(pdfMode)
+	tester.Frame()
+	if n := countButtonsNamed("背诵"); n != 1 {
+		t.Fatalf("expected exactly 1 背诵 button in pdfMode (main toolbar only), got %d", n)
+	}
+	app.setMode(splitMode)
+	tester.Frame()
+	app.toggleSidebar()
+	tester.Frame()
+	if n := countButtonsNamed("设置"); n != 1 {
+		t.Fatalf("expected exactly 1 设置 button when sidebar collapsed in split mode, got %d", n)
+	}
+	app.toggleSidebar()
+	tester.Frame()
+
+	// 2. Outline mode keeps a single note-count badge and hosts 全部收起/全部展开 in main toolbar.
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.mode = canvasMode
+	app.expanded["p1"] = true
+	app.notifyAll()
+	tester.Frame()
+
+	if n := countTextsExact("3 条笔记"); n != 1 {
+		t.Fatalf("expected single 3 条笔记 badge in outline mode, got %d; texts=%v", n, tester.Texts())
+	}
+	if !tester.HasText("全部收起") {
+		t.Fatalf("expected 全部收起 in main toolbar for outline mode; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("全部收起"); err != nil {
+		t.Fatalf("click 全部收起: %v", err)
+	}
+	if !tester.HasText("全部展开") {
+		t.Fatalf("expected 全部展开 after collapsing outline; texts=%v", tester.Texts())
+	}
+
+	// 3. Mindmap cardActionBar omits duplicate 折叠/展开 (act-fold).
+	app.settings.GraphLayout = notebook.LayoutCards
+	app.expanded["p1"] = true
+	app.selected = "p1"
+	app.activeTrail = []string{"p1"}
+	app.cardMenuOpen = true
+	app.notifyAll()
+	tester.Frame()
+	if !tester.HasText("详情") || !tester.HasText("编辑") || !tester.HasText("子笔记") {
+		t.Fatalf("expected cardActionBar primary actions, texts=%v", tester.Texts())
+	}
+	if tester.HasText("原图") || tester.HasText("查看大图") {
+		t.Fatalf("cardActionBar should not render duplicate 原图 action; texts=%v", tester.Texts())
+	}
+	if tester.HasText("折叠下级分支") || tester.HasText("展开下级分支") || countTextsExact("折叠") > 0 {
+		t.Fatalf("cardActionBar should not duplicate fold button; texts=%v", tester.Texts())
+	}
+
+	// 4. Outline cards omit inline 编辑笔记/新建子笔记/删除笔记 buttons; actions remain inside detail reader.
+	app.cardMenuOpen = false
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.notifyAll()
+	tester.Frame()
+	if tester.HasText("编辑笔记") || tester.HasText("新建子笔记") || tester.HasText("删除笔记") {
+		t.Fatalf("outlineCard should not render duplicate inline action buttons; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("子节点"); err != nil {
+		t.Fatalf("click outline card to open detail reader: %v", err)
+	}
+	if app.page != detail || !tester.HasText("编辑") || !tester.HasText("新建子笔记") || !tester.HasText("删除笔记") {
+		t.Fatalf("expected detail reader actions after clicking outline card; page=%v texts=%v", app.page, tester.Texts())
+	}
+	tester.Key(0, ui.KeyEscape)
+
+	// 5. Minimap auto-hides on small maps fitting <= 1.5x viewport and appears when zoomed past 1.5x viewport.
+	app.settings.GraphLayout = notebook.LayoutCards
+	app.notifyAll()
+	tester.Frame()
+	if tester.HasText("导航缩略图") {
+		t.Fatalf("minimap should auto-hide when small map fits within 1.5x viewport; texts=%v", tester.Texts())
+	}
+	app.zoomAt(3.0, app.canvasWidth/2, app.canvasHeight/2)
+	tester.Advance(500 * time.Millisecond)
+	tester.Frame()
+	if !tester.HasText("导航缩略图") {
+		t.Fatalf("minimap should appear when zoomed map exceeds 1.5x viewport; texts=%v", tester.Texts())
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
 	}
 }

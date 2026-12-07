@@ -13,15 +13,12 @@ const (
 	LayoutCards   = "cards"
 	LayoutBoard   = "board"
 	LayoutOutline = "outline"
-	LayoutCompact = "compact"
 )
 
 type Settings struct {
 	SidebarCollapsed    bool    `json:"sidebarCollapsed"`
 	Appearance          string  `json:"appearance,omitempty"`
-	GraphZoom           int     `json:"graphZoom,omitempty"`
 	GraphLayout         string  `json:"graphLayout,omitempty"`
-	HideGrid            bool    `json:"hideGrid,omitempty"`
 	PDFNight            bool    `json:"pdfNight"`
 	PenTapToSelect      bool    `json:"penTapToSelect,omitempty"`
 	LastUpdateCheckUnix int64   `json:"lastUpdateCheckUnix,omitempty"`
@@ -37,7 +34,7 @@ type Settings struct {
 
 func (s Settings) LayoutMode() string {
 	switch s.GraphLayout {
-	case LayoutBoard, LayoutOutline, LayoutCompact, LayoutCards:
+	case LayoutBoard, LayoutOutline, LayoutCards:
 		return s.GraphLayout
 	default:
 		return LayoutCards

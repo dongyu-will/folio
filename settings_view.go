@@ -75,7 +75,7 @@ func (a *workspace) refreshStorageBytes() {
 	}
 }
 
-func designToolbarButton(p palette, icon *ui.SVG, label string, size float32, framed, disabled bool, action func()) {
+func designToolbarButton(p palette, icon *ui.SVG, label string, size float32, framed, disabled bool, action func()) ui.Element {
 	var baseSurface style.Attr
 	fg := p.quiet
 	if framed {
@@ -99,6 +99,7 @@ func designToolbarButton(p palette, icon *ui.SVG, label string, size float32, fr
 	b.Children(func() {
 		ui.Icon(icon).Style(style.Width(15), style.Height(15))
 	})
+	return b
 }
 
 func (a *workspace) transferButton(p palette) {
@@ -138,10 +139,6 @@ func (a *workspace) transferButton(p palette) {
 type segment[T comparable] struct {
 	title string
 	value T
-}
-
-func segments[T comparable](p palette, options []segment[T], selected T, change func(T)) {
-	segmentsSized(p, false, options, selected, change)
 }
 
 func segmentsSized[T comparable](p palette, touch bool, options []segment[T], selected T, change func(T)) {
@@ -346,7 +343,7 @@ func (a *workspace) settingsCard(p palette, width, height float32) {
 		return
 	}
 	closeCard := func() {
-		a.renameOpen, a.preferencesOpen = false, false
+		a.preferencesOpen = false
 		a.notify()
 	}
 	ui.ButtonBase().Key("settings-scrim").Style(
@@ -414,75 +411,6 @@ func (a *workspace) displaySettings(p palette, compact bool) {
 				})
 			})
 		})
-		horizontalRule(p)
-		settingRow(p, compact, "视图样式", "选择笔记的浏览排布方式", func() {
-			ui.Dynamic(func() {
-				a.trackUI()
-				segmentsSized(p, touch, []segment[string]{
-					{"卡片树", notebook.LayoutCards},
-					{"专题框架", notebook.LayoutBoard},
-					{"大纲流", notebook.LayoutOutline},
-					{"精简树", notebook.LayoutCompact},
-				}, a.settings.LayoutMode(), func(value string) {
-					next := a.settings
-					next.GraphLayout = value
-					if a.saveSettings(next) {
-						a.canvasReady = false
-						a.focusSelected = true
-						a.cardMenuOpen = false
-						if a.outlineScroll != nil {
-							a.outlineScroll.ScrollTo(0, 0)
-						}
-					}
-					a.notifyAll()
-				})
-			})
-		})
-		ui.Show(func() bool {
-			a.trackUI()
-			return a.settings.LayoutMode() != notebook.LayoutOutline
-		}, func() {
-			ui.Column().Key("canvas-display-opts").Style(style.Width(style.Fill), trPanelSlideV).Children(func() {
-				horizontalRule(p)
-				settingRow(p, compact, "画布默认缩放", "打开笔记本时的初始视图比例", func() {
-					ui.Dynamic(func() {
-						a.trackUI()
-						segmentsSized(p, touch, []segment[int]{{"自适应", 0}, {"90%", 90}, {"100%", 100}, {"110%", 110}}, a.settings.GraphZoom, func(value int) {
-							next := a.settings
-							next.GraphZoom = value
-							if a.saveSettings(next) {
-								a.zoom(float32(value) / 100)
-							}
-							a.notifyAll()
-						})
-					})
-				})
-				horizontalRule(p)
-				settingRow(p, compact, "画布点阵背景", "在画布上显示参考点阵", func() {
-					settingSwitch(p, "画布点阵背景", func() bool {
-						a.trackUI()
-						return !a.settings.HideGrid
-					}, func() {
-						next := a.settings
-						next.HideGrid = !next.HideGrid
-						a.saveSettings(next)
-						a.notifyAll()
-					})
-				})
-			})
-		})
-		horizontalRule(p)
-		settingRow(p, compact, "PDF 夜间智能反色", "深色模式下自动反色 PDF 底纸，保留彩色批注", func() {
-			settingSwitch(p, "PDF 夜间智能反色", func() bool {
-				a.trackUI()
-				return a.settings.PDFNight
-			}, func() {
-				next := a.settings
-				next.PDFNight = !next.PDFNight
-				a.saveSettings(next)
-				a.notifyAll()
-			})
-		})
 	})
 }
 
@@ -516,23 +444,7 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 			if a.storageBytes > 0 {
 				usage += " · 已占用 " + formatByteSize(a.storageBytes)
 			}
-			canExport := a.bookID != "" && len(a.tree.book.Notes) > 0
-			settingRow(p, compact, "导入与导出", "导入 MarginNote 或 PDF；导出当前笔记本为带图 Markdown", func() {
-				ui.Row().Style(style.Gap(8), style.NoShrink(true)).Children(func() {
-					a.settingButton(p, "导入笔记或 PDF", icSettingImport, false, a.busy, func() {
-						a.chooseImport()
-						a.notify()
-					})
-					if canExport {
-						a.settingButton(p, "导出 Markdown", icSettingExport, false, a.busy, func() {
-							a.exportMarkdown()
-							a.notify()
-						})
-					}
-				})
-			})
-			horizontalRule(p)
-			settingRow(p, compact, "整库备份与恢复", "打包全部笔记本、手写批注、PDF 与设置；恢复将覆盖本地数据", func() {
+			settingRow(p, compact, "整库备份与恢复", usage+" · 打包全部笔记本、手写批注、PDF 与设置；恢复将覆盖本地数据", func() {
 				ui.Row().Style(style.Gap(8), style.NoShrink(true)).Children(func() {
 					a.settingButton(p, "导出整库备份", icSettingExport, false, a.busy, func() {
 						a.exportBackup()
@@ -542,13 +454,6 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 						a.restoreBackup()
 						a.notify()
 					})
-				})
-			})
-			horizontalRule(p)
-			settingRow(p, compact, "本地数据与缓存", usage+"（清理仅释放内存与临时文件）", func() {
-				a.settingButton(p, "清理缓存", nil, false, false, func() {
-					a.clearRenderCache()
-					a.notifyAll()
 				})
 			})
 		})
@@ -637,51 +542,6 @@ func (a *workspace) bookSettings(p palette, compact bool) {
 			}
 			return "未选择笔记本"
 		}
-		settingRowWithHint(p, compact, "重命名当前笔记本", func() {
-			var lhAttr style.Attr
-			if !compact {
-				lhAttr = style.LineHeight(1.4)
-			}
-			ui.Text(bookTitle).Style(style.FontSize(11.5), style.TextColor(p.quiet), lhAttr)
-		}, func() {
-			ui.Show(func() bool {
-				a.trackUI()
-				return a.renameOpen
-			}, func() {
-				ui.Row().Key("book-rename-edit").Style(style.Align(style.Center), style.Gap(6), style.Width(245), style.NoShrink(true), trCrossfade).Children(func() {
-					ui.TextInput(a.sigBookName).OnSubmit(func() {
-						a.renameBook()
-						a.notify()
-					}).Key("book-name").Style(style.Grow(1), style.MinWidth(0), style.Height(settingButtonHeight(a.touchUI()))).Label("笔记本名称")
-
-					a.settingPrimaryButton(p, "保存", nil, false, func() {
-						a.renameBook()
-						a.notify()
-					}).Disabled(func() bool {
-						a.trackUI()
-						return a.busy || strings.TrimSpace(a.sigBookName.Get()) == ""
-					})
-					a.settingButton(p, "取消", nil, false, false, func() {
-						a.renameOpen = false
-						a.notify()
-					}).Disabled(func() bool {
-						a.trackUI()
-						return a.busy
-					})
-				})
-			}, func() {
-				ui.Box().Key("book-rename-btn").Style(style.NoShrink(true), trCrossfade).Children(func() {
-					a.settingButton(p, "重命名", nil, false, false, func() {
-						a.renameOpen, a.bookName = true, a.tree.book.Title
-						a.notify()
-					}).Disabled(func() bool {
-						a.trackUI()
-						return a.busy || a.bookID == ""
-					})
-				})
-			})
-		})
-		horizontalRule(p)
 		settingRowWithHint(p, compact, "删除当前笔记本", func() {
 			var lhAttr style.Attr
 			if !compact {
@@ -700,8 +560,8 @@ func (a *workspace) bookSettings(p palette, compact bool) {
 	})
 }
 
-func (a *workspace) renameBook() {
-	bookID, title := a.bookID, a.bookName
+func (a *workspace) renameBook(title string) {
+	bookID := a.bookID
 	a.work(func() func() {
 		library, err := a.store.RenameBook(bookID, title)
 		return func() {
@@ -710,7 +570,6 @@ func (a *workspace) renameBook() {
 				return
 			}
 			a.setLibrary(library, bookID)
-			a.renameOpen = false
 			a.showMessage("已重命名笔记本", false)
 		}
 	})

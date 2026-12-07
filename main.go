@@ -116,6 +116,7 @@ func main() {
 		}
 		if !isMobilePlatform() {
 			winOpts.StateKey = "workspace"
+			winOpts.Vibrancy = mygo.VibrancySidebar
 		}
 		win := mygo.NewWindow(winOpts)
 		app.setWindow(win)

@@ -44,8 +44,6 @@ type workspace struct {
 	tree                 noteTree
 	settings             notebook.Settings
 	preferencesOpen      bool
-	renameOpen           bool
-	bookName             string
 	storageBytes         int64
 	webdavURL            string
 	webdavUser           string
@@ -78,11 +76,6 @@ type workspace struct {
 	reciteMode                     bool
 	revealedMasks                  map[string]bool
 	revealedNotes                  map[string]bool
-	reviewOpen                     bool
-	reviewQueue                    []string
-	reviewIndex                    int
-	reviewRevealed                 bool
-	reviewKnown                    map[string]bool
 	media                          mediaViewState
 	mediaDims                      map[string]image.Point
 	cardMenuOpen                   bool
@@ -92,28 +85,27 @@ type workspace struct {
 	cachedQueryReady bool
 	cachedHits       []string
 
-	readerScroll                                       *ui.ScrollState
-	outlineScroll                                      *ui.ScrollState
-	settingsScroll                                     *ui.ScrollState
+	readerScroll   *ui.ScrollState
+	outlineScroll  *ui.ScrollState
+	settingsScroll *ui.ScrollState
 
-	uiCtx            *ui.Context
-	rev              *ui.Signal[uint64]
-	canvasRev        *ui.Signal[uint64]
-	pdfRev           *ui.Signal[uint64]
-	inkRev           *ui.Signal[uint64]
-	sigBookChoice    *ui.Signal[string]
-	sigQuery         *ui.Signal[string]
-	sigFilterPopover *ui.Signal[bool]
-	sigDraftTitle    *ui.Signal[string]
-	sigDraftBody     *ui.Signal[string]
-	sigDraftTags     *ui.Signal[string]
-	sigPDFTOC        *ui.Signal[bool]
-	sigPDFJump       *ui.Signal[string]
-	sigPDFSearch     *ui.Signal[string]
-	sigWebDAVURL     *ui.Signal[string]
-	sigWebDAVUser    *ui.Signal[string]
-	sigWebDAVPass    *ui.Signal[string]
-	sigBookName      *ui.Signal[string]
+	uiCtx                                              *ui.Context
+	rev                                                *ui.Signal[uint64]
+	canvasRev                                          *ui.Signal[uint64]
+	pdfRev                                             *ui.Signal[uint64]
+	inkRev                                             *ui.Signal[uint64]
+	sigBookChoice                                      *ui.Signal[string]
+	sigQuery                                           *ui.Signal[string]
+	sigFilterPopover                                   *ui.Signal[bool]
+	sigDraftTitle                                      *ui.Signal[string]
+	sigDraftBody                                       *ui.Signal[string]
+	sigDraftTagList                                    *ui.Signal[[]string]
+	sigPDFTOC                                          *ui.Signal[bool]
+	sigPDFJump                                         *ui.Signal[string]
+	sigPDFSearch                                       *ui.Signal[string]
+	sigWebDAVURL                                       *ui.Signal[string]
+	sigWebDAVUser                                      *ui.Signal[string]
+	sigWebDAVPass                                      *ui.Signal[string]
 	expanded                                           map[string]bool
 	scale, panX, panY                                  float32
 	lastZoomX, lastZoomY                               float32
@@ -132,7 +124,6 @@ type workspace struct {
 	lastViewWide, lastViewSidebar                      bool
 	sidebarHiddenForSplit                              bool
 	forceTouchUI                                       bool
-	jumpToCard                                         string
 
 	pdfHighlightNoteID string
 	pdfTOCOpen         bool
@@ -182,8 +173,6 @@ type workspace struct {
 
 	camAnim         cameraSpring
 	pageDir         int8
-	reviewDir       int8
-	reviewStep      uint64
 	previewDir      int8
 	toastShakeRun   uint64
 	discardShakeRun uint64
@@ -800,8 +789,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		}
 		a.clearFilters()
 		a.reciteMode, a.revealedMasks, a.revealedNotes = false, nil, nil
-		a.reviewOpen, a.reviewQueue, a.reviewIndex, a.reviewRevealed, a.reviewKnown = false, nil, 0, false, nil
-		a.scope, a.query, a.scale = "", "", float32(a.settings.GraphZoom)/100
+		a.scope, a.query, a.scale = "", "", 0
 		a.page = browse
 		a.setNote(a.firstNote())
 		if a.store != nil && a.settings.LastBookID != book.ID && !slices.ContainsFunc(book.Notes, func(n notebook.Note) bool { return n.PendingMedia }) {
@@ -829,6 +817,38 @@ func (a *workspace) firstNote() string {
 		return a.scope
 	}
 	return a.tree.root
+}
+
+func (a *workspace) toggleReciteMode() {
+	a.reciteMode = !a.reciteMode
+	if !a.reciteMode {
+		a.revealedMasks = nil
+		a.revealedNotes = nil
+	}
+	hapticSelection()
+	a.notifyAll()
+}
+
+func (a *workspace) setMaskRevealed(key string, revealed bool) {
+	if a.revealedMasks == nil {
+		a.revealedMasks = make(map[string]bool)
+	}
+	if revealed {
+		a.revealedMasks[key] = true
+	} else {
+		delete(a.revealedMasks, key)
+	}
+}
+
+func (a *workspace) setNoteRevealed(id string, revealed bool) {
+	if a.revealedNotes == nil {
+		a.revealedNotes = make(map[string]bool)
+	}
+	if revealed {
+		a.revealedNotes[id] = true
+	} else {
+		delete(a.revealedNotes, id)
+	}
 }
 
 func (a *workspace) setNote(id string) {
@@ -1043,14 +1063,20 @@ func (a *workspace) ensureReactive() {
 	a.sigFilterPopover = bindBool(a.filterPopoverOpen, func() bool { return a.filterPopoverOpen }, func(v bool) { a.filterPopoverOpen = v })
 	a.sigDraftTitle = bindStr(a.draftTitle, func() string { return a.draftTitle }, func(v string) { a.draftTitle = v })
 	a.sigDraftBody = bindStr(a.draftBody, func() string { return a.draftBody }, func(v string) { a.draftBody = v })
-	a.sigDraftTags = bindStr(a.draftTags, func() string { return a.draftTags }, func(v string) { a.draftTags = v })
+	a.sigDraftTagList = ui.NewSignalFunc(parseTagsInput(a.draftTags), func(x, y []string) bool { return slices.Equal(x, y) })
+	ui.WatchFunc(a.sigDraftTagList.Get, func(tags, _ []string) {
+		joined := formatTagsInput(tags)
+		if a.draftTags != joined {
+			a.draftTags = joined
+			a.bumpRev()
+		}
+	}, func(x, y []string) bool { return slices.Equal(x, y) })
 	a.sigPDFTOC = bindBool(a.pdfTOCOpen, func() bool { return a.pdfTOCOpen }, func(v bool) { a.pdfTOCOpen = v })
 	a.sigPDFJump = bindStr(a.pdf.jumpPageText, func() string { return a.pdf.jumpPageText }, func(v string) { a.pdf.jumpPageText = v })
 	a.sigPDFSearch = bindStr(a.pdf.searchQuery, func() string { return a.pdf.searchQuery }, func(v string) { a.pdf.searchQuery = v })
 	a.sigWebDAVURL = bindStr(a.webdavURL, func() string { return a.webdavURL }, func(v string) { a.webdavURL = v })
 	a.sigWebDAVUser = bindStr(a.webdavUser, func() string { return a.webdavUser }, func(v string) { a.webdavUser = v })
 	a.sigWebDAVPass = bindStr(a.webdavPassword, func() string { return a.webdavPassword }, func(v string) { a.webdavPassword = v })
-	a.sigBookName = bindStr(a.bookName, func() string { return a.bookName }, func(v string) { a.bookName = v })
 }
 
 func (a *workspace) syncSignals() {
@@ -1072,14 +1098,18 @@ func (a *workspace) syncSignals() {
 	syncBool(a.sigFilterPopover, a.filterPopoverOpen)
 	syncStr(a.sigDraftTitle, a.draftTitle)
 	syncStr(a.sigDraftBody, a.draftBody)
-	syncStr(a.sigDraftTags, a.draftTags)
+	if a.sigDraftTagList != nil {
+		parsed := parseTagsInput(a.draftTags)
+		if !slices.Equal(a.sigDraftTagList.Peek(), parsed) {
+			a.sigDraftTagList.Set(parsed)
+		}
+	}
 	syncBool(a.sigPDFTOC, a.pdfTOCOpen)
 	syncStr(a.sigPDFJump, a.pdf.jumpPageText)
 	syncStr(a.sigPDFSearch, a.pdf.searchQuery)
 	syncStr(a.sigWebDAVURL, a.webdavURL)
 	syncStr(a.sigWebDAVUser, a.webdavUser)
 	syncStr(a.sigWebDAVPass, a.webdavPassword)
-	syncStr(a.sigBookName, a.bookName)
 }
 
 func (a *workspace) bumpRev() {
@@ -1763,7 +1793,6 @@ func (a *workspace) chooseImport() {
 		defer cleanupAndroidPickedFiles(first)
 		a.updateUI(func() {
 			a.preferencesOpen = false
-			a.renameOpen = false
 			a.showProgressAction(importingNotebookMessage, "取消", a.cancelImport)
 		})
 		return a.importPath(first)
@@ -2253,7 +2282,6 @@ func (a *workspace) restoreBackup() {
 			a.webdavURL = restoredSettings.WebDAVURL
 			a.webdavUser = restoredSettings.WebDAVUsername
 			a.preferencesOpen = false
-			a.renameOpen = false
 			targetID := restoredSettings.LastBookID
 			if targetID == "" && len(lib.Books) > 0 {
 				targetID = lib.Books[0].ID
@@ -2373,7 +2401,6 @@ func (a *workspace) confirmDeleteBook() {
 			}
 			a.drawingWrites.forget(bookID)
 			a.preferencesOpen = false
-			a.renameOpen = false
 			a.setLibrary(library, "")
 			a.showMessage("已删除笔记本「"+title+"」", false)
 		}

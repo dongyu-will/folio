@@ -11,7 +11,6 @@ import (
 	"github.com/dongyu-will/folio/internal/notebook"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/google/uuid"
 )
 
 type inkTool uint8
@@ -458,18 +457,12 @@ func (a *workspace) editLasso(action string) {
 	}
 	next := d.data
 	next.Ink = make([]inkStroke, 0, len(d.data.Ink))
-	var cardInk []inkStroke
-	var points []inkPoint
 	for i, stroke := range d.data.Ink {
 		if !slices.Contains(d.selected, i) {
 			next.Ink = append(next.Ink, stroke)
 			continue
 		}
-		switch action {
-		case "card":
-			cardInk = append(cardInk, stroke)
-			points = append(points, stroke.Points...)
-		case "color":
+		if action == "color" {
 			stroke.Color = penColors[d.color]
 			if stroke.Marker {
 				stroke.Color = markerColors[d.color]
@@ -477,15 +470,7 @@ func (a *workspace) editLasso(action string) {
 			next.Ink = append(next.Ink, stroke)
 		}
 	}
-	if action == "card" {
-		box := inkBounds(points)
-		card := notebook.CanvasCard{ID: uuid.NewString(), Title: "手写笔记", X: box.X - 14, Y: box.Y - 34,
-			W: max(120, box.W+28), H: max(64, box.H+48), Ink: cardInk}
-		next.Cards = append(slices.Clone(next.Cards), card)
-	}
-	if a.commitDrawing(next) && action == "card" {
-		hapticSuccess()
-	}
+	a.commitDrawing(next)
 }
 
 func (d *drawingState) drawInk(paint *ui.Painter, rect ui.Rect, p palette, key string, ox, oy, scale float32, layers *inkLayers) {
@@ -696,11 +681,11 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 					toolButton(excerptTool, icons[dockExcerpt], "框选摘录")
 				}
 				ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
-				a.inkButton(p, size, btnH, icons[dockUndo], "撤销手写", false, len(d.undo) == 0, func() {
+				a.inkButtonTip(p, size, btnH, icons[dockUndo], "撤销手写", tooltipWithShortcut(a.uiCtx, "撤销手写", ui.Cmd, ui.KeyZ), false, len(d.undo) == 0, func() {
 					a.stepDrawing(true)
 					a.notifyAll()
 				})
-				a.inkButton(p, size, btnH, icons[dockRedo], "重做手写", false, len(d.redo) == 0, func() {
+				a.inkButtonTip(p, size, btnH, icons[dockRedo], "重做手写", tooltipWithShortcut(a.uiCtx, "重做手写", ui.Cmd|ui.Shift, ui.KeyZ), false, len(d.redo) == 0, func() {
 					a.stepDrawing(false)
 					a.notifyAll()
 				})
@@ -730,6 +715,10 @@ func inkRetryPill(p palette, key, label string, onClick func()) {
 }
 
 func (a *workspace) inkButton(p palette, size, height float32, icon *ui.SVG, label string, active, disabled bool, action func()) {
+	a.inkButtonTip(p, size, height, icon, label, label, active, disabled, action)
+}
+
+func (a *workspace) inkButtonTip(p palette, size, height float32, icon *ui.SVG, label, tip string, active, disabled bool, action func()) {
 	fg := p.secondary
 	var activeAttr, hoverAttr s.Attr
 	if active {
@@ -746,7 +735,7 @@ func (a *workspace) inkButton(p palette, size, height float32, icon *ui.SVG, lab
 		s.Width(size), s.Height(height),
 		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true), s.Radius(8),
 		activeAttr, hoverAttr, pressPoseAttr(disabled),
-	).Label(label).Tooltip(label).FocusRingColor(p.accent).Selected(active).Disabled(disabled).OnClick(action).Children(func() {
+	).Label(label).Tooltip(tip).FocusRingColor(p.accent).Selected(active).Disabled(disabled).OnClick(action).Children(func() {
 		ui.Icon(icon).Style(s.Width(icSize), s.Height(icSize), s.TextColor(fg))
 	})
 }

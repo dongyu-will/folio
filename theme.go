@@ -153,7 +153,6 @@ var (
 	icChevronDown   = svgIcon(`<path d="m6.5 9.5 5.5 5.5 5.5-5.5"/>`)
 	icChevronLeft   = svgIcon(`<path d="m14.5 6.5-5.5 5.5 5.5 5.5"/>`)
 	icChevronRight  = svgIcon(`<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>`)
-	icTrash         = svgIcon(`<path d="M3.5 6h17"/><path d="M8.5 6V4.2A1.2 1.2 0 0 1 9.7 3h4.6a1.2 1.2 0 0 1 1.2 1.2V6"/><path d="M6.5 6l.9 13.3A1.7 1.7 0 0 0 9.1 21h5.8a1.7 1.7 0 0 0 1.7-1.7L17.5 6"/>`)
 	icPlus          = svgIcon(`<path d="M12 5v14M5 12h14"/>`)
 	icMinus         = svgIcon(`<path d="M5 12h14"/>`)
 	icEdit          = svgIcon(`<path d="M12 20h8.5"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>`)

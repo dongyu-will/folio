@@ -24,28 +24,9 @@ type Stroke struct {
 	Marker bool `json:",omitempty"`
 }
 
-// PDFRegion uses coordinates relative to the original page, in the range 0 to 1.
-type PDFRegion struct {
-	Document string
-	Page     int
-	X, Y     float32
-	W, H     float32
-}
-
-type CanvasCard struct {
-	ID      string
-	Title   string
-	X, Y    float32
-	W, H    float32
-	Anchor  string     `json:",omitempty"`
-	Ink     []Stroke   `json:",omitempty"`
-	Excerpt *PDFRegion `json:",omitempty"`
-}
-
 type Drawing struct {
 	Ink   []Stroke            `json:"ink,omitempty"`
 	Pages map[string][]Stroke `json:"pages,omitempty"`
-	Cards []CanvasCard        `json:"cards,omitempty"`
 }
 
 func (s *Store) canvasPath(bookID string) string {
@@ -80,7 +61,6 @@ type sliceChange[T any] struct {
 type drawingChange struct {
 	Ink   *sliceChange[Stroke]            `json:"ink,omitempty"`
 	Pages map[string]*sliceChange[Stroke] `json:"pages,omitempty"`
-	Cards *sliceChange[CanvasCard]        `json:"cards,omitempty"`
 }
 
 func changeSlice[T any](before, after []T, equal func(T, T) bool) *sliceChange[T] {
@@ -119,20 +99,9 @@ func sameStroke(a, b Stroke) bool {
 	return len(a.Points) == 0 || &a.Points[0] == &b.Points[0] || slices.Equal(a.Points, b.Points)
 }
 
-func sameCard(a, b CanvasCard) bool {
-	if a.ID != b.ID || a.Title != b.Title || a.X != b.X || a.Y != b.Y || a.W != b.W || a.H != b.H || a.Anchor != b.Anchor {
-		return false
-	}
-	if a.Excerpt != b.Excerpt && (a.Excerpt == nil || b.Excerpt == nil || *a.Excerpt != *b.Excerpt) {
-		return false
-	}
-	return changeSlice(a.Ink, b.Ink, sameStroke) == nil
-}
-
 func diffDrawing(before, after Drawing) drawingChange {
 	change := drawingChange{
-		Ink:   changeSlice(before.Ink, after.Ink, sameStroke),
-		Cards: changeSlice(before.Cards, after.Cards, sameCard),
+		Ink: changeSlice(before.Ink, after.Ink, sameStroke),
 	}
 	addPage := func(key string, old, next []Stroke) {
 		if patch := changeSlice(old, next, sameStroke); patch != nil {
@@ -156,9 +125,6 @@ func diffDrawing(before, after Drawing) drawingChange {
 func (c drawingChange) apply(d *Drawing) error {
 	var err error
 	if d.Ink, err = c.Ink.apply(d.Ink); err != nil {
-		return err
-	}
-	if d.Cards, err = c.Cards.apply(d.Cards); err != nil {
 		return err
 	}
 	for key, change := range c.Pages {
@@ -236,7 +202,7 @@ func (s *Store) readDrawing(path string) (Drawing, error) {
 // The caller keeps the before and after snapshots immutable during the call.
 func (s *Store) SaveDrawingChange(bookID string, before, after Drawing) error {
 	change := diffDrawing(before, after)
-	if change.Ink == nil && change.Pages == nil && change.Cards == nil {
+	if change.Ink == nil && change.Pages == nil {
 		return nil
 	}
 	data, err := json.Marshal(change)

@@ -46,11 +46,6 @@ type mapNodeKey struct {
 }
 
 const (
-	nodeWidth         = 172
-	rootWidth         = 156
-	columnGap         = 52
-	rowStep           = 58
-	nodeH             = 44
 	mapInset          = 32
 	cardHeadingMinW   = 148
 	cardHeadingMaxW   = 244
@@ -532,15 +527,10 @@ func (a *workspace) mapNodes(_ float32) ([]mapNode, int) {
 }
 
 func (a *workspace) mapLayout() ([]mapNode, []boardSection, int) {
-	switch a.settings.LayoutMode() {
-	case notebook.LayoutCompact:
-		nodes, picked := a.compactMapNodes()
-		return nodes, nil, picked
-	case notebook.LayoutBoard:
+	if a.settings.LayoutMode() == notebook.LayoutBoard {
 		return a.boardMapNodes()
-	default:
-		return a.cardMapNodes()
 	}
+	return a.cardMapNodes()
 }
 
 func (a *workspace) scopedTrail(rootID string) []string {
@@ -552,53 +542,6 @@ func (a *workspace) scopedTrail(rootID string) []string {
 		return []string{rootID}
 	}
 	return trail
-}
-
-func (a *workspace) compactMapNodes() ([]mapNode, int) {
-	rootID := a.activeRootID()
-	trail := a.scopedTrail(rootID)
-	nodes := []mapNode{{id: rootID, w: rootWidth, h: nodeH, y: 0, parent: -1, active: a.selected == rootID || len(trail) == 1}}
-	parent, picked := 0, 0
-	for depth := 0; depth < len(trail); depth++ {
-		children := a.tree.kids[nodes[parent].id]
-		shown := make([]string, 0, len(children))
-		for _, id := range children {
-			if slices.Contains(trail[:depth+1], id) {
-				continue
-			}
-			n := a.tree.notes[id]
-			if n.Title != "" || hasNoteContent(n) || len(a.tree.kids[id]) > 0 || id == a.selected {
-				shown = append(shown, id)
-			}
-		}
-		nextID := ""
-		if depth+1 < len(trail) {
-			nextID = trail[depth+1]
-		}
-		anchor := float32(len(shown)-1) / 2
-		if len(shown) > 12 && nextID != "" {
-			anchor = clamp(float32(slices.Index(shown, nextID)), 0, float32(len(shown)-1))
-		}
-		start := nodes[parent].y - anchor*rowStep
-		x := nodes[parent].x + nodes[parent].w + columnGap
-		next := -1
-		for row, id := range shown {
-			active := id == nextID
-			nodes = append(nodes, mapNode{
-				id: id, x: x, y: start + float32(row)*rowStep, w: nodeWidth, h: nodeH,
-				parent: parent, depth: depth + 1, active: active, hasKids: len(a.tree.kids[id]) > 0,
-			})
-			if active {
-				next = len(nodes) - 1
-				picked = next
-			}
-		}
-		if next < 0 {
-			break
-		}
-		parent = next
-	}
-	return nodes, picked
 }
 
 type cardChildBlock struct {
@@ -1343,7 +1286,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 	recompute := func() {
 		layoutMode := a.settings.LayoutMode()
 		nodes, sections, picked := a.mapLayout()
-		world := a.withInkAndCardBounds(layoutBounds(nodes, sections))
+		world := a.withInkBounds(layoutBounds(nodes, sections))
 		firstOpen := !a.canvasReady || a.camAnim.at.IsZero()
 		prevScale, prevPanX, prevPanY := a.scale, a.panX, a.panY
 		if !firstOpen {
@@ -1410,16 +1353,6 @@ func (a *workspace) graph(p palette, width, height float32) {
 				a.panY = mapInset - world.Y*a.scale
 			}
 			a.recenter, a.canvasReady = false, true
-		}
-		if a.jumpToCard != "" {
-			for _, card := range a.drawing.data.Cards {
-				if card.ID == a.jumpToCard {
-					a.panX = width/2 - (card.X+card.W/2)*a.scale
-					a.panY = height/2 - (card.Y+card.H/2)*a.scale
-					break
-				}
-			}
-			a.jumpToCard = ""
 		}
 
 		now := c.Now()
@@ -1548,14 +1481,11 @@ func (a *workspace) graph(p palette, width, height float32) {
 		})
 
 		viewport.Draw(func(paint *ui.Painter, rect ui.Rect) {
-			if !a.settings.HideGrid {
-				drawGrid(paint, rect, p, st.x, st.y, st.scale)
-			}
+			drawGrid(paint, rect, p, st.x, st.y, st.scale)
 			if len(st.sections) > 0 {
 				drawBoardSections(paint, rect, p, st.sections, a.selected, st.x, st.y, st.scale)
 			}
 			drawMapEdges(paint, rect, p, st.nodes, st.sections, st.x, st.y, st.scale)
-			drawExcerptLinks(paint, rect, p, st.nodes, a.drawing.data.Cards, st.x, st.y, st.scale)
 			a.canvasPenZone(rect, rect.X+st.x, rect.Y+st.y, st.scale)
 		}).DrawOver(func(paint *ui.Painter, rect ui.Rect) {
 			// Paint canvas ink and lasso selection ABOVE all cards so users can annotate directly on cards.
@@ -1573,7 +1503,6 @@ func (a *workspace) graph(p palette, width, height float32) {
 				uiRev      uint64
 				scale      float32
 				layoutMode string
-				cardCount  int
 				quantX     int
 				quantY     int
 			}
@@ -1591,7 +1520,6 @@ func (a *workspace) graph(p palette, width, height float32) {
 					uiRev:      uiRev,
 					scale:      st.scale,
 					layoutMode: st.layoutMode,
-					cardCount:  len(a.drawing.data.Cards),
 					quantX:     prevQuantX,
 					quantY:     prevQuantY,
 				}
@@ -1728,28 +1656,11 @@ func (a *workspace) graph(p palette, width, height float32) {
 						selected := node.id == a.selected && slices.Equal(path, trail)
 						nodeKey := fmt.Sprintf("gnode-%d-%d-%s", i, node.parent, node.id)
 						nodeID, nodePath := node.id, path
-						if layoutMode == notebook.LayoutCompact {
-							a.graphNode(p, nodeKey, node, box, scale, selected,
-								func() { a.selectGraphNode(nodeID, nodePath) },
-								func() (float32, float32) {
-									return st.x + node.x*st.scale, st.y + (node.y-node.h/2)*st.scale
-								})
-						} else {
-							a.richGraphNode(p, nodeKey, node, box, scale, selected,
-								func() { a.selectGraphNode(nodeID, nodePath) },
-								func() (float32, float32) {
-									return st.x + node.x*st.scale, st.y + (node.y-node.h/2)*st.scale
-								})
-						}
-					}
-					for _, card := range a.drawing.data.Cards {
-						card := card
-						box := ui.Rect{X: bx + card.X*scale, Y: by + card.Y*scale, W: card.W * scale, H: card.H * scale}
-						if onScreenMargin(box) {
-							a.canvasCard(p, card, box, scale, func() (float32, float32) {
-								return st.x + card.X*st.scale, st.y + card.Y*st.scale
+						a.richGraphNode(p, nodeKey, node, box, scale, selected,
+							func() { a.selectGraphNode(nodeID, nodePath) },
+							func() (float32, float32) {
+								return st.x + node.x*st.scale, st.y + (node.y-node.h/2)*st.scale
 							})
-						}
 					}
 				})
 			})
@@ -1815,27 +1726,12 @@ func (a *workspace) graph(p palette, width, height float32) {
 
 func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, height float32) {
 	n := a.tree.notes[node.id]
-	imgs := noteCardImages(n)
 	touch := a.touchUI()
 	barH, btnH, btnPadX, fontSize, icSize := float32(34), float32(26), float32(7), float32(11.5), float32(12.5)
 	estW := float32(256)
 	if touch {
 		barH, btnH, btnPadX, fontSize, icSize = 42, 34, 10, 12.5, 14
 		estW = 304
-	}
-	if len(imgs) > 0 {
-		if touch {
-			estW += 62
-		} else {
-			estW += 52
-		}
-	}
-	if node.hasKids && node.depth > 0 {
-		if touch {
-			estW += 64
-		} else {
-			estW += 54
-		}
 	}
 	barX := clamp(box.X+(box.W-estW)/2, 12, max(12, width-estW-12))
 	barY := box.Y - (barH + 8)
@@ -1853,7 +1749,7 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 		),
 		trFloatingBar,
 	).Children(func() {
-		actionBtn := func(key, textLabel, a11yLabel string, icon *ui.SVG, rotateExpanded, danger, disabled bool, onClick func()) {
+		actionBtn := func(key, textLabel, a11yLabel string, icon *ui.SVG, danger, disabled bool, onClick func()) {
 			attr, fg, icFg := actionPillButtonAttrs(p, p.ink, danger, disabled)
 			ui.ButtonBase().Key(key).Style(
 				style.Height(btnH), style.Padding(0, btnPadX, 0, btnPadX), style.Gap(4), style.Radius(6),
@@ -1861,11 +1757,7 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 				attr,
 			).Label(a11yLabel).Tooltip(a11yLabel).Disabled(disabled).OnClick(onClick).Children(func() {
 				if icon != nil {
-					var rotAttr style.Attr
-					if key == "act-fold" {
-						rotAttr = chevronPoseAttr(func() bool { return rotateExpanded })
-					}
-					ui.Icon(icon).Style(style.Width(icSize), style.Height(icSize), style.TextColor(icFg), style.NoShrink(true), rotAttr)
+					ui.Icon(icon).Style(style.Width(icSize), style.Height(icSize), style.TextColor(icFg), style.NoShrink(true))
 				}
 				if textLabel != "" {
 					ui.Text(textLabel).Style(style.FontSize(fontSize), style.FontWeight(550), style.TextColor(fg), style.SingleLine(true))
@@ -1873,39 +1765,22 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 			})
 		}
 
-		actionBtn("act-detail", "详情", "查看笔记详情", icBook, false, false, false, func() {
+		actionBtn("act-detail", "详情", "查看笔记详情", icBook, false, false, func() {
 			a.cardMenuOpen = false
 			a.page = detail
 			a.notify()
 		})
-		actionBtn("act-edit", "编辑", "编辑笔记", icEdit, false, false, a.busy, func() {
+		actionBtn("act-edit", "编辑", "编辑笔记", icEdit, false, a.busy, func() {
 			a.startEditNote()
 			a.notify()
 		})
-		actionBtn("act-child", "子笔记", "新建子笔记", icPlus, false, false, a.busy, func() {
+		actionBtn("act-child", "子笔记", "新建子笔记", icPlus, false, a.busy, func() {
 			a.startAddChild()
 			a.notify()
 		})
-		if len(imgs) > 0 {
-			actionBtn("act-img", "原图", "查看大图", icPage, false, false, false, func() {
-				a.preview = imgs[0]
-				a.notify()
-			})
-		}
-		if node.hasKids && node.depth > 0 && a.settings.LayoutMode() != notebook.LayoutCompact {
-			foldLabel := "折叠"
-			foldTooltip := "折叠下级分支"
-			if !node.expanded {
-				foldLabel = "展开"
-				foldTooltip = "展开下级分支"
-			}
-			actionBtn("act-fold", foldLabel, foldTooltip, icChevronRight, node.expanded, false, false, func() {
-				a.toggleBranch(node.id)
-			})
-		}
 		if n.ID != "" {
 			ui.Box().Style(style.Width(1), style.Height(14), style.Background(p.rule), style.Margin(0, 2))
-			actionBtn("act-del", "", "删除笔记", icTrash, false, true, a.busy, func() {
+			actionBtn("act-del", "", "删除笔记", icSettingDelete, true, a.busy, func() {
 				a.confirmDeleteNote()
 				a.notify()
 			})
@@ -2272,27 +2147,6 @@ func drawMapEdges(paint *ui.Painter, rect ui.Rect, p palette, nodes []mapNode, s
 	}
 }
 
-func drawExcerptLinks(paint *ui.Painter, rect ui.Rect, p palette, nodes []mapNode, cards []notebook.CanvasCard, ox, oy, scale float32) {
-	for _, card := range cards {
-		if card.Excerpt == nil || card.Anchor == "" {
-			continue
-		}
-		i := slices.IndexFunc(nodes, func(n mapNode) bool { return n.id == card.Anchor && n.active })
-		if i < 0 {
-			i = slices.IndexFunc(nodes, func(n mapNode) bool { return n.id == card.Anchor })
-		}
-		if i < 0 {
-			continue
-		}
-		n := nodes[i]
-		sx, ex := rect.X+ox+(n.x+n.w)*scale, rect.X+ox+card.X*scale
-		sy, ey := rect.Y+oy+n.y*scale, rect.Y+oy+(card.Y+card.H/2)*scale
-		mid := (sx + ex) / 2
-		edge := (&ui.Path{}).MoveTo(sx, sy).CubeTo(mid, sy, mid, ey, ex, ey)
-		paint.StrokePath(edge, max(1, 1.5*scale), p.accent)
-	}
-}
-
 func onScreen(b ui.Rect, width, height float32) bool {
 	return b.X+b.W >= 0 && b.Y+b.H >= 0 && b.X <= width && b.Y <= height
 }
@@ -2320,60 +2174,6 @@ func layoutBounds(nodes []mapNode, sections []boardSection) ui.Rect {
 	return ui.Rect{X: left, Y: top, W: right - left, H: bottom - top}
 }
 
-func (a *workspace) graphNode(p palette, key string, node mapNode, box ui.Rect, scale float32, selected bool, click func(), getOrigin func() (float32, float32)) {
-	n := a.tree.notes[node.id]
-	title := noteTitle(n)
-	ct := cardThemeFor(p, n)
-	bg, border, fg := p.elevated, p.border, p.ink
-	if ct.tinted {
-		bg, border = ct.bodyBg, ct.border
-	}
-	if node.active || selected {
-		bg, border, fg = p.tint, p.tintBorder, p.accent
-	}
-	if selected {
-		border = p.accent
-	}
-	var hoverAttr style.Attr
-	if !selected && !node.active {
-		hoverAttr = style.Hover(style.Background(p.hover))
-	}
-	item := ui.ButtonBase().Key(key).Style(
-		style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
-		style.Overflow(style.Clip), style.Padding(0, 10*scale, 0, 0), style.Radius(9*scale), style.Align(style.Center), style.Gap(6*scale),
-		style.Background(bg), style.BorderWidth(max(.75, 1.1*scale)), style.BorderColor(border),
-		style.Shadow(style.BoxShadow{X: 0, Y: 1 * scale, Blur: 3 * scale, Spread: 0, Color: p.shadowSoft}),
-		hoverAttr,
-		trColorMicro,
-	).IgnoreInput(func() bool {
-		a.trackInk()
-		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
-	}).
-		Label(title).Disabled(a.editing()).FocusRingColor(p.accent).
-		OnClick(func() {
-			if a.drawing.strokeConsumed {
-				a.drawing.strokeConsumed = false
-				return
-			}
-			click()
-		})
-	a.attachCardOverlayHandlers(item, getOrigin, true)
-	item.Children(func() {
-		stripColor := ct.accent
-		if !ct.tinted {
-			stripColor = p.rule
-			if node.active || selected {
-				stripColor = p.accent
-			}
-		}
-		ui.Box().Style(style.Width(max(1.5, 4*scale)), style.Height(style.Fill), style.Background(stripColor), style.NoShrink(true))
-		ui.Text(title).Style(style.FontSize(max(3.5, 12.5*scale)), style.FontWeight(550), style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
-		if count := len(a.tree.kids[node.id]); node.parent >= 0 && count > 0 && scale >= .5 {
-			ui.Text(fmt.Sprint(count)).Style(style.FontSize(10*scale), style.TextColor(p.quiet), style.NoShrink(true))
-		}
-	})
-}
-
 func (a *workspace) richGraphNode(p palette, key string, node mapNode, box ui.Rect, scale float32, selected bool, click func(), getOrigin func() (float32, float32)) {
 	n := a.tree.notes[node.id]
 	title := noteTitle(n)
@@ -2383,6 +2183,7 @@ func (a *workspace) richGraphNode(p palette, key string, node mapNode, box ui.Re
 	count := len(a.visibleKids(node.id))
 	hasPage := n.Page != nil && *n.Page > 0
 	showFold := node.hasKids && node.depth > 0 && scale >= .48
+	masked := !node.isHeading && a.reciteMode && !a.revealedNotes[node.id] && (bodyText != "" || noteHasImage(n))
 
 	border := ct.border
 	borderW := max(.75, 1.2*scale)
@@ -2446,6 +2247,12 @@ func (a *workspace) richGraphNode(p palette, key string, node mapNode, box ui.Re
 			OnClick(func() {
 				if a.drawing.strokeConsumed {
 					a.drawing.strokeConsumed = false
+					return
+				}
+				if masked {
+					a.setNoteRevealed(node.id, true)
+					hapticLight()
+					a.notify()
 					return
 				}
 				click()
@@ -2545,6 +2352,22 @@ func (a *workspace) richGraphNode(p palette, key string, node mapNode, box ui.Re
 
 			padX := 11 * scale
 			padY := 9 * scale
+			if masked {
+				ui.Box().Key("crec-"+node.id).Style(
+					style.Width(style.Fill), style.Grow(1), style.MinHeight(0),
+					style.Align(style.Center), style.Justify(style.Center),
+					style.Padding(padY, padX), style.Background(p.tint.Alpha(.7)),
+					trCrossfadePress,
+				).Children(func() {
+					if scale >= .24 {
+						ui.Text("点击揭晓内容").Style(
+							style.FontSize(max(3.2, 12*scale)), style.FontWeight(600),
+							style.TextColor(p.accent), style.SingleLine(true),
+						)
+					}
+				})
+				return
+			}
 			innerW := max(16, box.W-2*padX)
 			ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Padding(padY, padX), style.Gap(7*scale)).Children(func() {
 				imgIdx := 0
@@ -2671,7 +2494,7 @@ func (a *workspace) richGraphNode(p palette, key string, node mapNode, box ui.Re
 	})
 }
 
-func (a *workspace) withInkAndCardBounds(world ui.Rect) ui.Rect {
+func (a *workspace) withInkBounds(world ui.Rect) ui.Rect {
 	ink := &a.drawing.canvas.bounds
 	ink.update(a.drawing.data.Ink)
 	hasWorld := world.W > 0 || world.H > 0
@@ -2685,9 +2508,6 @@ func (a *workspace) withInkAndCardBounds(world ui.Rect) ui.Rect {
 			return
 		}
 		world = unionRect(world, r)
-	}
-	for _, card := range a.drawing.data.Cards {
-		extend(ui.Rect{X: card.X, Y: card.Y, W: card.W, H: card.H})
 	}
 	if len(ink.boxes) > 0 {
 		extend(ink.extent)
@@ -2707,7 +2527,7 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 		}
 		cam = ui.Rect{X: -camX / camScale, Y: -camY / camScale, W: width / camScale, H: height / camScale}
 		extent = unionRect(extent, cam)
-		extent = a.withInkAndCardBounds(extent)
+		extent = a.withInkBounds(extent)
 		k = min((miniW-2*inset)/max(1, extent.W), (miniH-2*inset)/max(1, extent.H))
 		x0, y0 = (miniW-extent.W*k)/2, (miniH-extent.H*k)/2
 		return
@@ -2724,9 +2544,17 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 	}
 
 	ui.Show(func() bool {
+		a.trackCanvas()
 		a.trackInk()
 		a.trackUI()
-		return !((width < 520 && a.drawing.dockOpen) || (width < 380 && a.mode == splitMode))
+		if (width < 520 && a.drawing.dockOpen) || (width < 380 && a.mode == splitMode) {
+			return false
+		}
+		_, _, world, _, _, camScale := getState()
+		if camScale <= 0 {
+			camScale = 1
+		}
+		return world.W*camScale > width*1.5 || world.H*camScale > height*1.5
 	}, func() {
 		var miniEl ui.Element
 		button := ui.ButtonBase().Key("minimap").Ref(&miniEl).Style(
@@ -2806,9 +2634,6 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 				}
 				draw(ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}, col, 1.5)
 			}
-			for _, card := range a.drawing.data.Cards {
-				draw(ui.Rect{X: card.X, Y: card.Y, W: card.W, H: card.H}, p.accent.Alpha(.55), 1.5)
-			}
 			for _, bounds := range ink.boxes {
 				draw(bounds, p.quiet.Alpha(.4), 1.5)
 			}
@@ -2828,9 +2653,9 @@ func rectPath(b ui.Rect) *ui.Path {
 func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height float32) {
 	b := inkBounds(a.drawing.lasso)
 	touch := a.touchUI()
-	barH, btnH, btnPadX, fontSize, menuW := float32(30), float32(24), float32(4), float32(11.5), float32(190)
+	barH, btnH, btnPadX, fontSize, menuW := float32(30), float32(24), float32(6), float32(11.5), float32(116)
 	if touch {
-		barH, btnH, btnPadX, fontSize, menuW = 40, 32, 9, 12.5, 236
+		barH, btnH, btnPadX, fontSize, menuW = 40, 32, 10, 12.5, 148
 	}
 	x := clamp(camX+(b.X+b.W/2)*camScale-menuW/2, 4, max(4, width-menuW))
 	y := clamp(camY+b.Y*camScale-(barH+6), 4, max(4, height-barH-4))
@@ -2841,7 +2666,7 @@ func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height flo
 		style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: -2, Color: p.shadow}),
 		trFloatingBar,
 	).Children(func() {
-		for _, opt := range []segment[string]{{"转成脑图卡片", "card"}, {"换色", "color"}, {"删除", "delete"}} {
+		for _, opt := range []segment[string]{{"换色", "color"}, {"删除", "delete"}} {
 			opt := opt
 			if opt.value == "delete" {
 				ui.Box().Style(style.Width(1), style.Height(14), style.Background(p.rule), style.Margin(0, 2))
@@ -2885,75 +2710,4 @@ func actionPillButtonAttrs(p palette, normalFg style.Color, danger, disabled boo
 		style.Pressed(style.Background(pressBg)),
 		pressPoseAttr(false),
 	), fg, icFg
-}
-
-func (a *workspace) canvasCard(p palette, card notebook.CanvasCard, box ui.Rect, scale float32, getOrigin func() (float32, float32)) {
-	panel := ui.Column().Key("card-"+card.ID).Style(
-		style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
-		style.ZIndex(2), style.Overflow(style.Clip),
-		style.Background(p.elevated), style.BorderWidth(max(1, 1.5*scale)), style.BorderColor(p.accent),
-		style.Radius(12*scale),
-		style.Shadow(style.BoxShadow{X: 0, Y: 6 * scale, Blur: 16 * scale, Spread: -4 * scale, Color: p.accent.Alpha(.18)}),
-		trFloatingBarStatic,
-	).IgnoreInput(func() bool {
-		a.trackInk()
-		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
-	}).
-		ContextMenu(func(m *ui.Menu) {
-			m.Item("删除画布卡片").Danger().OnClick(func() {
-				next := a.drawing.data
-				next.Cards = slices.DeleteFunc(slices.Clone(next.Cards), func(c notebook.CanvasCard) bool { return c.ID == card.ID })
-				if a.commitDrawing(next) {
-					a.showActionMessage("已删除画布卡片", "撤销", func() {
-						a.stepDrawing(true)
-						a.notify()
-					})
-					a.notify()
-				}
-			})
-		})
-	if card.Excerpt == nil {
-		panel.Draw(func(paint *ui.Painter, rect ui.Rect) {
-			a.drawCardInk(paint, rect, p, card, scale)
-		})
-	}
-	panel.Children(func() {
-		ui.Row().Style(style.Width(style.Fill), style.Padding(7*scale, 12*scale), style.Gap(4*scale), style.Align(style.Center)).Children(func() {
-			ui.Text(card.Title).Style(style.Grow(1), style.MinWidth(0), style.FontSize(max(3.5, 13*scale)), style.FontWeight(650), style.TextColor(p.ink), style.SingleLine(true))
-			if r := card.Excerpt; r != nil && scale >= .45 {
-				label := fmt.Sprintf("第 %d 页 ↗", r.Page+1)
-				pillH := 20 * scale
-				if a.touchUI() {
-					pillH = max(pillH, 26)
-				}
-				b := ui.ButtonBase().Style(
-					style.Height(pillH), style.Padding(0, max(7*scale, 8), 0, max(7*scale, 8)),
-					style.Align(style.Center), style.Justify(style.Center), style.Radius(pillH/2),
-					style.Background(p.tint), style.BorderWidth(max(.75, 1*scale)), style.BorderColor(p.tintBorder),
-					style.Hover(style.Background(p.hover)),
-					pressPoseAttr(a.editing()),
-				).Label(label).OnClick(func() { a.jumpToPDF(*r) })
-				a.attachCardOverlayHandlers(b, func() (float32, float32) {
-					ox, oy := getOrigin()
-					return ox + box.W - 52*scale, oy + 7*scale
-				}, false)
-				b.Children(func() {
-					ui.Text(label).Style(style.FontSize(max(10.5, 11*scale)), style.TextColor(p.accent), style.SingleLine(true))
-				})
-			}
-		})
-		if card.Excerpt != nil {
-			a.excerptPreview(p, *card.Excerpt)
-		}
-	})
-}
-
-func (a *workspace) drawCardInk(paint *ui.Painter, rect ui.Rect, p palette, card notebook.CanvasCard, scale float32) {
-	for _, stroke := range card.Ink {
-		color := strokeColor(stroke, p)
-		if stroke.Marker {
-			color = color.Alpha(.37)
-		}
-		paintStroke(paint, stroke, rect.X-card.X*scale, rect.Y-card.Y*scale, scale, color)
-	}
 }

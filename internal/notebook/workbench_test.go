@@ -401,3 +401,66 @@ func TestSaveAndAddNoteWithMetaAndReparent(t *testing.T) {
 		t.Fatalf("unexpected added note meta: %+v", added)
 	}
 }
+
+func TestAddExcerptNotePersistsClipAndGCCleansUp(t *testing.T) {
+	store := NewStore(t.TempDir())
+	book := Book{
+		ID:    "excerpt-book",
+		Title: "摘录测试",
+		Roots: []string{"p1"},
+		Notes: []Note{{ID: "p1", Title: "第一章"}},
+	}
+	if _, err := store.update(func(l *Library) (bool, error) {
+		l.Books = []Book{book}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clipPNG := makePNG(t, 24, 16, 2)
+	rect := HighlightRect{Page: 3, X: 0.15, Y: 0.25, W: 0.4, H: 0.2}
+	lib, noteID, err := store.AddExcerptNote(book.ID, ExcerptNoteInput{
+		ParentID:  "p1",
+		BookMD5:   "doc-hash-1",
+		BookTitle: "高等数学",
+		Page:      3,
+		Rect:      rect,
+		ClipPNG:   clipPNG,
+	})
+	if err != nil {
+		t.Fatalf("AddExcerptNote failed: %v", err)
+	}
+	if !strings.HasPrefix(noteID, userNotePrefix) {
+		t.Fatalf("expected user- prefix, got %q", noteID)
+	}
+	b := lib.Books[0]
+	n := b.Notes[indexNote(&b, noteID)]
+	if n.Title != "第 3 页摘录" || n.Page == nil || *n.Page != 3 || n.Clip == "" || n.BookMD5 != "doc-hash-1" || n.BookTitle != "高等数学" {
+		t.Fatalf("unexpected excerpt note fields: %+v", n)
+	}
+	if len(n.HighlightRects) != 1 || n.HighlightRects[0] != rect {
+		t.Fatalf("unexpected excerpt HighlightRects: %+v", n.HighlightRects)
+	}
+	if p1 := b.Notes[indexNote(&b, "p1")]; !slices.Contains(p1.Children, noteID) {
+		t.Fatalf("expected note attached under p1, children=%v", p1.Children)
+	}
+	mediaPath := store.MediaPath(n.Clip)
+	if mediaPath == "" {
+		t.Fatalf("expected saved clip PNG in media/, clip=%q", n.Clip)
+	}
+
+	// Re-read persists cleanly and DeleteNote GCs the clip PNG.
+	reloaded, err := store.Book(book.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if indexNote(&reloaded, noteID) < 0 {
+		t.Fatalf("excerpt note missing on reload")
+	}
+	if _, err := store.DeleteNote(book.ID, noteID); err != nil {
+		t.Fatalf("DeleteNote failed: %v", err)
+	}
+	if _, err := os.Stat(mediaPath); !os.IsNotExist(err) {
+		t.Fatalf("expected orphaned excerpt clip %s to be GC'd, stat err=%v", mediaPath, err)
+	}
+}

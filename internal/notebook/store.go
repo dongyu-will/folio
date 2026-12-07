@@ -891,6 +891,88 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 	return library, noteID, err
 }
 
+type ExcerptNoteInput struct {
+	ParentID  string
+	Title     string
+	BookMD5   string
+	BookTitle string
+	Page      int64
+	Rect      HighlightRect
+	ClipPNG   []byte
+}
+
+// AddExcerptNote creates a persisted Note for a PDF box excerpt, saving its
+// cropped PNG clip into media/ and attaching its normalized highlight region.
+func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Library, string, error) {
+	var clipName string
+	if len(in.ClipPNG) > 0 {
+		if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
+			return Library{}, "", err
+		}
+		clipName = fmt.Sprintf("%x.png", sha256.Sum256(in.ClipPNG))
+		if _, err := writeImmutableFile(filepath.Join(s.mediaDir(), clipName), in.ClipPNG); err != nil {
+			return Library{}, "", err
+		}
+	}
+
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		if in.Page > 0 {
+			title = fmt.Sprintf("第 %d 页摘录", in.Page)
+		} else {
+			title = "PDF 摘录"
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	book, found, err := s.readBookShard(bookID)
+	if err != nil {
+		return Library{}, "", err
+	}
+	if !found {
+		return Library{}, "", errors.New("找不到此笔记本")
+	}
+
+	now := time.Now().Unix()
+	noteID := userNotePrefix + uuid.NewString()
+	n := Note{
+		ID:          noteID,
+		Title:       title,
+		Clip:        clipName,
+		BookMD5:     in.BookMD5,
+		BookTitle:   in.BookTitle,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		TitleEdited: true,
+		BodyEdited:  true,
+		MetaEdited:  true,
+	}
+	if in.Page > 0 {
+		page := in.Page
+		n.Page = &page
+	}
+	if in.Rect.W > 0 && in.Rect.H > 0 && in.Rect.Page > 0 {
+		n.HighlightRects = []HighlightRect{in.Rect}
+	}
+	book.Notes = append(book.Notes, n)
+	if in.ParentID != "" {
+		if p := indexNote(&book, in.ParentID); p >= 0 {
+			book.Notes[p].Children = append(book.Notes[p].Children, noteID)
+		} else {
+			book.Roots = append(book.Roots, noteID)
+		}
+	} else {
+		book.Roots = append(book.Roots, noteID)
+	}
+	if err := s.writeBook(book); err != nil {
+		return Library{}, "", err
+	}
+	library, err := s.read()
+	return library, noteID, err
+}
+
 // DeleteBook deletes a notebook shard and garbage-collects orphaned media files.
 func (s *Store) DeleteBook(bookID string) (Library, error) {
 	s.mu.Lock()

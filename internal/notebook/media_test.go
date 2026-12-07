@@ -284,7 +284,7 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 			"NS.objects": []any{plist.UID(5), plist.UID(6), plist.UID(13)},
 		},
 		"paint", "selLst", "maskRects", // 2, 3, 4
-		"clip-md5",                                      // 5
+		"clip-md5", // 5
 		map[string]any{"NS.objects": []any{plist.UID(7)}}, // 6: selLst array
 		// 7: selLst[0] dict
 		map[string]any{
@@ -292,16 +292,16 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 			"NS.objects": []any{plist.UID(10), plist.UID(11)},
 		},
 		"pageNo", "rect", // 8, 9
-		int64(4),                                             // 10
-		map[string]any{"NS.rectval": plist.UID(12)},          // 11
-		"{{78.47, 180.36}, {172.95, 89.92}}",                 // 12
+		int64(4), // 10
+		map[string]any{"NS.rectval": plist.UID(12)},                       // 11
+		"{{78.47, 180.36}, {172.95, 89.92}}",                              // 12
 		map[string]any{"NS.objects": []any{plist.UID(14), plist.UID(18)}}, // 13: maskRects array
 		// 14: maskRects[0] dict
 		map[string]any{
 			"NS.keys":    []any{plist.UID(8), plist.UID(9)},
 			"NS.objects": []any{plist.UID(15), plist.UID(16)},
 		},
-		uint64(4),                                   // 15
+		uint64(4), // 15
 		map[string]any{"NS.rectval": plist.UID(17)}, // 16
 		"{{10, 20}, {30, 40}}",                      // 17
 		map[string]any{"NS.rectval": plist.UID(19)}, // 18: direct NSValue rect
