@@ -5,106 +5,139 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 type palette struct {
 	dark        bool
-	shell       ui.Color
-	canvas      ui.Color
-	dot         ui.Color
-	surface     ui.Color
-	elevated    ui.Color
-	inputBg     ui.Color
-	hover       ui.Color
-	pressed     ui.Color
-	selectedBg  ui.Color
-	rule        ui.Color
-	border      ui.Color
-	edge        ui.Color
-	ink         ui.Color
-	secondary   ui.Color
-	quiet       ui.Color
-	accent      ui.Color
-	accentTop   ui.Color
-	accentBot   ui.Color
-	onAccent    ui.Color
-	tint        ui.Color
-	tintBorder  ui.Color
-	badgeBg     ui.Color
-	danger      ui.Color
-	dangerWash  ui.Color
-	shadow      ui.Color
-	shadowSoft  ui.Color
-	modalShadow ui.Color
-	scrim       ui.Color
-	specular    ui.Color
+	shell       style.Color
+	canvas      style.Color
+	dot         style.Color
+	surface     style.Color
+	elevated    style.Color
+	inputBg     style.Color
+	hover       style.Color
+	pressed     style.Color
+	selectedBg  style.Color
+	rule        style.Color
+	border      style.Color
+	edge        style.Color
+	ink         style.Color
+	secondary   style.Color
+	quiet       style.Color
+	accent      style.Color
+	accentTop   style.Color
+	accentBot   style.Color
+	onAccent    style.Color
+	tint        style.Color
+	tintBorder  style.Color
+	badgeBg     style.Color
+	danger      style.Color
+	dangerWash  style.Color
+	shadow      style.Color
+	shadowSoft  style.Color
+	modalShadow style.Color
+	scrim       style.Color
+	specular    style.Color
 }
 
 var light = palette{
 	dark:        false,
-	shell:       ui.Hex("#f5f5f7"),
-	canvas:      ui.Hex("#fbfbfc"),
-	dot:         ui.Hex("#e3e6ee"),
-	surface:     ui.Hex("#ffffff"),
-	elevated:    ui.Hex("#ffffff"),
-	inputBg:     ui.Hex("#eceef2"),
-	hover:       ui.Hex("#e9ecf1"),
-	pressed:     ui.Hex("#dfe3ea"),
-	selectedBg:  ui.Hex("#ffffff"),
-	rule:        ui.Hex("#e6e8ee"),
-	border:      ui.Hex("#d8dce5"),
-	edge:        ui.Hex("#cdd3df"),
-	ink:         ui.Hex("#111216"),
-	secondary:   ui.Hex("#474c59"),
-	quiet:       ui.Hex("#787f90"),
-	accent:      ui.Hex("#0a66ff"),
-	accentTop:   ui.Hex("#2b7dff"),
-	accentBot:   ui.Hex("#0052e0"),
-	onAccent:    ui.Hex("#ffffff"),
-	tint:        ui.Hex("#edf4ff"),
-	tintBorder:  ui.Hex("#b3d1ff"),
-	badgeBg:     ui.Hex("#f0f1f6"),
-	danger:      ui.Hex("#d9383a"),
-	dangerWash:  ui.Hex("#fdecec"),
-	shadow:      ui.Hex("#0f172a").Alpha(.06),
-	shadowSoft:  ui.Hex("#0f172a").Alpha(.035),
-	modalShadow: ui.Hex("#0f172a").Alpha(.18),
-	scrim:       ui.Hex("#0b0d14").Alpha(.20),
-	specular:    ui.Hex("#ffffff").Alpha(.9),
+	shell:       style.Hex("#f5f5f7"),
+	canvas:      style.Hex("#fbfbfc"),
+	dot:         style.Hex("#e3e6ee"),
+	surface:     style.Hex("#ffffff"),
+	elevated:    style.Hex("#ffffff"),
+	inputBg:     style.Hex("#eceef2"),
+	hover:       style.Hex("#e9ecf1"),
+	pressed:     style.Hex("#dfe3ea"),
+	selectedBg:  style.Hex("#ffffff"),
+	rule:        style.Hex("#e6e8ee"),
+	border:      style.Hex("#d8dce5"),
+	edge:        style.Hex("#cdd3df"),
+	ink:         style.Hex("#111216"),
+	secondary:   style.Hex("#474c59"),
+	quiet:       style.Hex("#787f90"),
+	accent:      style.Hex("#0a66ff"),
+	accentTop:   style.Hex("#2b7dff"),
+	accentBot:   style.Hex("#0052e0"),
+	onAccent:    style.Hex("#ffffff"),
+	tint:        style.Hex("#edf4ff"),
+	tintBorder:  style.Hex("#b3d1ff"),
+	badgeBg:     style.Hex("#f0f1f6"),
+	danger:      style.Hex("#d9383a"),
+	dangerWash:  style.Hex("#fdecec"),
+	shadow:      style.Hex("#0f172a").Alpha(.06),
+	shadowSoft:  style.Hex("#0f172a").Alpha(.035),
+	modalShadow: style.Hex("#0f172a").Alpha(.18),
+	scrim:       style.Hex("#0b0d14").Alpha(.20),
+	specular:    style.Hex("#ffffff").Alpha(.9),
 }
 
 var dark = palette{
 	dark:        true,
-	shell:       ui.Hex("#0e0f12"),
-	canvas:      ui.Hex("#111216"),
-	dot:         ui.Hex("#23252f"),
-	surface:     ui.Hex("#16171c"),
-	elevated:    ui.Hex("#1c1d24"),
-	inputBg:     ui.Hex("#17181f"),
-	hover:       ui.Hex("#22242d"),
-	pressed:     ui.Hex("#2a2d38"),
-	selectedBg:  ui.Hex("#22242e"),
-	rule:        ui.Hex("#23252f"),
-	border:      ui.Hex("#2e313e"),
-	edge:        ui.Hex("#353949"),
-	ink:         ui.Hex("#f2f3f5"),
-	secondary:   ui.Hex("#b4b8c5"),
-	quiet:       ui.Hex("#7b8090"),
-	accent:      ui.Hex("#3b8bff"),
-	accentTop:   ui.Hex("#559bff"),
-	accentBot:   ui.Hex("#2473eb"),
-	onAccent:    ui.Hex("#ffffff"),
-	tint:        ui.Hex("#13233b"),
-	tintBorder:  ui.Hex("#244b85"),
-	badgeBg:     ui.Hex("#262834"),
-	danger:      ui.Hex("#f06466"),
-	dangerWash:  ui.Hex("#2e181b"),
-	shadow:      ui.Hex("#000000").Alpha(.38),
-	shadowSoft:  ui.Hex("#000000").Alpha(.24),
-	modalShadow: ui.Hex("#000000").Alpha(.62),
-	scrim:       ui.Hex("#000000").Alpha(.56),
-	specular:    ui.Hex("#ffffff").Alpha(.06),
+	shell:       style.Hex("#0e0f12"),
+	canvas:      style.Hex("#111216"),
+	dot:         style.Hex("#23252f"),
+	surface:     style.Hex("#16171c"),
+	elevated:    style.Hex("#1c1d24"),
+	inputBg:     style.Hex("#17181f"),
+	hover:       style.Hex("#22242d"),
+	pressed:     style.Hex("#2a2d38"),
+	selectedBg:  style.Hex("#22242e"),
+	rule:        style.Hex("#23252f"),
+	border:      style.Hex("#2e313e"),
+	edge:        style.Hex("#353949"),
+	ink:         style.Hex("#f2f3f5"),
+	secondary:   style.Hex("#b4b8c5"),
+	quiet:       style.Hex("#7b8090"),
+	accent:      style.Hex("#3b8bff"),
+	accentTop:   style.Hex("#559bff"),
+	accentBot:   style.Hex("#2473eb"),
+	onAccent:    style.Hex("#ffffff"),
+	tint:        style.Hex("#13233b"),
+	tintBorder:  style.Hex("#244b85"),
+	badgeBg:     style.Hex("#262834"),
+	danger:      style.Hex("#f06466"),
+	dangerWash:  style.Hex("#2e181b"),
+	shadow:      style.Hex("#000000").Alpha(.38),
+	shadowSoft:  style.Hex("#000000").Alpha(.24),
+	modalShadow: style.Hex("#000000").Alpha(.62),
+	scrim:       style.Hex("#000000").Alpha(.56),
+	specular:    style.Hex("#ffffff").Alpha(.06),
+}
+
+var adaptivePalette = palette{
+	shell:       style.LightDark(light.shell, dark.shell),
+	canvas:      style.LightDark(light.canvas, dark.canvas),
+	dot:         style.LightDark(light.dot, dark.dot),
+	surface:     style.LightDark(light.surface, dark.surface),
+	elevated:    style.LightDark(light.elevated, dark.elevated),
+	inputBg:     style.LightDark(light.inputBg, dark.inputBg),
+	hover:       style.LightDark(light.hover, dark.hover),
+	pressed:     style.LightDark(light.pressed, dark.pressed),
+	selectedBg:  style.LightDark(light.selectedBg, dark.selectedBg),
+	rule:        style.LightDark(light.rule, dark.rule),
+	border:      style.LightDark(light.border, dark.border),
+	edge:        style.LightDark(light.edge, dark.edge),
+	ink:         style.LightDark(light.ink, dark.ink),
+	secondary:   style.LightDark(light.secondary, dark.secondary),
+	quiet:       style.LightDark(light.quiet, dark.quiet),
+	accent:      style.LightDark(light.accent, dark.accent),
+	accentTop:   style.LightDark(light.accentTop, dark.accentTop),
+	accentBot:   style.LightDark(light.accentBot, dark.accentBot),
+	onAccent:    style.LightDark(light.onAccent, dark.onAccent),
+	tint:        style.LightDark(light.tint, dark.tint),
+	tintBorder:  style.LightDark(light.tintBorder, dark.tintBorder),
+	badgeBg:     style.LightDark(light.badgeBg, dark.badgeBg),
+	danger:      style.LightDark(light.danger, dark.danger),
+	dangerWash:  style.LightDark(light.dangerWash, dark.dangerWash),
+	shadow:      style.LightDark(light.shadow, dark.shadow),
+	shadowSoft:  style.LightDark(light.shadowSoft, dark.shadowSoft),
+	modalShadow: style.LightDark(light.modalShadow, dark.modalShadow),
+	scrim:       style.LightDark(light.scrim, dark.scrim),
+	specular:    style.LightDark(light.specular, dark.specular),
 }
 
 func svgIcon(body string) *ui.SVG {
@@ -149,19 +182,23 @@ func modalDimensions(paneW, paneH, marginW, minW, maxW, marginH, minH, maxH floa
 	return w, h
 }
 
-func horizontalRule(c *ui.Context, p palette) {
-	ui.Box(c).FillWidth().Height(1).Shrink(0).Background(p.rule)
+func horizontalRule(p palette) {
+	ui.Box().Style(style.Width(style.Fill), style.Height(1), style.NoShrink(true), style.Background(p.rule))
 }
 
-func brandMark(c *ui.Context, p palette, size float32) {
+func brandMark(p palette, size float32) {
 	iconSize := max(14, size*.62)
-	ui.Box(c).Size(size, size).Radius(size*.28).Center().Shrink(0).
-		Gradient(p.accentTop, p.accentBot, 180).
-		InsetShadow(0, 1, 0, 0, ui.Hex("#ffffff").Alpha(.25)).
-		Shadow(0, 1, 3, 0, p.accent.Alpha(.3)).
-		Children(func() {
-			ui.Icon(c, icFigmaBrand).Size(iconSize, iconSize).TextColor(p.onAccent)
-		})
+	ui.Box().Style(
+		style.Width(size), style.Height(size),
+		style.Radius(size*.28), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+		ui.GradientFill(ui.LinearGradient{From: p.accentTop, To: p.accentBot, Angle: 180}),
+		style.Shadow(
+			style.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: style.Hex("#ffffff").Alpha(.25), Inset: true},
+			style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.accent.Alpha(.3)},
+		),
+	).Children(func() {
+		ui.Icon(icFigmaBrand).Style(style.Width(iconSize), style.Height(iconSize), style.TextColor(p.onAccent))
+	})
 }
 
 func hasDigit(s string) bool {
@@ -173,223 +210,211 @@ func hasDigit(s string) bool {
 	return false
 }
 
-func badgePill(c *ui.Context, p palette, text string) {
-	ui.Row(c).Height(20).Padding(0, 7).Radius(99).Center().Shrink(0).
-		Background(p.badgeBg).Border(1, p.rule).Children(func() {
-		t := ui.Text(c, text).FontSize(11).FontWeight(550).FontFeatures("tnum").
-			TextColor(p.quiet).SingleLine()
-		if hasDigit(text) {
+func badgePill[V ui.StringValue](p palette, text V) {
+	ui.Row().Style(style.Height(20), style.Padding(0, 7), style.Radius(99), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Background(p.badgeBg), style.BorderWidth(1), style.BorderColor(p.rule)).Children(func() {
+		t := ui.Text(text).Style(style.FontSize(11), style.FontWeight(550), style.FontFeatures("tnum"), style.TextColor(p.quiet), style.SingleLine(true))
+		if s, ok := any(text).(string); !ok || hasDigit(s) {
 			t.ContentTransition(ctNumeric(false))
 		}
 	})
 }
 
 // accentButton renders a Linear-inspired gradient CTA with specular top bevel.
-func accentButton(c *ui.Context, p palette, h, padX, fontSize, iconSize float32, label string, icon *ui.SVG, disabled bool, pressed func()) ui.Element {
-	b := ui.ButtonBase(c).Label(label).Height(h).PaddingX(padX).Radius(8).Center().Gap(6).Shrink(0).
-		Disabled(disabled).FocusRingColor(p.accent).OnClick(pressed).
-		Transition(trColorMicro)
-	if disabled {
-		b.Background(p.accent.Alpha(.45))
-	} else {
-		b.Gradient(p.accentTop, p.accentBot, 180).
-			Border(1, p.accentBot).
-			InsetShadow(0, 1, 0, 0, ui.Hex("#ffffff").Alpha(.24)).
-			Shadow(0, 1, 3, 0, p.accent.Alpha(.28))
-		if b.Pressed() {
-			b.Background(p.accentBot)
-		}
-	}
-	applyPressPose(b, b.Pressed(), disabled)
-	weight := 550
+func accentButton(p palette, h, padX, fontSize, iconSize float32, label string, icon *ui.SVG, disabled bool, pressed func()) ui.Element {
+	weight := style.Weight(550)
+	var extraText style.Attr
 	if fontSize >= 13 {
 		weight = 600
+		extraText = style.LetterSpacing(-0.1)
 	}
+	b := ui.ButtonBase().Label(label).Style(
+		style.Height(h), style.Padding(0, padX, 0, padX), style.Radius(8),
+		style.Align(style.Center), style.Justify(style.Center), style.Gap(6), style.NoShrink(true),
+		style.TextColor(p.onAccent),
+		ui.GradientFill(ui.LinearGradient{From: p.accentTop, To: p.accentBot, Angle: 180}),
+		style.BorderWidth(1), style.BorderColor(p.accentBot),
+		style.Shadow(
+			style.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: style.Hex("#ffffff").Alpha(.24), Inset: true},
+			style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: p.accent.Alpha(.28)},
+		),
+		style.Pressed(style.Background(p.accentBot), ui.GradientFill(nil)),
+		style.Disabled(style.Background(p.accent.Alpha(.45)), ui.GradientFill(nil), style.BorderWidth(0), style.Shadow(style.BoxShadow{})),
+		pressPoseAttr(disabled),
+	).Disabled(disabled).FocusRingColor(p.accent).OnClick(pressed)
 	b.Children(func() {
 		if icon != nil {
-			ui.Icon(c, icon).Size(iconSize, iconSize).TextColor(p.onAccent)
+			ui.Icon(icon).Style(style.Width(iconSize), style.Height(iconSize))
 		}
-		txt := ui.Text(c, label).TextColor(p.onAccent).FontSize(fontSize).FontWeight(weight).SingleLine()
-		if fontSize >= 13 {
-			txt.LetterSpacing(-0.1)
-		}
+		ui.Text(label).Style(style.FontSize(fontSize), style.FontWeight(weight), style.SingleLine(true), extraText)
 	})
 	return b
 }
 
 // primaryButton renders a Linear-inspired gradient CTA with specular top bevel.
-func primaryButton(c *ui.Context, p palette, label string, icon *ui.SVG, disabled bool, pressed func()) ui.Element {
-	return accentButton(c, p, 36, 14, 13, 14, label, icon, disabled, pressed)
+func primaryButton(p palette, label string, icon *ui.SVG, disabled bool, pressed func()) ui.Element {
+	return accentButton(p, 36, 14, 13, 14, label, icon, disabled, pressed)
 }
 
-func colorSwatchDot(c *ui.Context, p palette, key, label string, size, dotSize float32, borderW float32, color ui.Color, selected bool, onClick func()) {
-	ctx := c
+func colorSwatchDot(p palette, key, label string, size, dotSize float32, borderW float32, color style.Color, selected bool, onClick func()) {
+	sw := ui.ButtonBase()
 	if key != "" {
-		ctx = c.Key(key)
+		sw = sw.Key(key)
 	}
-	sw := ui.ButtonBase(ctx).Size(size, size).Radius(99).
-		Center().Label(label).Transition(trColorMicro).OnClick(onClick)
-	applySelectScalePose(sw, selected, sw.Pressed())
-	sw.Children(func() {
-		dot := ui.Box(c).Size(dotSize, dotSize).Radius(99).Background(color)
+	sw.Style(
+		style.Width(size), style.Height(size), style.Radius(99),
+		style.Align(style.Center), style.Justify(style.Center),
+		selectScalePoseAttr(func() bool { return selected }),
+	).Label(label).OnClick(onClick).Children(func() {
+		var borderAttr style.Attr
 		if selected {
-			dot.Border(borderW, p.ink)
+			borderAttr = style.Of(style.BorderWidth(borderW), style.BorderColor(p.ink))
 		}
+		ui.Box().Style(style.Width(dotSize), style.Height(dotSize), style.Radius(99), style.Background(color), borderAttr)
 	})
 }
 
 // pillButton renders an Apple/Linear secondary or ghost pill button with optional icon.
-func pillButton(c *ui.Context, p palette, label string, icon *ui.SVG, elevated, disabled bool, pressed func()) ui.Element {
+func pillButton(p palette, label string, icon *ui.SVG, elevated, disabled bool, pressed func()) ui.Element {
 	minH := float32(34)
 	if isMobilePlatform() {
 		minH = 38
 	}
-	b := ui.ButtonBase(c).Label(label).Tooltip(label).MinHeight(minH).Padding(0, 10).Radius(8).Center().Gap(5).
-		Disabled(disabled).FocusRingColor(p.accent).OnClick(pressed).
-		Transition(trColorMicro)
-	fg := p.secondary
+	var baseSurface style.Attr
+	baseFg := p.secondary
 	if elevated {
-		fg = p.ink
-		b.Background(p.elevated).Border(1, p.border).
-			InsetShadow(0, 1, 0, 0, p.specular).
-			Shadow(0, 1, 2, 0, p.shadowSoft)
+		baseFg = p.ink
+		baseSurface = style.Of(
+			style.Background(p.elevated),
+			style.BorderWidth(1), style.BorderColor(p.border),
+			style.Shadow(
+				style.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+				style.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: p.shadowSoft},
+			),
+		)
 	}
-	if !disabled {
-		if b.Pressed() {
-			b.Background(p.pressed)
-			fg = p.ink
-		} else if b.Hovered() {
-			b.Background(p.hover)
-			fg = p.ink
-		}
-	} else {
-		fg = p.quiet.Alpha(.45)
-	}
-	applyPressPose(b, b.Pressed(), disabled)
+	b := ui.ButtonBase().Label(label).Tooltip(label).Style(
+		style.MinHeight(minH), style.Padding(0, 10), style.Radius(8),
+		style.Align(style.Center), style.Justify(style.Center), style.Gap(5),
+		style.TextColor(baseFg),
+		baseSurface,
+		style.Hover(style.Background(p.hover), style.TextColor(p.ink)),
+		style.Pressed(style.Background(p.pressed), style.TextColor(p.ink)),
+		style.Disabled(style.TextColor(p.quiet.Alpha(.45))),
+		pressPoseAttr(disabled),
+	).Disabled(disabled).FocusRingColor(p.accent).OnClick(pressed)
 	b.Children(func() {
 		if icon != nil {
-			ui.Icon(c, icon).Size(14, 14).TextColor(fg)
+			ui.Icon(icon).Style(style.Width(14), style.Height(14))
 		}
-		ui.Text(c, label).TextColor(fg).FontSize(12.5).FontWeight(550).LetterSpacing(-0.1).SingleLine()
+		ui.Text(label).Style(style.FontSize(12.5), style.FontWeight(550), style.LetterSpacing(-0.1), style.SingleLine(true))
 	})
 	return b
 }
 
 // iconButton renders a tactile icon button (or danger icon button).
-func iconButton(c *ui.Context, p palette, icon *ui.SVG, label string, danger, disabled bool, pressed func()) ui.Element {
+func iconButton(p palette, icon *ui.SVG, label string, danger, disabled bool, pressed func()) ui.Element {
 	sz := float32(34)
 	if isMobilePlatform() {
 		sz = 38
 	}
-	b := ui.ButtonBase(c).Label(label).Tooltip(label).Size(sz, sz).Radius(8).Center().Shrink(0).
-		Disabled(disabled).FocusRingColor(p.accent).OnClick(pressed).
-		Transition(trColorMicro)
-	fg := p.quiet
-	if !disabled {
-		if b.Pressed() {
-			if danger {
-				b.Background(p.dangerWash)
-				fg = p.danger
-			} else {
-				b.Background(p.pressed)
-				fg = p.ink
-			}
-		} else if b.Hovered() {
-			if danger {
-				b.Background(p.dangerWash)
-				fg = p.danger
-			} else {
-				b.Background(p.hover)
-				fg = p.ink
-			}
-		}
-	} else {
-		fg = p.quiet.Alpha(.4)
+	hoverAttr := style.Hover(style.Background(p.hover), style.TextColor(p.ink))
+	pressAttr := style.Pressed(style.Background(p.pressed), style.TextColor(p.ink))
+	if danger {
+		hoverAttr = style.Hover(style.Background(p.dangerWash), style.TextColor(p.danger))
+		pressAttr = style.Pressed(style.Background(p.dangerWash), style.TextColor(p.danger))
 	}
-	applyPressPose(b, b.Pressed(), disabled)
+	b := ui.ButtonBase().Label(label).Tooltip(label).Style(
+		style.Width(sz), style.Height(sz), style.Radius(8),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+		style.TextColor(p.quiet),
+		hoverAttr,
+		pressAttr,
+		style.Disabled(style.TextColor(p.quiet.Alpha(.4))),
+		pressPoseAttr(disabled),
+	).Disabled(disabled).FocusRingColor(p.accent).OnClick(pressed)
 	b.Children(func() {
-		ui.Icon(c, icon).Size(15, 15).TextColor(fg)
+		ui.Icon(icon).Style(style.Width(15), style.Height(15))
 	})
 	return b
 }
 
 type noteCardTheme struct {
-	headerBg  ui.Color
-	bodyBg    ui.Color
-	border    ui.Color
-	headerInk ui.Color
-	accent    ui.Color
+	headerBg  style.Color
+	bodyBg    style.Color
+	border    style.Color
+	headerInk style.Color
+	accent    style.Color
 	tinted    bool
 }
 
 var mnCardLight = [16]noteCardTheme{
 	// 0: Light Yellow
-	{headerBg: ui.Hex("#fef3c7"), bodyBg: ui.Hex("#fffdf5"), border: ui.Hex("#ecc968"), headerInk: ui.Hex("#4a3408"), accent: ui.Hex("#d97706"), tinted: true},
+	{headerBg: style.Hex("#fef3c7"), bodyBg: style.Hex("#fffdf5"), border: style.Hex("#ecc968"), headerInk: style.Hex("#4a3408"), accent: style.Hex("#d97706"), tinted: true},
 	// 1: Light Green
-	{headerBg: ui.Hex("#dcfce7"), bodyBg: ui.Hex("#f7fef9"), border: ui.Hex("#86dfaa"), headerInk: ui.Hex("#144225"), accent: ui.Hex("#16a34a"), tinted: true},
+	{headerBg: style.Hex("#dcfce7"), bodyBg: style.Hex("#f7fef9"), border: style.Hex("#86dfaa"), headerInk: style.Hex("#144225"), accent: style.Hex("#16a34a"), tinted: true},
 	// 2: MarginNote Classic Sky Blue (mbooks-annotation2 / 12)
-	{headerBg: ui.Hex("#dcebff"), bodyBg: ui.Hex("#f8fbff"), border: ui.Hex("#9cc3f5"), headerInk: ui.Hex("#122c52"), accent: ui.Hex("#0a66ff"), tinted: true},
+	{headerBg: style.Hex("#dcebff"), bodyBg: style.Hex("#f8fbff"), border: style.Hex("#9cc3f5"), headerInk: style.Hex("#122c52"), accent: style.Hex("#0a66ff"), tinted: true},
 	// 3: Soft Rose Pink
-	{headerBg: ui.Hex("#ffe4e6"), bodyBg: ui.Hex("#fff8f8"), border: ui.Hex("#f7a8b4"), headerInk: ui.Hex("#5c1424"), accent: ui.Hex("#e11d48"), tinted: true},
+	{headerBg: style.Hex("#ffe4e6"), bodyBg: style.Hex("#fff8f8"), border: style.Hex("#f7a8b4"), headerInk: style.Hex("#5c1424"), accent: style.Hex("#e11d48"), tinted: true},
 	// 4: Warm Amber Yellow
-	{headerBg: ui.Hex("#fde68a"), bodyBg: ui.Hex("#fffced"), border: ui.Hex("#eab308"), headerInk: ui.Hex("#473005"), accent: ui.Hex("#ca8a04"), tinted: true},
+	{headerBg: style.Hex("#fde68a"), bodyBg: style.Hex("#fffced"), border: style.Hex("#eab308"), headerInk: style.Hex("#473005"), accent: style.Hex("#ca8a04"), tinted: true},
 	// 5: Vibrant Sage Green (mbooks-annotation15)
-	{headerBg: ui.Hex("#c6f6d5"), bodyBg: ui.Hex("#f5fdf7"), border: ui.Hex("#68d391"), headerInk: ui.Hex("#123b23"), accent: ui.Hex("#15803d"), tinted: true},
+	{headerBg: style.Hex("#c6f6d5"), bodyBg: style.Hex("#f5fdf7"), border: style.Hex("#68d391"), headerInk: style.Hex("#123b23"), accent: style.Hex("#15803d"), tinted: true},
 	// 6: Deep Sky Blue (mbooks-annotation16)
-	{headerBg: ui.Hex("#c7e0ff"), bodyBg: ui.Hex("#f5f9ff"), border: ui.Hex("#7ab3fb"), headerInk: ui.Hex("#0d2852"), accent: ui.Hex("#0369a1"), tinted: true},
+	{headerBg: style.Hex("#c7e0ff"), bodyBg: style.Hex("#f5f9ff"), border: style.Hex("#7ab3fb"), headerInk: style.Hex("#0d2852"), accent: style.Hex("#0369a1"), tinted: true},
 	// 7: Coral Red Priority (mbooks-annotation17)
-	{headerBg: ui.Hex("#ffd5dc"), bodyBg: ui.Hex("#fff6f7"), border: ui.Hex("#f4889a"), headerInk: ui.Hex("#5e1121"), accent: ui.Hex("#dc2626"), tinted: true},
+	{headerBg: style.Hex("#ffd5dc"), bodyBg: style.Hex("#fff6f7"), border: style.Hex("#f4889a"), headerInk: style.Hex("#5e1121"), accent: style.Hex("#dc2626"), tinted: true},
 	// 8: Apricot Orange
-	{headerBg: ui.Hex("#fed7aa"), bodyBg: ui.Hex("#fffaf4"), border: ui.Hex("#f5a65b"), headerInk: ui.Hex("#522607"), accent: ui.Hex("#ea580c"), tinted: true},
+	{headerBg: style.Hex("#fed7aa"), bodyBg: style.Hex("#fffaf4"), border: style.Hex("#f5a65b"), headerInk: style.Hex("#522607"), accent: style.Hex("#ea580c"), tinted: true},
 	// 9: Fresh Teal / Cyan (mbooks-annotation19)
-	{headerBg: ui.Hex("#ccf4ee"), bodyBg: ui.Hex("#f4fdfb"), border: ui.Hex("#6bd4c6"), headerInk: ui.Hex("#0e3c38"), accent: ui.Hex("#0d9488"), tinted: true},
+	{headerBg: style.Hex("#ccf4ee"), bodyBg: style.Hex("#f4fdfb"), border: style.Hex("#6bd4c6"), headerInk: style.Hex("#0e3c38"), accent: style.Hex("#0d9488"), tinted: true},
 	// 10: Warm Peach
-	{headerBg: ui.Hex("#ffedd5"), bodyBg: ui.Hex("#fffcf7"), border: ui.Hex("#f6b97d"), headerInk: ui.Hex("#4e2809"), accent: ui.Hex("#d97706"), tinted: true},
+	{headerBg: style.Hex("#ffedd5"), bodyBg: style.Hex("#fffcf7"), border: style.Hex("#f6b97d"), headerInk: style.Hex("#4e2809"), accent: style.Hex("#d97706"), tinted: true},
 	// 11: Steel Slate Blue
-	{headerBg: ui.Hex("#dbe4f0"), bodyBg: ui.Hex("#f8fafc"), border: ui.Hex("#a3b5cd"), headerInk: ui.Hex("#1e293b"), accent: ui.Hex("#475569"), tinted: true},
+	{headerBg: style.Hex("#dbe4f0"), bodyBg: style.Hex("#f8fafc"), border: style.Hex("#a3b5cd"), headerInk: style.Hex("#1e293b"), accent: style.Hex("#475569"), tinted: true},
 	// 12: MarginNote Framework / Chapter Heading (mbooks-annotation1c)
-	{headerBg: ui.Hex("#e8eff9"), bodyBg: ui.Hex("#ffffff"), border: ui.Hex("#b3c5df"), headerInk: ui.Hex("#132338"), accent: ui.Hex("#2563eb"), tinted: true},
+	{headerBg: style.Hex("#e8eff9"), bodyBg: style.Hex("#ffffff"), border: style.Hex("#b3c5df"), headerInk: style.Hex("#132338"), accent: style.Hex("#2563eb"), tinted: true},
 	// 13: Warm Sand
-	{headerBg: ui.Hex("#efe9dc"), bodyBg: ui.Hex("#fcfaf6"), border: ui.Hex("#cfc3ad"), headerInk: ui.Hex("#3d3324"), accent: ui.Hex("#92744a"), tinted: true},
+	{headerBg: style.Hex("#efe9dc"), bodyBg: style.Hex("#fcfaf6"), border: style.Hex("#cfc3ad"), headerInk: style.Hex("#3d3324"), accent: style.Hex("#92744a"), tinted: true},
 	// 14: Coral Blush
-	{headerBg: ui.Hex("#fce1e4"), bodyBg: ui.Hex("#fff7f8"), border: ui.Hex("#f0a6b0"), headerInk: ui.Hex("#541826"), accent: ui.Hex("#be123c"), tinted: true},
+	{headerBg: style.Hex("#fce1e4"), bodyBg: style.Hex("#fff7f8"), border: style.Hex("#f0a6b0"), headerInk: style.Hex("#541826"), accent: style.Hex("#be123c"), tinted: true},
 	// 15: Cool Stone Gray
-	{headerBg: ui.Hex("#e8ebf0"), bodyBg: ui.Hex("#fafafa"), border: ui.Hex("#c4cbd6"), headerInk: ui.Hex("#1f2430"), accent: ui.Hex("#64748b"), tinted: true},
+	{headerBg: style.Hex("#e8ebf0"), bodyBg: style.Hex("#fafafa"), border: style.Hex("#c4cbd6"), headerInk: style.Hex("#1f2430"), accent: style.Hex("#64748b"), tinted: true},
 }
 
 var mnCardDark = [16]noteCardTheme{
 	// 0: Light Yellow
-	{headerBg: ui.Hex("#302815"), bodyBg: ui.Hex("#1d1b16"), border: ui.Hex("#6e5722"), headerInk: ui.Hex("#fde68a"), accent: ui.Hex("#f59e0b"), tinted: true},
+	{headerBg: style.Hex("#302815"), bodyBg: style.Hex("#1d1b16"), border: style.Hex("#6e5722"), headerInk: style.Hex("#fde68a"), accent: style.Hex("#f59e0b"), tinted: true},
 	// 1: Light Green
-	{headerBg: ui.Hex("#152c1e"), bodyBg: ui.Hex("#161d19"), border: ui.Hex("#286441"), headerInk: ui.Hex("#bbf7d0"), accent: ui.Hex("#4ade80"), tinted: true},
+	{headerBg: style.Hex("#152c1e"), bodyBg: style.Hex("#161d19"), border: style.Hex("#286441"), headerInk: style.Hex("#bbf7d0"), accent: style.Hex("#4ade80"), tinted: true},
 	// 2: MarginNote Classic Sky Blue
-	{headerBg: ui.Hex("#162842"), bodyBg: ui.Hex("#171c25"), border: ui.Hex("#2b538a"), headerInk: ui.Hex("#cde3ff"), accent: ui.Hex("#3b8bff"), tinted: true},
+	{headerBg: style.Hex("#162842"), bodyBg: style.Hex("#171c25"), border: style.Hex("#2b538a"), headerInk: style.Hex("#cde3ff"), accent: style.Hex("#3b8bff"), tinted: true},
 	// 3: Soft Rose Pink
-	{headerBg: ui.Hex("#341820"), bodyBg: ui.Hex("#1e1619"), border: ui.Hex("#782d3f"), headerInk: ui.Hex("#fecdd3"), accent: ui.Hex("#fb7185"), tinted: true},
+	{headerBg: style.Hex("#341820"), bodyBg: style.Hex("#1e1619"), border: style.Hex("#782d3f"), headerInk: style.Hex("#fecdd3"), accent: style.Hex("#fb7185"), tinted: true},
 	// 4: Warm Amber Yellow
-	{headerBg: ui.Hex("#342a12"), bodyBg: ui.Hex("#1e1b14"), border: ui.Hex("#7c621d"), headerInk: ui.Hex("#fef08a"), accent: ui.Hex("#facc15"), tinted: true},
+	{headerBg: style.Hex("#342a12"), bodyBg: style.Hex("#1e1b14"), border: style.Hex("#7c621d"), headerInk: style.Hex("#fef08a"), accent: style.Hex("#facc15"), tinted: true},
 	// 5: Vibrant Sage Green
-	{headerBg: ui.Hex("#143020"), bodyBg: ui.Hex("#151e19"), border: ui.Hex("#277046"), headerInk: ui.Hex("#a7f3d0"), accent: ui.Hex("#34d399"), tinted: true},
+	{headerBg: style.Hex("#143020"), bodyBg: style.Hex("#151e19"), border: style.Hex("#277046"), headerInk: style.Hex("#a7f3d0"), accent: style.Hex("#34d399"), tinted: true},
 	// 6: Deep Sky Blue
-	{headerBg: ui.Hex("#152b4a"), bodyBg: ui.Hex("#161c26"), border: ui.Hex("#2e5d9e"), headerInk: ui.Hex("#bfdbfe"), accent: ui.Hex("#60a5fa"), tinted: true},
+	{headerBg: style.Hex("#152b4a"), bodyBg: style.Hex("#161c26"), border: style.Hex("#2e5d9e"), headerInk: style.Hex("#bfdbfe"), accent: style.Hex("#60a5fa"), tinted: true},
 	// 7: Coral Red Priority
-	{headerBg: ui.Hex("#3a1820"), bodyBg: ui.Hex("#201618"), border: ui.Hex("#882f42"), headerInk: ui.Hex("#fecaca"), accent: ui.Hex("#f87171"), tinted: true},
+	{headerBg: style.Hex("#3a1820"), bodyBg: style.Hex("#201618"), border: style.Hex("#882f42"), headerInk: style.Hex("#fecaca"), accent: style.Hex("#f87171"), tinted: true},
 	// 8: Apricot Orange
-	{headerBg: ui.Hex("#342114"), bodyBg: ui.Hex("#1f1915"), border: ui.Hex("#7c4923"), headerInk: ui.Hex("#fed7aa"), accent: ui.Hex("#fb923c"), tinted: true},
+	{headerBg: style.Hex("#342114"), bodyBg: style.Hex("#1f1915"), border: style.Hex("#7c4923"), headerInk: style.Hex("#fed7aa"), accent: style.Hex("#fb923c"), tinted: true},
 	// 9: Fresh Teal / Cyan
-	{headerBg: ui.Hex("#132e2c"), bodyBg: ui.Hex("#151e1e"), border: ui.Hex("#256b65"), headerInk: ui.Hex("#99f6e4"), accent: ui.Hex("#2dd4bf"), tinted: true},
+	{headerBg: style.Hex("#132e2c"), bodyBg: style.Hex("#151e1e"), border: style.Hex("#256b65"), headerInk: style.Hex("#99f6e4"), accent: style.Hex("#2dd4bf"), tinted: true},
 	// 10: Warm Peach
-	{headerBg: ui.Hex("#322216"), bodyBg: ui.Hex("#1e1a16"), border: ui.Hex("#764c29"), headerInk: ui.Hex("#ffedd5"), accent: ui.Hex("#fdba74"), tinted: true},
+	{headerBg: style.Hex("#322216"), bodyBg: style.Hex("#1e1a16"), border: style.Hex("#764c29"), headerInk: style.Hex("#ffedd5"), accent: style.Hex("#fdba74"), tinted: true},
 	// 11: Steel Slate Blue
-	{headerBg: ui.Hex("#212734"), bodyBg: ui.Hex("#181b22"), border: ui.Hex("#414d63"), headerInk: ui.Hex("#dbe4f0"), accent: ui.Hex("#94a3b8"), tinted: true},
+	{headerBg: style.Hex("#212734"), bodyBg: style.Hex("#181b22"), border: style.Hex("#414d63"), headerInk: style.Hex("#dbe4f0"), accent: style.Hex("#94a3b8"), tinted: true},
 	// 12: MarginNote Framework / Chapter Heading
-	{headerBg: ui.Hex("#1b2638"), bodyBg: ui.Hex("#181b23"), border: ui.Hex("#354c6e"), headerInk: ui.Hex("#e2ecfa"), accent: ui.Hex("#559bff"), tinted: true},
+	{headerBg: style.Hex("#1b2638"), bodyBg: style.Hex("#181b23"), border: style.Hex("#354c6e"), headerInk: style.Hex("#e2ecfa"), accent: style.Hex("#559bff"), tinted: true},
 	// 13: Warm Sand
-	{headerBg: ui.Hex("#2b2720"), bodyBg: ui.Hex("#1c1a17"), border: ui.Hex("#5c5242"), headerInk: ui.Hex("#e8dfce"), accent: ui.Hex("#c4b293"), tinted: true},
+	{headerBg: style.Hex("#2b2720"), bodyBg: style.Hex("#1c1a17"), border: style.Hex("#5c5242"), headerInk: style.Hex("#e8dfce"), accent: style.Hex("#c4b293"), tinted: true},
 	// 14: Coral Blush
-	{headerBg: ui.Hex("#331a21"), bodyBg: ui.Hex("#1e1719"), border: ui.Hex("#743546"), headerInk: ui.Hex("#fbcfe8"), accent: ui.Hex("#f472b6"), tinted: true},
+	{headerBg: style.Hex("#331a21"), bodyBg: style.Hex("#1e1719"), border: style.Hex("#743546"), headerInk: style.Hex("#fbcfe8"), accent: style.Hex("#f472b6"), tinted: true},
 	// 15: Cool Stone Gray
-	{headerBg: ui.Hex("#242730"), bodyBg: ui.Hex("#191b21"), border: ui.Hex("#434857"), headerInk: ui.Hex("#e2e5ec"), accent: ui.Hex("#94a3b8"), tinted: true},
+	{headerBg: style.Hex("#242730"), bodyBg: style.Hex("#191b21"), border: style.Hex("#434857"), headerInk: style.Hex("#e2e5ec"), accent: style.Hex("#94a3b8"), tinted: true},
 }
 
 func cardThemeFor(p palette, n notebook.Note) noteCardTheme {
@@ -412,7 +437,7 @@ func cardThemeFor(p palette, n notebook.Note) noteCardTheme {
 	}
 }
 
-func richTextColor(p palette, hex string) ui.Color {
+func richTextColor(p palette, hex string) style.Color {
 	h := strings.ToLower(strings.TrimSpace(hex))
 	if h == "" {
 		return p.ink
@@ -421,34 +446,34 @@ func richTextColor(p palette, hex string) ui.Color {
 	switch h {
 	case "#2000ff", "#0040ff":
 		if p.dark {
-			return ui.Hex("#6ea8ff")
+			return style.Hex("#6ea8ff")
 		}
-		return ui.Hex("#1448e6")
+		return style.Hex("#1448e6")
 	case "#009fff", "#118aff", "#275bd1":
 		if p.dark {
-			return ui.Hex("#60b4ff")
+			return style.Hex("#60b4ff")
 		}
-		return ui.Hex("#0a6ce6")
+		return style.Hex("#0a6ce6")
 	case "#ff0000":
 		if p.dark {
-			return ui.Hex("#ff6b72")
+			return style.Hex("#ff6b72")
 		}
-		return ui.Hex("#dc2626")
+		return style.Hex("#dc2626")
 	case "#d16056":
 		if p.dark {
-			return ui.Hex("#f2847b")
+			return style.Hex("#f2847b")
 		}
-		return ui.Hex("#c94a40")
+		return style.Hex("#c94a40")
 	case "#ff6000":
 		if p.dark {
-			return ui.Hex("#fb923c")
+			return style.Hex("#fb923c")
 		}
-		return ui.Hex("#ea580c")
+		return style.Hex("#ea580c")
 	case "#20ff00":
 		if p.dark {
-			return ui.Hex("#4ade80")
+			return style.Hex("#4ade80")
 		}
-		return ui.Hex("#15803d")
+		return style.Hex("#15803d")
 	}
 	if len(h) == 7 && h[0] == '#' {
 		rv, err1 := strconv.ParseUint(h[1:3], 16, 8)
@@ -461,28 +486,28 @@ func richTextColor(p palette, hex string) ui.Color {
 				r = r + (1-r)*0.48
 				g = g + (1-g)*0.48
 				b = b + (1-b)*0.48
-				return ui.RGB(uint8(min(255, int(r*255+0.5))), uint8(min(255, int(g*255+0.5))), uint8(min(255, int(b*255+0.5))))
+				return style.RGB(uint8(min(255, int(r*255+0.5))), uint8(min(255, int(g*255+0.5))), uint8(min(255, int(b*255+0.5))))
 			}
 			if !p.dark && lum > 0.72 {
 				r *= 0.62
 				g *= 0.62
 				b *= 0.62
-				return ui.RGB(uint8(int(r*255+0.5)), uint8(int(g*255+0.5)), uint8(int(b*255+0.5)))
+				return style.RGB(uint8(int(r*255+0.5)), uint8(int(g*255+0.5)), uint8(int(b*255+0.5)))
 			}
 		}
 	}
-	return ui.Hex(h)
+	return style.Hex(h)
 }
 
-func richBgColor(p palette, hex string) ui.Color {
+func richBgColor(p palette, hex string) style.Color {
 	h := strings.ToLower(strings.TrimSpace(hex))
 	if h == "" {
-		return ui.Color{}
+		return style.Color{}
 	}
 	if p.dark {
-		return ui.Hex(h).Alpha(.22)
+		return style.Hex(h).Alpha(.22)
 	}
-	return ui.Hex(h)
+	return style.Hex(h)
 }
 
 func dominantSpanFontSize(spans []notebook.TextSpan) float32 {
@@ -533,30 +558,31 @@ func buildUISpans(p palette, spans []notebook.TextSpan, baseFontSize float32) []
 			continue
 		}
 		sz := baseFontSize * spanFontScale(s, dominant)
-		sp := ui.Span{
-			Text:      s.Text,
-			Size:      sz,
-			Italic:    s.Italic,
-			Underline: s.Underline,
-			Color:     richTextColor(p, s.Color),
+		attrs := []style.Attr{
+			style.FontSize(sz),
+			style.Italic(s.Italic),
+			style.Underline(s.Underline),
+			style.TextColor(richTextColor(p, s.Color)),
 		}
 		if s.Bold {
-			sp.Weight = 650
+			attrs = append(attrs, style.FontWeight(650))
 		}
 		if s.Bg != "" {
-			sp.Background = richBgColor(p, s.Bg)
-			sp.Radius = max(2, sz*0.2)
+			attrs = append(attrs, style.Background(richBgColor(p, s.Bg)), style.Radius(max(2, sz*0.2)))
 		}
-		out = append(out, sp)
+		out = append(out, ui.Span{
+			Text:  s.Text,
+			Style: style.Of(attrs...),
+		})
 	}
 	return out
 }
 
-func renderRichBlock(c *ui.Context, p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool) {
+func renderRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool) {
 	if len(blk.Spans) > 0 {
 		if uiSpans := buildUISpans(p, blk.Spans, fontSize); len(uiSpans) > 0 {
-			el := ui.RichText(c, uiSpans...).
-				FillWidth().Shrink(0).FontSize(fontSize).LineHeight(lineHeight).TextColor(p.ink)
+			el := ui.Spans(uiSpans).
+				Style(style.Width(style.Fill), style.NoShrink(true), style.FontSize(fontSize), style.LineHeight(lineHeight), style.TextColor(p.ink))
 			if selectable {
 				el.Selectable()
 			}
@@ -570,7 +596,7 @@ func renderRichBlock(c *ui.Context, p palette, blk notebook.ContentBlock, fallba
 	if strings.TrimSpace(txt) == "" {
 		return
 	}
-	el := ui.Text(c, txt).FillWidth().Shrink(0).FontSize(fontSize).LineHeight(lineHeight).TextColor(p.ink)
+	el := ui.Text(txt).Style(style.Width(style.Fill), style.NoShrink(true), style.FontSize(fontSize), style.LineHeight(lineHeight), style.TextColor(p.ink))
 	if selectable {
 		el.Selectable()
 	}

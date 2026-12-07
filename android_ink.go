@@ -124,7 +124,9 @@ func syncAppTheme(appearance string) {
 func (a *workspace) onAndroidSurfaceResumed([]byte) {
 	a.androidFramePending.Store(true)
 	if win := a.window(); win != nil {
-		win.Invalidate()
+		win.Update(func() { a.notifyAll() })
+	} else {
+		a.notifyAll()
 	}
 	if runtime.GOOS == "android" && a.updateSnapshot().phase == updatePermissionRequired {
 		go func() {
@@ -132,7 +134,7 @@ func (a *workspace) onAndroidSurfaceResumed([]byte) {
 			defer cancel()
 			if ok, err := androidCanInstallAPK(ctx); err == nil && ok {
 				a.updateUI(func() {
-					a.installUpdate(ui.Services{})
+					a.installUpdate()
 				})
 			}
 		}()
@@ -319,23 +321,32 @@ func (a *workspace) onAndroidStylus(raw []byte) {
 				a.drawing.gesture = inkGesture{}
 				return
 			}
-			kind := ui.InputPointerMove
+			kind := ui.PointerMove
 			switch event.Phase {
 			case "down":
-				kind = ui.InputPointerDown
+				kind = ui.PointerPress
 			case "up":
-				kind = ui.InputPointerUp
+				kind = ui.PointerRelease
 			}
 			btn := 0
 			if event.Eraser {
 				btn = 1
 			}
-			ev := ui.InputEvent{Kind: kind, Button: btn, Pointer: ui.PointerPen, Time: time.Now()}
+			ev := ui.PointerEvent{Kind: kind, Button: btn, Pointer: ui.PointerPen}
+			now := time.Now()
+			changed := false
 			for _, sample := range event.Samples {
 				point := inkPoint{X: (sample[0] - zone.origin.X) / zone.scale,
 					Y: (sample[1] - zone.origin.Y) / zone.scale, Pressure: clamp(sample[2], 0, 1)}
 				accept := zone.name != "pdf" || a.drawing.tool != excerptTool || (point.X >= 0 && point.X <= 1)
-				a.inkInput(ev, zone.key, point, zone.scale, accept)
+				if a.inkInput(ev, now, zone.key, point, zone.scale, accept) {
+					changed = true
+				}
+			}
+			if changed {
+				a.notifyInk()
+				a.notifyCanvas()
+				a.notifyPDF()
 			}
 		})
 	}

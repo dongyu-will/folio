@@ -38,11 +38,11 @@ const (
 )
 
 type workspace struct {
-	store           *notebook.Store
-	win             *mygo.Window
-	books           []notebook.Book
-	tree            noteTree
-	settings        notebook.Settings
+	store                *notebook.Store
+	win                  *mygo.Window
+	books                []notebook.Book
+	tree                 noteTree
+	settings             notebook.Settings
 	preferencesOpen      bool
 	renameOpen           bool
 	bookName             string
@@ -92,9 +92,28 @@ type workspace struct {
 	cachedQueryReady bool
 	cachedHits       []string
 
-	readerScroll                                       ui.ScrollState
-	outlineScroll                                      ui.ScrollState
-	settingsScroll                                     ui.ScrollState
+	readerScroll                                       *ui.ScrollState
+	outlineScroll                                      *ui.ScrollState
+	settingsScroll                                     *ui.ScrollState
+
+	uiCtx            *ui.Context
+	rev              *ui.Signal[uint64]
+	canvasRev        *ui.Signal[uint64]
+	pdfRev           *ui.Signal[uint64]
+	inkRev           *ui.Signal[uint64]
+	sigBookChoice    *ui.Signal[string]
+	sigQuery         *ui.Signal[string]
+	sigFilterPopover *ui.Signal[bool]
+	sigDraftTitle    *ui.Signal[string]
+	sigDraftBody     *ui.Signal[string]
+	sigDraftTags     *ui.Signal[string]
+	sigPDFTOC        *ui.Signal[bool]
+	sigPDFJump       *ui.Signal[string]
+	sigPDFSearch     *ui.Signal[string]
+	sigWebDAVURL     *ui.Signal[string]
+	sigWebDAVUser    *ui.Signal[string]
+	sigWebDAVPass    *ui.Signal[string]
+	sigBookName      *ui.Signal[string]
 	expanded                                           map[string]bool
 	scale, panX, panY                                  float32
 	lastZoomX, lastZoomY                               float32
@@ -577,13 +596,15 @@ func (a *workspace) jumpToNotePDF(n notebook.Note) {
 	}
 	a.setPDFPage(int(*n.Page) - 1)
 	a.pdfHighlightNoteID = n.ID
-	a.pdfTOCOpen = false
+	a.setPDFTOC(false)
 	if a.mode == canvasMode {
 		a.enterSplitMode()
 		a.recenter = true
 	}
 	a.cardMenuOpen = false
 	a.page = browse
+	a.notify()
+	a.notifyPDF()
 }
 
 func formatNoteTime(unixSec int64) string {
@@ -760,7 +781,9 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.cardMenuOpen = false
 		a.pdfHighlightNoteID = ""
 		a.pdfTOCOpen = false
-		a.outlineScroll = ui.ScrollState{}
+		if a.outlineScroll != nil {
+			a.outlineScroll.ScrollTo(0, 0)
+		}
 		if !sameTopic {
 			a.loadDrawing(book.ID)
 		}
@@ -830,7 +853,9 @@ func (a *workspace) setNoteAt(id string, trail []string, recenter bool) {
 	} else {
 		a.activeTrail = a.tree.trail(id)
 	}
-	a.readerScroll.Y = 0
+	if a.readerScroll != nil {
+		a.readerScroll.ScrollTo(0, 0)
+	}
 }
 
 func (a *workspace) openNote(id string) {
@@ -847,6 +872,7 @@ func (a *workspace) openNote(id string) {
 	a.setNote(id)
 	a.focusSelected = true
 	a.page = detail
+	a.notify()
 }
 
 func (a *workspace) openChildNote(id string) {
@@ -874,6 +900,7 @@ func (a *workspace) openChildNote(id string) {
 	a.setNoteWithTrail(id, nextTrail)
 	a.focusSelected = true
 	a.page = detail
+	a.notify()
 }
 
 const (
@@ -957,17 +984,188 @@ func (a *workspace) hasUI() bool {
 	return a.win != nil || a.postUI != nil
 }
 
+func (a *workspace) ensureReactive() {
+	a.uiCtx = ui.Current()
+	if a.readerScroll == nil {
+		a.readerScroll = ui.NewScrollState()
+	}
+	if a.outlineScroll == nil {
+		a.outlineScroll = ui.NewScrollState()
+	}
+	if a.settingsScroll == nil {
+		a.settingsScroll = ui.NewScrollState()
+	}
+	if a.pdf.scroll == nil {
+		a.pdf.scroll = ui.NewScrollState()
+	}
+	if a.pdf.thumbScroll == nil {
+		a.pdf.thumbScroll = ui.NewScrollState()
+	}
+	if a.pdf.searchScroll == nil {
+		a.pdf.searchScroll = ui.NewScrollState()
+	}
+	if a.rev != nil {
+		return
+	}
+	a.rev = ui.NewSignal(uint64(0))
+	a.canvasRev = ui.NewSignal(uint64(0))
+	a.pdfRev = ui.NewSignal(uint64(0))
+	a.inkRev = ui.NewSignal(uint64(0))
+
+	bindStr := func(cur string, get func() string, set func(string)) *ui.Signal[string] {
+		sig := ui.NewSignal(cur)
+		ui.Watch(sig.Get, func(v, _ string) {
+			if get() != v {
+				set(v)
+				a.bumpRev()
+			}
+		})
+		return sig
+	}
+	bindBool := func(cur bool, get func() bool, set func(bool)) *ui.Signal[bool] {
+		sig := ui.NewSignal(cur)
+		ui.Watch(sig.Get, func(v, _ bool) {
+			if get() != v {
+				set(v)
+				a.bumpRev()
+			}
+		})
+		return sig
+	}
+
+	a.sigBookChoice = bindStr(a.bookChoice, func() string { return a.bookChoice }, func(v string) {
+		a.bookChoice = v
+		if !a.editing() && v != a.bookID {
+			a.setLibrary(notebook.Library{Books: a.books}, v)
+		}
+	})
+	a.sigQuery = bindStr(a.query, func() string { return a.query }, func(v string) { a.query = v })
+	a.sigFilterPopover = bindBool(a.filterPopoverOpen, func() bool { return a.filterPopoverOpen }, func(v bool) { a.filterPopoverOpen = v })
+	a.sigDraftTitle = bindStr(a.draftTitle, func() string { return a.draftTitle }, func(v string) { a.draftTitle = v })
+	a.sigDraftBody = bindStr(a.draftBody, func() string { return a.draftBody }, func(v string) { a.draftBody = v })
+	a.sigDraftTags = bindStr(a.draftTags, func() string { return a.draftTags }, func(v string) { a.draftTags = v })
+	a.sigPDFTOC = bindBool(a.pdfTOCOpen, func() bool { return a.pdfTOCOpen }, func(v bool) { a.pdfTOCOpen = v })
+	a.sigPDFJump = bindStr(a.pdf.jumpPageText, func() string { return a.pdf.jumpPageText }, func(v string) { a.pdf.jumpPageText = v })
+	a.sigPDFSearch = bindStr(a.pdf.searchQuery, func() string { return a.pdf.searchQuery }, func(v string) { a.pdf.searchQuery = v })
+	a.sigWebDAVURL = bindStr(a.webdavURL, func() string { return a.webdavURL }, func(v string) { a.webdavURL = v })
+	a.sigWebDAVUser = bindStr(a.webdavUser, func() string { return a.webdavUser }, func(v string) { a.webdavUser = v })
+	a.sigWebDAVPass = bindStr(a.webdavPassword, func() string { return a.webdavPassword }, func(v string) { a.webdavPassword = v })
+	a.sigBookName = bindStr(a.bookName, func() string { return a.bookName }, func(v string) { a.bookName = v })
+}
+
+func (a *workspace) syncSignals() {
+	if a.rev == nil {
+		return
+	}
+	syncStr := func(sig *ui.Signal[string], v string) {
+		if sig != nil && sig.Peek() != v {
+			sig.Set(v)
+		}
+	}
+	syncBool := func(sig *ui.Signal[bool], v bool) {
+		if sig != nil && sig.Peek() != v {
+			sig.Set(v)
+		}
+	}
+	syncStr(a.sigBookChoice, a.bookChoice)
+	syncStr(a.sigQuery, a.query)
+	syncBool(a.sigFilterPopover, a.filterPopoverOpen)
+	syncStr(a.sigDraftTitle, a.draftTitle)
+	syncStr(a.sigDraftBody, a.draftBody)
+	syncStr(a.sigDraftTags, a.draftTags)
+	syncBool(a.sigPDFTOC, a.pdfTOCOpen)
+	syncStr(a.sigPDFJump, a.pdf.jumpPageText)
+	syncStr(a.sigPDFSearch, a.pdf.searchQuery)
+	syncStr(a.sigWebDAVURL, a.webdavURL)
+	syncStr(a.sigWebDAVUser, a.webdavUser)
+	syncStr(a.sigWebDAVPass, a.webdavPassword)
+	syncStr(a.sigBookName, a.bookName)
+}
+
+func (a *workspace) bumpRev() {
+	if a.rev != nil {
+		a.rev.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (a *workspace) notify() {
+	if a.rev == nil {
+		return
+	}
+	a.syncSignals()
+	a.bumpRev()
+}
+
+func (a *workspace) notifyCanvas() {
+	if a.canvasRev != nil {
+		a.canvasRev.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (a *workspace) notifyPDF() {
+	if a.pdfRev != nil {
+		a.pdfRev.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (a *workspace) notifyInk() {
+	if a.inkRev != nil {
+		a.inkRev.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (a *workspace) notifyAll() {
+	a.notify()
+	a.notifyCanvas()
+	a.notifyPDF()
+	a.notifyInk()
+}
+
+func (a *workspace) trackUI() uint64 {
+	if a.rev != nil {
+		return a.rev.Get()
+	}
+	return 0
+}
+
+func (a *workspace) trackCanvas() uint64 {
+	if a.canvasRev != nil {
+		return a.canvasRev.Get()
+	}
+	return 0
+}
+
+func (a *workspace) trackPDF() uint64 {
+	if a.pdfRev != nil {
+		return a.pdfRev.Get()
+	}
+	return 0
+}
+
+func (a *workspace) trackInk() uint64 {
+	if a.inkRev != nil {
+		return a.inkRev.Get()
+	}
+	return 0
+}
+
 func (a *workspace) updateUI(fn func()) {
 	a.importMu.Lock()
 	win := a.win
 	post := a.postUI
 	a.importMu.Unlock()
+	run := func() {
+		if fn != nil {
+			fn()
+		}
+		a.notifyAll()
+	}
 	if win != nil {
-		win.Update(fn)
+		win.Update(run)
 		return
 	}
 	if post != nil {
-		post(fn)
+		post(run)
 	}
 }
 
@@ -1726,6 +1924,7 @@ func (a *workspace) startEditNote() {
 	}
 	a.draftParent, a.origParent = parent, parent
 	a.discardPrompt = false
+	a.notify()
 }
 
 func (a *workspace) startAddChild() {
@@ -1745,6 +1944,7 @@ func (a *workspace) startAddChild() {
 	}
 	a.draftParent, a.origParent = parent, parent
 	a.discardPrompt = false
+	a.notify()
 }
 
 func (a *workspace) editorDirty() bool {
@@ -2214,9 +2414,18 @@ func (a *workspace) dismissUpdateBanner() {
 	a.updateMu.Unlock()
 }
 
-func (a *workspace) setUpdateState(services ui.Services, fn func(*updateUIState)) {
+func (a *workspace) setUpdateState(fn func(*updateUIState)) {
 	if win := a.window(); win != nil {
 		win.Update(func() {
+			a.updateMu.Lock()
+			fn(&a.update)
+			a.updateMu.Unlock()
+			a.notify()
+		})
+		return
+	}
+	if a.hasUI() {
+		a.updateUI(func() {
 			a.updateMu.Lock()
 			fn(&a.update)
 			a.updateMu.Unlock()
@@ -2226,7 +2435,9 @@ func (a *workspace) setUpdateState(services ui.Services, fn func(*updateUIState)
 	a.updateMu.Lock()
 	fn(&a.update)
 	a.updateMu.Unlock()
-	services.Invalidate()
+	if c := a.uiCtx; c != nil {
+		c.Post(func() { a.notify() })
+	}
 }
 
 func (a *workspace) scheduleAutoCheckUpdates() {
@@ -2308,7 +2519,7 @@ func (a *workspace) maybeAutoCheckUpdates() {
 			if !canInstallNow {
 				targetPhase = updatePermissionRequired
 			}
-			a.setUpdateState(ui.Services{}, func(st *updateUIState) {
+			a.setUpdateState(func(st *updateUIState) {
 				if st.phase != updateIdle {
 					return
 				}
@@ -2346,7 +2557,7 @@ func (a *workspace) maybeAutoCheckUpdates() {
 		return
 	}
 	cp := *info
-	a.setUpdateState(ui.Services{}, func(st *updateUIState) {
+	a.setUpdateState(func(st *updateUIState) {
 		if st.phase != updateIdle && st.phase != updateUpToDate && st.phase != updateNoRelease {
 			return
 		}
@@ -2358,7 +2569,7 @@ func (a *workspace) maybeAutoCheckUpdates() {
 	})
 }
 
-func (a *workspace) checkForUpdates(services ui.Services) {
+func (a *workspace) checkForUpdates() {
 	a.updateMu.Lock()
 	if a.update.phase == updateChecking || a.update.phase == updateDownloading {
 		a.updateMu.Unlock()
@@ -2370,13 +2581,13 @@ func (a *workspace) checkForUpdates(services ui.Services) {
 		checkFn = checkAppUpdate
 	}
 	a.updateMu.Unlock()
-	services.Invalidate()
+	a.notify()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		info, err := checkFn(ctx)
-		a.setUpdateState(services, func(st *updateUIState) {
+		a.setUpdateState(func(st *updateUIState) {
 			switch {
 			case errors.Is(err, errNoPublishedRelease):
 				*st = updateUIState{phase: updateNoRelease}
@@ -2427,11 +2638,11 @@ func (a *workspace) cancelUpdateDownload() {
 		cancel()
 	}
 	if win := a.window(); win != nil {
-		win.Update(func() {})
+		win.Update(func() { a.notify() })
 	}
 }
 
-func (a *workspace) installUpdate(services ui.Services) {
+func (a *workspace) installUpdate() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	a.updateMu.Lock()
 	if a.update.phase == updateChecking || a.update.phase == updateDownloading || a.update.info == nil {
@@ -2452,7 +2663,7 @@ func (a *workspace) installUpdate(services ui.Services) {
 		installFn = installAppUpdate
 	}
 	a.updateMu.Unlock()
-	services.Invalidate()
+	a.notify()
 
 	go func() {
 		defer cancel()
@@ -2481,7 +2692,7 @@ func (a *workspace) installUpdate(services ui.Services) {
 			lastPct = pct
 			progMu.Unlock()
 
-			a.setUpdateState(services, func(st *updateUIState) {
+			a.setUpdateState(func(st *updateUIState) {
 				if st.phase != updateDownloading || a.updateDownloadGen != gen || a.updateCanceledGen == gen {
 					return
 				}
@@ -2491,7 +2702,7 @@ func (a *workspace) installUpdate(services ui.Services) {
 		}
 
 		res, err := installFn(ctx, &infoCopy, progress)
-		a.setUpdateState(services, func(st *updateUIState) {
+		a.setUpdateState(func(st *updateUIState) {
 			if a.updateDownloadGen == gen {
 				a.updateCancel = nil
 			}
@@ -2520,10 +2731,12 @@ func (a *workspace) installUpdate(services ui.Services) {
 			}
 		})
 		if err == nil && res.FallbackURL != "" && ui.SafeToOpen(res.FallbackURL) && !a.isDownloadSuperseded(gen) {
-			if win := a.window(); win != nil {
-				urlToOpen := res.FallbackURL
-				win.Update(func() { services.OpenURL(urlToOpen) })
-			}
+			urlToOpen := res.FallbackURL
+			a.updateUI(func() {
+				if a.uiCtx != nil {
+					a.uiCtx.OpenURL(urlToOpen)
+				}
+			})
 		}
 	}()
 }

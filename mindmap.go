@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -45,28 +46,28 @@ type mapNodeKey struct {
 }
 
 const (
-	nodeWidth        = 172
-	rootWidth        = 156
-	columnGap        = 52
-	rowStep          = 58
-	nodeH            = 44
-	mapInset         = 32
-	cardHeadingMinW  = 148
-	cardHeadingMaxW  = 244
-	cardRootMinW     = 176
-	cardContentWidth = 304
-	cardColGap       = 48
-	cardRowGap       = 12
-	cardBranchGap    = 20
-	cardGridGapX     = 12
-	cardGridGapY     = 12
-	cardGroupPad     = 12
-	cardMaxImgH      = 210
-	boardCardWidth   = 292
-	boardHeaderH     = 40
-	boardSubHeaderH  = 34
-	boardPad         = 12
-	boardCardGap     = 12
+	nodeWidth         = 172
+	rootWidth         = 156
+	columnGap         = 52
+	rowStep           = 58
+	nodeH             = 44
+	mapInset          = 32
+	cardHeadingMinW   = 148
+	cardHeadingMaxW   = 244
+	cardRootMinW      = 176
+	cardContentWidth  = 304
+	cardColGap        = 48
+	cardRowGap        = 12
+	cardBranchGap     = 20
+	cardGridGapX      = 12
+	cardGridGapY      = 12
+	cardGroupPad      = 12
+	cardMaxImgH       = 210
+	boardCardWidth    = 292
+	boardHeaderH      = 40
+	boardSubHeaderH   = 34
+	boardPad          = 12
+	boardCardGap      = 12
 	boardFrameGap     = 18
 	boardTopMaxW      = 2860
 	boardSubMaxW      = 2520
@@ -159,6 +160,7 @@ func (a *workspace) toggleBranch(id string) {
 	trail := a.currentTrail()
 	a.ensureExpanded(trail)
 	a.expanded[id] = !a.expanded[id]
+	a.notify()
 }
 
 // estimateTextWidth estimates rendered pixel width for CJK/ASCII mixed strings.
@@ -1294,11 +1296,13 @@ func (a *workspace) selectGraphNode(id string, trail []string) {
 	if wasSelected {
 		a.cardMenuOpen = false
 		a.page = detail
+		a.notify()
 		return
 	}
 	a.page = browse
 	a.cardMenuOpen = true
 	hapticLight()
+	a.notify()
 }
 
 type canvasPointer struct {
@@ -1307,296 +1311,509 @@ type canvasPointer struct {
 	left, top       float32
 }
 
-func (a *workspace) graph(c *ui.Context, p palette, width, height float32) {
+func (a *workspace) graph(p palette, width, height float32) {
+	a.ensureReactive()
+	c := ui.Current()
 	width, height = max(1, width), max(1, height)
 	a.canvasWidth, a.canvasHeight = width, height
-	layoutMode := a.settings.LayoutMode()
-	nodes, sections, picked := a.mapLayout()
-	world := a.withInkAndCardBounds(layoutBounds(nodes, sections))
-	firstOpen := !a.canvasReady || a.camAnim.at.IsZero()
-	prevScale, prevPanX, prevPanY := a.scale, a.panX, a.panY
-	if !firstOpen {
-		prevScale = float32(a.camAnim.s.target)
-		prevPanX = float32(a.camAnim.x.target)
-		prevPanY = float32(a.camAnim.y.target)
+
+	type canvasFrameState struct {
+		nodes          []mapNode
+		sections       []boardSection
+		world          ui.Rect
+		layoutMode     string
+		picked         int
+		scale          float32
+		x, y           float32
+		hasSelectedBox bool
+		selectedNode   mapNode
+		selectedBox    ui.Rect
 	}
-	if a.scale == 0 {
-		fitW := (width - 2*mapInset) / max(1, world.W)
-		fitH := (height - 2*mapInset) / max(1, world.H)
-		if a.canvasReady {
-			// Explicit "适应视图" button fits the entire 2D panorama cleanly on screen.
-			a.scale = clamp(min(fitW, fitH), .10, 1)
-		} else if layoutMode == notebook.LayoutBoard {
-			a.scale = clamp(fitW, .58, 1)
-		} else {
-			// Initial open stays crisp & readable rather than shrinking huge maps to tiny dots.
-			a.scale = clamp(fitW, .64, 1)
+	var st canvasFrameState
+	var camLoop *ui.FrameLoop
+	camLoop = ui.OnFrame(func(f ui.Frame) bool {
+		if !a.camAnim.active {
+			return false
 		}
-	}
-	if a.focusSelected && a.canvasReady {
-		focused := false
-		if picked >= 0 && picked < len(nodes) && nodes[picked].id == a.selected {
-			nd := nodes[picked]
-			a.panX = width/2 - (nd.x+nd.w/2)*a.scale
-			a.panY = height/2 - nd.y*a.scale
-			focused = true
-		} else {
-			for _, sec := range sections {
-				if sec.id == a.selected {
-					a.panX = width/2 - (sec.x+sec.w/2)*a.scale
-					a.panY = mapInset - sec.y*a.scale
-					focused = true
+		a.notifyCanvas()
+		return true
+	})
+	camLoop.Stop()
+
+	recompute := func() {
+		layoutMode := a.settings.LayoutMode()
+		nodes, sections, picked := a.mapLayout()
+		world := a.withInkAndCardBounds(layoutBounds(nodes, sections))
+		firstOpen := !a.canvasReady || a.camAnim.at.IsZero()
+		prevScale, prevPanX, prevPanY := a.scale, a.panX, a.panY
+		if !firstOpen {
+			prevScale = float32(a.camAnim.s.target)
+			prevPanX = float32(a.camAnim.x.target)
+			prevPanY = float32(a.camAnim.y.target)
+		}
+		if a.scale == 0 {
+			fitW := (width - 2*mapInset) / max(1, world.W)
+			fitH := (height - 2*mapInset) / max(1, world.H)
+			if a.canvasReady {
+				// Explicit "适应视图" button fits the entire 2D panorama cleanly on screen.
+				a.scale = clamp(min(fitW, fitH), .10, 1)
+			} else if layoutMode == notebook.LayoutBoard {
+				a.scale = clamp(fitW, .58, 1)
+			} else {
+				// Initial open stays crisp & readable rather than shrinking huge maps to tiny dots.
+				a.scale = clamp(fitW, .64, 1)
+			}
+		}
+		if a.focusSelected && a.canvasReady {
+			focused := false
+			if picked >= 0 && picked < len(nodes) && nodes[picked].id == a.selected {
+				nd := nodes[picked]
+				a.panX = width/2 - (nd.x+nd.w/2)*a.scale
+				a.panY = height/2 - nd.y*a.scale
+				focused = true
+			} else {
+				for _, sec := range sections {
+					if sec.id == a.selected {
+						a.panX = width/2 - (sec.x+sec.w/2)*a.scale
+						a.panY = mapInset - sec.y*a.scale
+						focused = true
+						break
+					}
+				}
+			}
+			a.focusSelected = false
+			if focused {
+				a.recenter = false
+			}
+		}
+		if a.recenter || !a.canvasReady {
+			if world.W*a.scale < width-2*mapInset {
+				a.panX = (width-world.W*a.scale)/2 - world.X*a.scale
+			} else {
+				a.panX = mapInset - world.X*a.scale
+			}
+			if world.H*a.scale < height-2*mapInset {
+				a.panY = (height-world.H*a.scale)/2 - world.Y*a.scale
+			} else if layoutMode != notebook.LayoutBoard && a.scope != "" {
+				if idx := slices.IndexFunc(nodes, func(n mapNode) bool { return n.id == a.scope }); idx >= 0 {
+					anchor := nodes[idx]
+					a.panX = mapInset - anchor.x*a.scale
+					a.panY = max(mapInset-world.Y*a.scale, mapInset-(anchor.y-anchor.h/2)*a.scale)
+					if anchor.y*a.scale+a.panY > height-mapInset || anchor.y*a.scale+a.panY < mapInset {
+						a.panY = height/3 - anchor.y*a.scale
+					}
+				} else {
+					a.panY = mapInset - world.Y*a.scale
+				}
+			} else {
+				// Start cleanly at the top-left of tall "一页纸" mindmaps just like MarginNote.
+				a.panY = mapInset - world.Y*a.scale
+			}
+			a.recenter, a.canvasReady = false, true
+		}
+		if a.jumpToCard != "" {
+			for _, card := range a.drawing.data.Cards {
+				if card.ID == a.jumpToCard {
+					a.panX = width/2 - (card.X+card.W/2)*a.scale
+					a.panY = height/2 - (card.Y+card.H/2)*a.scale
 					break
 				}
 			}
+			a.jumpToCard = ""
 		}
-		a.focusSelected = false
-		if focused {
-			a.recenter = false
-		}
-	}
-	if a.recenter || !a.canvasReady {
-		if world.W*a.scale < width-2*mapInset {
-			a.panX = (width-world.W*a.scale)/2 - world.X*a.scale
-		} else {
-			a.panX = mapInset - world.X*a.scale
-		}
-		if world.H*a.scale < height-2*mapInset {
-			a.panY = (height-world.H*a.scale)/2 - world.Y*a.scale
-		} else if layoutMode != notebook.LayoutBoard && a.scope != "" {
-			if idx := slices.IndexFunc(nodes, func(n mapNode) bool { return n.id == a.scope }); idx >= 0 {
-				anchor := nodes[idx]
-				a.panX = mapInset - anchor.x*a.scale
-				a.panY = max(mapInset-world.Y*a.scale, mapInset-(anchor.y-anchor.h/2)*a.scale)
-				if anchor.y*a.scale+a.panY > height-mapInset || anchor.y*a.scale+a.panY < mapInset {
-					a.panY = height/3 - anchor.y*a.scale
-				}
-			} else {
-				a.panY = mapInset - world.Y*a.scale
-			}
-		} else {
-			// Start cleanly at the top-left of tall "一页纸" mindmaps just like MarginNote.
-			a.panY = mapInset - world.Y*a.scale
-		}
-		a.recenter, a.canvasReady = false, true
-	}
-	if a.jumpToCard != "" {
-		for _, card := range a.drawing.data.Cards {
-			if card.ID == a.jumpToCard {
-				a.panX = width/2 - (card.X+card.W/2)*a.scale
-				a.panY = height/2 - (card.Y+card.H/2)*a.scale
-				break
-			}
-		}
-		a.jumpToCard = ""
-	}
 
-	now := c.Now()
-	reduceMotion := c.Instant() || c.Preferences().ReduceMotion
-	if firstOpen || reduceMotion {
-		a.syncCamera(a.scale, a.panX, a.panY, now)
-	} else if a.scale != prevScale || a.panX != prevPanX || a.panY != prevPanY {
-		curS, curX, curY := prevScale, prevPanX, prevPanY
+		now := c.Now()
+		reduceMotion := c.Instant() || c.Preferences().ReduceMotion
+		if firstOpen || reduceMotion {
+			a.syncCamera(a.scale, a.panX, a.panY, now)
+		} else if a.scale != prevScale || a.panX != prevPanX || a.panY != prevPanY {
+			curS, curX, curY := prevScale, prevPanX, prevPanY
+			if a.camAnim.active {
+				curS = float32(a.camAnim.s.pos)
+				curX = float32(a.camAnim.x.pos)
+				curY = float32(a.camAnim.y.pos)
+			}
+			a.camAnim.start(curS, curX, curY, a.scale, a.panX, a.panY, now)
+		}
+
+		a.checkShape()
+		scale, x, y := a.scale, a.panX, a.panY
 		if a.camAnim.active {
-			curS = float32(a.camAnim.s.pos)
-			curX = float32(a.camAnim.x.pos)
-			curY = float32(a.camAnim.y.pos)
+			var moving bool
+			scale, x, y, moving = a.camAnim.step(now, reduceMotion)
+			if moving {
+				camLoop.Start()
+			}
 		}
-		a.camAnim.start(curS, curX, curY, a.scale, a.panX, a.panY, now)
-	}
 
-	a.checkShape(c)
-	scale, x, y := a.scale, a.panX, a.panY
-	if a.camAnim.active {
-		var moving bool
-		scale, x, y, moving = a.camAnim.step(now, reduceMotion)
-		if moving {
-			c.AnimationFrame()
+		var selectedBox ui.Rect
+		var selectedNode mapNode
+		hasSelectedBox := false
+		if layoutMode == notebook.LayoutBoard && scale >= .35 {
+			for _, sec := range sections {
+				if sec.isLeafGroup {
+					continue
+				}
+				headerH := float32(boardHeaderH)
+				if sec.depth > 0 {
+					headerH = boardSubHeaderH
+				}
+				box := ui.Rect{X: x + sec.x*scale, Y: y + sec.y*scale, W: sec.w * scale, H: headerH * scale}
+				if !onScreen(box, width, height) {
+					continue
+				}
+				if sec.id != "" && sec.id == a.selected && !hasSelectedBox {
+					selectedBox = box
+					selectedNode = mapNode{
+						id: sec.id, x: sec.x, y: sec.y + headerH/2, w: sec.w, h: headerH,
+						depth: sec.depth + 1, hasKids: true, expanded: true,
+					}
+					hasSelectedBox = true
+				}
+			}
+		}
+		trail := a.currentTrail()
+		for i, node := range nodes {
+			box := ui.Rect{X: x + node.x*scale, Y: y + (node.y-node.h/2)*scale, W: node.w * scale, H: node.h * scale}
+			if !onScreen(box, width, height) {
+				continue
+			}
+			var path []string
+			if node.parent >= 0 || layoutMode != notebook.LayoutBoard {
+				path = mapNodeTrail(nodes, i)
+			}
+			if !a.tree.validTrail(path, node.id) {
+				path = a.tree.trail(node.id)
+			}
+			if node.id == a.selected && slices.Equal(path, trail) && (!node.isFrameHead || !hasSelectedBox) {
+				selectedBox = box
+				selectedNode = node
+				hasSelectedBox = true
+			}
+		}
+
+		st = canvasFrameState{
+			nodes:          nodes,
+			sections:       sections,
+			world:          world,
+			layoutMode:     layoutMode,
+			picked:         picked,
+			scale:          scale,
+			x:              x,
+			y:              y,
+			hasSelectedBox: hasSelectedBox,
+			selectedNode:   selectedNode,
+			selectedBox:    selectedBox,
 		}
 	}
-	var selectedBox ui.Rect
-	var selectedNode mapNode
-	hasSelectedBox := false
+	recompute()
 
-	ui.Box(c).Fill().Clip().Background(p.canvas).Children(func() {
-		drawingActive := a.drawing.canvasToolActive()
-		viewport := ui.Box(c.Key("mindmap-viewport")).Fill().Label("无限画布").
-			HandleInput(func(ev ui.InputEvent) bool { return a.canvasInput(ev, nodes) })
-		if drawingActive {
-			viewport.Cursor(ui.CursorCrosshair)
-		}
-		if a.drawing.tool == lassoTool && !a.splitDragging {
-			viewport.Draggable(nil, ui.DraggableOptions{Bounds: &ui.Rect{}, Rigid: true})
-		}
+	ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Overflow(style.Clip), style.Background(p.canvas)).Children(func() {
+		var vpEl ui.Element
+		viewport := ui.Box().Key("mindmap-viewport").Ref(&vpEl).Style(
+			style.Width(style.Fill),
+			style.Height(style.Fill),
+			style.Dynamic(func() style.Attr {
+				a.trackInk()
+				if a.drawing.canvasToolActive() {
+					return style.Cursor(style.CursorCrosshair)
+				}
+				return style.Of()
+			}),
+		).Label("无限画布").
+			OnPinch(func(ev ui.Pinch) {
+				if a.editing() || a.scale <= 0 {
+					return
+				}
+				if ev.Scale > 0 {
+					a.pinchZoomCanvas(ev.Scale, ev.X, ev.Y, c.Now())
+					a.notifyCanvas()
+				}
+			}).
+			OnScroll(func(ev ui.ScrollEvent) bool {
+				return a.canvasScrollInput(ev, ev.X, ev.Y)
+			}).
+			OnPointer(func(ev ui.PointerEvent) {
+				a.canvasPointerInput(ev, c.Now(), st.nodes)
+			})
+
+		ui.Effect(func() {
+			a.trackCanvas()
+			a.trackUI()
+			a.trackInk()
+			recompute()
+			if vpEl.Valid() {
+				vpEl.Repaint()
+			}
+		})
+
 		viewport.Draw(func(paint *ui.Painter, rect ui.Rect) {
 			if !a.settings.HideGrid {
-				drawGrid(paint, rect, p, x, y, scale)
+				drawGrid(paint, rect, p, st.x, st.y, st.scale)
 			}
-			if len(sections) > 0 {
-				drawBoardSections(paint, rect, p, sections, a.selected, x, y, scale)
+			if len(st.sections) > 0 {
+				drawBoardSections(paint, rect, p, st.sections, a.selected, st.x, st.y, st.scale)
 			}
-			drawMapEdges(paint, rect, p, nodes, sections, x, y, scale)
-			drawExcerptLinks(paint, rect, p, nodes, a.drawing.data.Cards, x, y, scale)
-			a.canvasPenZone(rect, rect.X+x, rect.Y+y, scale)
+			drawMapEdges(paint, rect, p, st.nodes, st.sections, st.x, st.y, st.scale)
+			drawExcerptLinks(paint, rect, p, st.nodes, a.drawing.data.Cards, st.x, st.y, st.scale)
+			a.canvasPenZone(rect, rect.X+st.x, rect.Y+st.y, st.scale)
 		}).DrawOver(func(paint *ui.Painter, rect ui.Rect) {
 			// Paint canvas ink and lasso selection ABOVE all cards so users can annotate directly on cards.
-			a.drawing.drawInk(paint, rect, p, "", rect.X+x, rect.Y+y, scale, &a.drawing.canvas)
+			a.drawing.drawInk(paint, rect, p, "", rect.X+st.x, rect.Y+st.y, st.scale, &a.drawing.canvas)
 			if selected := a.drawing.lasso; len(selected) > 0 {
-				shape := inkPath(selected, rect.X+x, rect.Y+y, scale).Close()
+				shape := inkPath(selected, rect.X+st.x, rect.Y+st.y, st.scale).Close()
 				paint.FillPath(shape, p.accent.Alpha(.06))
 				paint.StrokePath(shape.Dash(0, 5, 4), 1.5, p.accent)
 			}
 		}).Children(func() {
-			// Framework header bars (clickable bold vertically-centered title + fold toggle in one aligned Row).
-			if layoutMode == notebook.LayoutBoard && scale >= .35 {
-				for _, sec := range sections {
-					if sec.isLeafGroup {
-						continue
-					}
-					headerH := float32(boardHeaderH)
-					fontSize := float32(13.5)
-					if sec.depth > 0 {
-						headerH = boardSubHeaderH
-						fontSize = 12.5
-					}
-					box := ui.Rect{X: x + sec.x*scale, Y: y + sec.y*scale, W: sec.w * scale, H: headerH * scale}
-					if !onScreen(box, width, height) {
-						continue
-					}
-					secID, secTitle, secCount := sec.id, sec.title, sec.count
-					ct := cardThemeFor(p, sec.note)
-					secSelected := secID != "" && secID == a.selected
-					if secSelected && !hasSelectedBox {
-						selectedBox = box
-						selectedNode = mapNode{
-							id: secID, x: sec.x, y: sec.y + headerH/2, w: sec.w, h: headerH,
-							depth: sec.depth + 1, hasKids: true, expanded: true,
-						}
-						hasSelectedBox = true
-					}
-					ui.Row(c.Key("sec-hdr-"+secID)).Absolute().
-						Left(box.X).Top(box.Y).Size(box.W, box.H).ZIndex(2).
-						IgnoreInput(drawingActive).
-						PaddingX(12*scale).Gap(8*scale).AlignItems(ui.Center).Children(func() {
-						hdrBtn := ui.ButtonBase(c.Key("sec-title-"+secID)).Grow(1).MinWidth(0).FillHeight().
-							AlignItems(ui.Center).Label("框架 " + secTitle).Disabled(a.editing()).FocusRingColor(p.accent).
-							HandleInput(func(ev ui.InputEvent) bool {
-								return a.cardOverlayInput(ev, box.X+12*scale, box.Y, true)
-							}).
-							OnClick(func() {
-								if a.drawing.strokeConsumed {
-									a.drawing.strokeConsumed = false
-									return
-								}
-								if secID != "" {
-									a.selectGraphNode(secID, a.tree.trail(secID))
-								}
-							})
-						hdrBtn.Children(func() {
-							fg := ct.headerInk
-							if secSelected {
-								fg = p.accent
-							}
-							ui.Text(c, secTitle).FontSize(fontSize*scale).FontWeight(700).LetterSpacing(-0.15*scale).
-								TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						})
-						if scale >= .45 && secID != "" && secID != a.tree.root {
-							secToggleH := 20 * scale
-							secToggleMinW := 34 * scale
-							if a.touchUI() {
-								secToggleH = max(secToggleH, 24)
-								secToggleMinW = max(secToggleMinW, 40)
-							}
-							toggle := ui.ButtonBase(c.Key("sec-toggle-"+secID)).
-								Height(secToggleH).MinWidth(secToggleMinW).PaddingX(max(6*scale, 7)).Gap(2.5*scale).Radius(99).Center().
-								Background(p.elevated.Alpha(.88)).Border(max(.75, 1*scale), ct.border).Shrink(0).
-								Transition(trColorMicro).
-								Label("折叠框架" + secTitle).Disabled(a.editing()).
-								HandleInput(func(ev ui.InputEvent) bool {
-									return a.cardOverlayInput(ev, box.X+box.W-46*scale, box.Y, false)
-								}).
-								OnClick(func() { a.toggleBranch(secID) })
-							if toggle.Hovered() {
-								toggle.Background(p.hover)
-							}
-							applyPressPose(toggle, toggle.Pressed(), a.editing())
-							secExpanded := a.expanded == nil || a.expanded[secID]
-							toggle.Children(func() {
-								ic := ui.Icon(c, icChevronRight).Size(9.5*scale, 9.5*scale).TextColor(ct.headerInk.Alpha(.75)).Shrink(0)
-								applyChevronPose(ic, secExpanded)
-								ui.Text(c, fmt.Sprint(secCount)).FontSize(10 * scale).
-									FontWeight(650).FontFeatures("tnum").TextColor(ct.headerInk.Alpha(.75)).SingleLine().
-									ContentTransition(ctNumeric(false))
-							})
-						}
-					})
-				}
-			}
+			var baseX, baseY float32
+			baseX, baseY = st.x, st.y
 
-			trail := a.currentTrail()
-			for i, node := range nodes {
-				box := ui.Rect{X: x + node.x*scale, Y: y + (node.y-node.h/2)*scale, W: node.w * scale, H: node.h * scale}
-				if !onScreen(box, width, height) {
-					continue
-				}
-				var path []string
-				if node.parent >= 0 || layoutMode != notebook.LayoutBoard {
-					path = mapNodeTrail(nodes, i)
-				}
-				if !a.tree.validTrail(path, node.id) {
-					path = a.tree.trail(node.id)
-				}
-				selected := node.id == a.selected && slices.Equal(path, trail)
-				if selected && (!node.isFrameHead || !hasSelectedBox) {
-					selectedBox = box
-					selectedNode = node
-					hasSelectedBox = true
-				}
-				if layoutMode == notebook.LayoutCompact {
-					a.graphNode(c.Key(mapNodeKey{node.parent, node.id}), p, node, box, scale, selected,
-						func() { a.selectGraphNode(node.id, path) })
-				} else {
-					a.richGraphNode(c.Key(mapNodeKey{node.parent, node.id}), p, node, box, scale, selected,
-						func() { a.selectGraphNode(node.id, path) })
-				}
+			type cardsLayerKey struct {
+				uiRev      uint64
+				scale      float32
+				layoutMode string
+				cardCount  int
+				quantX     int
+				quantY     int
 			}
-			for _, card := range a.drawing.data.Cards {
-				box := ui.Rect{X: x + card.X*scale, Y: y + card.Y*scale, W: card.W * scale, H: card.H * scale}
-				if onScreen(box, width, height) {
-					a.canvasCard(c.Key(card.ID), p, card, box, scale)
+			var prevQuantX, prevQuantY int
+			cardsKey := ui.NewMemo(func() cardsLayerKey {
+				uiRev := a.trackUI()
+				a.trackCanvas()
+				a.trackInk()
+				recompute()
+				if !a.canvasPointer.dragged && !a.minimapDragging && len(a.drawing.gesture.stroke.Points) == 0 {
+					prevQuantX = int(st.x / 200)
+					prevQuantY = int(st.y / 200)
 				}
+				return cardsLayerKey{
+					uiRev:      uiRev,
+					scale:      st.scale,
+					layoutMode: st.layoutMode,
+					cardCount:  len(a.drawing.data.Cards),
+					quantX:     prevQuantX,
+					quantY:     prevQuantY,
+				}
+			})
+
+			ui.Box().Key("cards-layer").Style(
+				style.Position(style.Absolute),
+				style.Left(0), style.Top(0),
+				style.Width(style.Fill), style.Height(style.Fill),
+				style.X(func() float32 {
+					a.trackCanvas()
+					return st.x - baseX
+				}),
+				style.Y(func() float32 {
+					a.trackCanvas()
+					return st.y - baseY
+				}),
+			).Children(func() {
+				ignoreCardsInput := func() bool {
+					a.trackInk()
+					return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
+				}
+				ui.Dynamic(func() {
+					_ = cardsKey.Get()
+					baseX, baseY = st.x, st.y
+					scale, bx, by := st.scale, baseX, baseY
+					layoutMode := st.layoutMode
+					onScreenMargin := func(b ui.Rect) bool {
+						return onScreen(ui.Rect{X: b.X + 240, Y: b.Y + 240, W: b.W, H: b.H}, width+480, height+480)
+					}
+
+					// Framework header bars (clickable bold vertically-centered title + fold toggle in one aligned Row).
+					if layoutMode == notebook.LayoutBoard && scale >= .35 {
+						for _, sec := range st.sections {
+							if sec.isLeafGroup {
+								continue
+							}
+							headerH := float32(boardHeaderH)
+							fontSize := float32(13.5)
+							if sec.depth > 0 {
+								headerH = boardSubHeaderH
+								fontSize = 12.5
+							}
+							box := ui.Rect{X: bx + sec.x*scale, Y: by + sec.y*scale, W: sec.w * scale, H: headerH * scale}
+							if !onScreenMargin(box) {
+								continue
+							}
+							secID, secTitle, secCount := sec.id, sec.title, sec.count
+							ct := cardThemeFor(p, sec.note)
+							secSelected := secID != "" && secID == a.selected
+							secX, secY := sec.x, sec.y
+							ui.Row().Key("sec-hdr-"+secID).Style(
+								style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.ZIndex(2),
+								style.Width(box.W), style.Height(box.H),
+								style.Padding(0, 12*scale, 0, 12*scale), style.Gap(8*scale), style.Align(style.Center),
+							).IgnoreInput(ignoreCardsInput).Children(func() {
+								fg := ct.headerInk
+								if secSelected {
+									fg = p.accent
+								}
+								hdrBtn := ui.ButtonBase().Key("sec-title-"+secID).Style(
+									style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.Align(style.Center),
+								).Label("框架 " + secTitle).Disabled(a.editing()).FocusRingColor(p.accent).
+									OnClick(func() {
+										if a.drawing.strokeConsumed {
+											a.drawing.strokeConsumed = false
+											return
+										}
+										if secID != "" {
+											a.selectGraphNode(secID, a.tree.trail(secID))
+										}
+									})
+								a.attachCardOverlayHandlers(hdrBtn, func() (float32, float32) {
+									return st.x + (secX+12)*st.scale, st.y + secY*st.scale
+								}, true)
+								hdrBtn.Children(func() {
+									ui.Text(secTitle).Style(
+										style.FontSize(fontSize*scale), style.FontWeight(700), style.LetterSpacing(-0.15*scale),
+										style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+									)
+								})
+								if scale >= .45 && secID != "" && secID != a.tree.root {
+									secToggleH := 20 * scale
+									secToggleMinW := 34 * scale
+									if a.touchUI() {
+										secToggleH = max(secToggleH, 24)
+										secToggleMinW = max(secToggleMinW, 40)
+									}
+									secExpanded := a.expanded == nil || a.expanded[secID]
+									toggle := ui.ButtonBase().Key("sec-toggle-"+secID).Style(
+										style.Height(secToggleH), style.MinWidth(secToggleMinW),
+										style.Padding(0, max(6*scale, 7), 0, max(6*scale, 7)), style.Gap(2.5*scale),
+										style.Radius(99), style.Align(style.Center), style.Justify(style.Center),
+										style.Background(p.elevated.Alpha(.88)),
+										style.BorderWidth(max(.75, 1*scale)), style.BorderColor(ct.border),
+										style.NoShrink(true),
+										style.Hover(style.Background(p.hover)),
+										pressPoseAttr(a.editing()),
+									).Label("折叠框架" + secTitle).Disabled(a.editing()).
+										OnClick(func() { a.toggleBranch(secID) })
+									secW := sec.w
+									a.attachCardOverlayHandlers(toggle, func() (float32, float32) {
+										return st.x + (secX+secW-46)*st.scale, st.y + secY*st.scale
+									}, false)
+									toggle.Children(func() {
+										ui.Icon(icChevronRight).Style(
+											style.Width(9.5*scale), style.Height(9.5*scale),
+											style.TextColor(ct.headerInk.Alpha(.75)), style.NoShrink(true),
+											chevronPoseAttr(func() bool { return secExpanded }),
+										)
+										ui.Text(fmt.Sprint(secCount)).Style(
+											style.FontSize(10*scale), style.FontWeight(650), style.FontFeatures("tnum"),
+											style.TextColor(ct.headerInk.Alpha(.75)), style.SingleLine(true),
+										).ContentTransition(ctNumeric(false))
+									})
+								}
+							})
+						}
+					}
+
+					trail := a.currentTrail()
+					for i, node := range st.nodes {
+						box := ui.Rect{X: bx + node.x*scale, Y: by + (node.y-node.h/2)*scale, W: node.w * scale, H: node.h * scale}
+						if !onScreenMargin(box) {
+							continue
+						}
+						var path []string
+						if node.parent >= 0 || layoutMode != notebook.LayoutBoard {
+							path = mapNodeTrail(st.nodes, i)
+						}
+						if !a.tree.validTrail(path, node.id) {
+							path = a.tree.trail(node.id)
+						}
+						selected := node.id == a.selected && slices.Equal(path, trail)
+						nodeKey := fmt.Sprintf("gnode-%d-%d-%s", i, node.parent, node.id)
+						nodeID, nodePath := node.id, path
+						if layoutMode == notebook.LayoutCompact {
+							a.graphNode(p, nodeKey, node, box, scale, selected,
+								func() { a.selectGraphNode(nodeID, nodePath) },
+								func() (float32, float32) {
+									return st.x + node.x*st.scale, st.y + (node.y-node.h/2)*st.scale
+								})
+						} else {
+							a.richGraphNode(p, nodeKey, node, box, scale, selected,
+								func() { a.selectGraphNode(nodeID, nodePath) },
+								func() (float32, float32) {
+									return st.x + node.x*st.scale, st.y + (node.y-node.h/2)*st.scale
+								})
+						}
+					}
+					for _, card := range a.drawing.data.Cards {
+						card := card
+						box := ui.Rect{X: bx + card.X*scale, Y: by + card.Y*scale, W: card.W * scale, H: card.H * scale}
+						if onScreenMargin(box) {
+							a.canvasCard(p, card, box, scale, func() (float32, float32) {
+								return st.x + card.X*st.scale, st.y + card.Y*st.scale
+							})
+						}
+					}
+				})
+			})
+		})
+
+		ui.Dynamic(func() {
+			a.trackCanvas()
+			a.trackUI()
+			a.trackInk()
+			recompute()
+			if !a.drawing.canvasToolActive() && a.cardMenuOpen && st.hasSelectedBox && a.page == browse && !a.editing() && len(a.drawing.selected) == 0 {
+				a.cardActionBar(p, st.selectedNode, st.selectedBox, width, height)
+			}
+			if len(a.drawing.selected) != 0 {
+				a.lassoMenu(p, st.x, st.y, st.scale, width, height)
 			}
 		})
 
-		if !drawingActive && a.cardMenuOpen && hasSelectedBox && a.page == browse && !a.editing() && len(a.drawing.selected) == 0 {
-			a.cardActionBar(c, p, selectedNode, selectedBox, width, height)
-		}
-		if len(a.drawing.selected) != 0 {
-			a.lassoMenu(c, p, x, y, scale, width, height)
-		}
-		if a.drawing.dockOpen || a.mode == splitMode {
-			a.inkDock(c, p, a.mode, width)
-		} else {
-			ui.Box(c.Key("ink-fab")).Absolute().Bottom(16).Left(16).ZIndex(5).
-				Transition(trFloatingBarStatic).Children(func() {
-				icons := dockIcons[0]
-				if p.dark {
-					icons = dockIcons[1]
-				}
-				fabSize := float32(34)
-				if a.touchUI() {
-					fabSize = 44
-				}
-				designToolbarButton(c, p, icons[dockPen], "打开笔盒", fabSize, true, a.editing(), func() {
-					a.drawing.dockOpen, a.drawing.tool, a.drawing.penBrowseMode = true, penTool, false
+		dockKey := ui.NewMemo(func() struct {
+			dockOpen bool
+			isSplit  bool
+			editing  bool
+			dark     bool
+		} {
+			a.trackInk()
+			a.trackUI()
+			return struct {
+				dockOpen bool
+				isSplit  bool
+				editing  bool
+				dark     bool
+			}{a.drawing.dockOpen, a.mode == splitMode, a.editing(), p.dark}
+		})
+		ui.Dynamic(func() {
+			dk := dockKey.Get()
+			if dk.dockOpen || dk.isSplit {
+				a.inkDock(p, a.mode, width)
+			} else {
+				ui.Box().Key("ink-fab").Style(
+					style.Position(style.Absolute), style.Bottom(16), style.Left(16), style.ZIndex(5),
+					trFloatingBarStatic,
+				).Children(func() {
+					icons := dockIcons[0]
+					if dk.dark {
+						icons = dockIcons[1]
+					}
+					fabSize := float32(34)
+					if a.touchUI() {
+						fabSize = 44
+					}
+					designToolbarButton(p, icons[dockPen], "打开笔盒", fabSize, true, dk.editing, func() {
+						a.drawing.dockOpen, a.drawing.tool, a.drawing.penBrowseMode = true, penTool, false
+						a.notifyInk()
+					})
 				})
-			})
-		}
-		a.minimap(c, p, nodes, sections, world, x, y, scale, width, height)
+			}
+		})
+		a.minimap(p, width, height, func() ([]mapNode, []boardSection, ui.Rect, float32, float32, float32) {
+			return st.nodes, st.sections, st.world, st.x, st.y, st.scale
+		})
 	})
 }
 
-func (a *workspace) cardActionBar(c *ui.Context, p palette, node mapNode, box ui.Rect, width, height float32) {
+func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, height float32) {
 	n := a.tree.notes[node.id]
 	imgs := noteCardImages(n)
 	touch := a.touchUI()
@@ -1626,25 +1843,32 @@ func (a *workspace) cardActionBar(c *ui.Context, p palette, node mapNode, box ui
 		barY = clamp(box.Y+box.H+8, 12, max(12, height-barH-12))
 	}
 
-	ui.Row(c.Key("card-action-bar")).Absolute().Left(barX).Top(barY).ZIndex(7).
-		Height(barH).PaddingX(6).Gap(2).AlignItems(ui.Center).Radius(10).
-		Background(p.elevated).Border(1, p.border).
-		InsetShadow(0, 1, 0, 0, p.specular).
-		Shadow(0, 8, 22, -4, p.modalShadow).
-		Transition(trFloatingBar).Children(func() {
+	ui.Row().Key("card-action-bar").Style(
+		style.Position(style.Absolute), style.Left(barX), style.Top(barY), style.ZIndex(7),
+		style.Height(barH), style.Padding(0, 6, 0, 6), style.Gap(2), style.Align(style.Center), style.Radius(10),
+		style.Background(p.elevated), style.BorderWidth(1), style.BorderColor(p.border),
+		style.Shadow(
+			style.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+			style.BoxShadow{X: 0, Y: 8, Blur: 22, Spread: -4, Color: p.modalShadow},
+		),
+		trFloatingBar,
+	).Children(func() {
 		actionBtn := func(key, textLabel, a11yLabel string, icon *ui.SVG, rotateExpanded, danger, disabled bool, onClick func()) {
-			btn := ui.ButtonBase(c.Key(key)).Height(btnH).PaddingX(btnPadX).Gap(4).Radius(6).Center().
-				Label(a11yLabel).Tooltip(a11yLabel).Disabled(disabled).Transition(trColorMicro).OnClick(onClick)
-			fg, icFg := styleActionPillButton(btn, p, p.ink, danger, disabled)
-			btn.Children(func() {
+			attr, fg, icFg := actionPillButtonAttrs(p, p.ink, danger, disabled)
+			ui.ButtonBase().Key(key).Style(
+				style.Height(btnH), style.Padding(0, btnPadX, 0, btnPadX), style.Gap(4), style.Radius(6),
+				style.Align(style.Center), style.Justify(style.Center),
+				attr,
+			).Label(a11yLabel).Tooltip(a11yLabel).Disabled(disabled).OnClick(onClick).Children(func() {
 				if icon != nil {
-					ic := ui.Icon(c, icon).Size(icSize, icSize).TextColor(icFg).Shrink(0)
+					var rotAttr style.Attr
 					if key == "act-fold" {
-						applyChevronPose(ic, rotateExpanded)
+						rotAttr = chevronPoseAttr(func() bool { return rotateExpanded })
 					}
+					ui.Icon(icon).Style(style.Width(icSize), style.Height(icSize), style.TextColor(icFg), style.NoShrink(true), rotAttr)
 				}
 				if textLabel != "" {
-					ui.Text(c, textLabel).FontSize(fontSize).FontWeight(550).TextColor(fg).SingleLine()
+					ui.Text(textLabel).Style(style.FontSize(fontSize), style.FontWeight(550), style.TextColor(fg), style.SingleLine(true))
 				}
 			})
 		}
@@ -1652,12 +1876,20 @@ func (a *workspace) cardActionBar(c *ui.Context, p palette, node mapNode, box ui
 		actionBtn("act-detail", "详情", "查看笔记详情", icBook, false, false, false, func() {
 			a.cardMenuOpen = false
 			a.page = detail
+			a.notify()
 		})
-		actionBtn("act-edit", "编辑", "编辑笔记", icEdit, false, false, a.busy, a.startEditNote)
-		actionBtn("act-child", "子笔记", "新建子笔记", icPlus, false, false, a.busy, a.startAddChild)
+		actionBtn("act-edit", "编辑", "编辑笔记", icEdit, false, false, a.busy, func() {
+			a.startEditNote()
+			a.notify()
+		})
+		actionBtn("act-child", "子笔记", "新建子笔记", icPlus, false, false, a.busy, func() {
+			a.startAddChild()
+			a.notify()
+		})
 		if len(imgs) > 0 {
 			actionBtn("act-img", "原图", "查看大图", icPage, false, false, false, func() {
 				a.preview = imgs[0]
+				a.notify()
 			})
 		}
 		if node.hasKids && node.depth > 0 && a.settings.LayoutMode() != notebook.LayoutCompact {
@@ -1672,8 +1904,11 @@ func (a *workspace) cardActionBar(c *ui.Context, p palette, node mapNode, box ui
 			})
 		}
 		if n.ID != "" {
-			ui.Box(c).Width(1).Height(14).Background(p.rule).Margin(0, 2)
-			actionBtn("act-del", "", "删除笔记", icTrash, false, true, a.busy, a.confirmDeleteNote)
+			ui.Box().Style(style.Width(1), style.Height(14), style.Background(p.rule), style.Margin(0, 2))
+			actionBtn("act-del", "", "删除笔记", icTrash, false, true, a.busy, func() {
+				a.confirmDeleteNote()
+				a.notify()
+			})
 		}
 	})
 }
@@ -1755,7 +1990,8 @@ func drawBoardSections(paint *ui.Painter, rect ui.Rect, p palette, sections []bo
 			if len(runes) > maxChars {
 				title = string(runes[:maxChars]) + "…"
 			}
-			paint.Text(box.X+12*scale, textY, title, fs, ct.headerInk)
+			l := paint.ShapeText(title, style.FontSize(fs), max(0, box.W-24*scale))
+			paint.Text(l, box.X+12*scale, textY, ct.headerInk)
 		}
 	}
 }
@@ -1777,9 +2013,9 @@ func roundedRectPath(r ui.Rect, radius float32) *ui.Path {
 
 // pinchZoomCanvas handles both zoom scaling and simultaneous two-finger midpoint panning
 // (Android multi-touch pinches shift midpoint between frames without sending separate scroll events).
-func (a *workspace) pinchZoomCanvas(ev ui.InputEvent, sx, sy float32) {
-	if !a.lastZoomAt.IsZero() && !ev.Time.IsZero() {
-		dt := ev.Time.Sub(a.lastZoomAt)
+func (a *workspace) pinchZoomCanvas(scaleFactor, sx, sy float32, now time.Time) {
+	if !a.lastZoomAt.IsZero() && !now.IsZero() {
+		dt := now.Sub(a.lastZoomAt)
 		if dt >= 0 && dt < 150*time.Millisecond {
 			dx, dy := sx-a.lastZoomX, sy-a.lastZoomY
 			if abs(dx) < 160 && abs(dy) < 160 {
@@ -1788,16 +2024,13 @@ func (a *workspace) pinchZoomCanvas(ev ui.InputEvent, sx, sy float32) {
 			}
 		}
 	}
-	a.zoomAt(a.scale*ev.Scale, sx, sy)
+	a.zoomAt(a.scale*scaleFactor, sx, sy)
 	a.cancelCameraAnim()
-	a.lastZoomX, a.lastZoomY, a.lastZoomAt = sx, sy, ev.Time
+	a.lastZoomX, a.lastZoomY, a.lastZoomAt = sx, sy, now
 	a.canvasPointer = canvasPointer{}
 }
 
-// cardOverlayInput handles scroll/pinch zoom, stylus ink, and optional mouse drag-pan
-// on interactive buttons inside the mindmap viewport so ButtonBase clicks work reliably
-// without breaking trackpad scrolling, pinching, or pen drawing over cards.
-func (a *workspace) cardOverlayInput(ev ui.InputEvent, ox, oy float32, allowPan bool) bool {
+func (a *workspace) canvasScrollInput(ev ui.ScrollEvent, sx, sy float32) bool {
 	if a.editing() {
 		return false
 	}
@@ -1805,128 +2038,139 @@ func (a *workspace) cardOverlayInput(ev ui.InputEvent, ox, oy float32, allowPan 
 	if scale <= 0 {
 		return false
 	}
-	sx, sy := ox+ev.X, oy+ev.Y
-	point := inkPoint{X: (sx - a.panX) / scale, Y: (sy - a.panY) / scale, Pressure: ev.Pressure}
-	if a.inkInput(ev, "", point, scale, true) {
-		return true
+	a.lastZoomAt = time.Time{}
+	if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
+		a.zoomAt(scale*float32(math.Exp(float64(-ev.DY)/260)), sx, sy)
+	} else {
+		a.panX -= ev.DX
+		a.panY -= ev.DY
 	}
-	switch ev.Kind {
-	case ui.InputZoom:
-		a.pinchZoomCanvas(ev, sx, sy)
-		return true
-	case ui.InputScroll:
-		a.lastZoomAt = time.Time{}
-		if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
-			a.zoomAt(scale*float32(math.Exp(float64(-ev.DY)/260)), sx, sy)
-		} else {
-			a.panX -= ev.DX
-			a.panY -= ev.DY
-		}
-		a.cancelCameraAnim()
-		return true
-	}
-	if !allowPan {
-		return false
-	}
-	g := &a.canvasPointer
-	switch ev.Kind {
-	case ui.InputPointerDown:
-		a.lastZoomAt = time.Time{}
-		a.drawing.strokeConsumed = false
-		if ev.Button == 0 {
-			*g = canvasPointer{active: true, startX: sx, startY: sy, left: a.panX, top: a.panY}
-		}
-		return false
-	case ui.InputPointerMove:
-		if !g.active {
-			return false
-		}
-		dx, dy := sx-g.startX, sy-g.startY
-		if !g.dragged && abs(dx)+abs(dy) > 5 {
-			g.dragged = true
-		}
-		if g.dragged {
-			a.panX, a.panY = g.left+dx, g.top+dy
-			a.cancelCameraAnim()
-			return true
-		}
-		return false
-	case ui.InputPointerUp:
-		if !g.active {
-			return false
-		}
-		wasDragged := g.dragged
-		*g = canvasPointer{}
-		return wasDragged
-	}
-	return false
+	a.cancelCameraAnim()
+	a.notifyCanvas()
+	return true
 }
 
-func (a *workspace) canvasInput(ev ui.InputEvent, nodes []mapNode) bool {
+// attachCardOverlayHandlers handles scroll/pinch zoom, stylus ink, and optional mouse drag-pan
+// on interactive buttons inside the mindmap viewport so ButtonBase clicks work reliably
+// without breaking trackpad scrolling, pinching, or pen drawing over cards.
+func (a *workspace) attachCardOverlayHandlers(el ui.Element, getOrigin func() (float32, float32), allowPan bool) {
+	c := ui.Current()
+	el.OnPinch(func(ev ui.Pinch) {
+		if a.editing() || a.scale <= 0 || ev.Scale <= 0 {
+			return
+		}
+		ox, oy := getOrigin()
+		a.pinchZoomCanvas(ev.Scale, ox+ev.X, oy+ev.Y, c.Now())
+		a.notifyCanvas()
+	}).OnScroll(func(ev ui.ScrollEvent) bool {
+		ox, oy := getOrigin()
+		return a.canvasScrollInput(ev, ox+ev.X, oy+ev.Y)
+	}).OnPointer(func(ev ui.PointerEvent) {
+		if a.editing() || a.scale <= 0 {
+			return
+		}
+		scale := a.scale
+		now := c.Now()
+		ox, oy := getOrigin()
+		sx, sy := ox+ev.X, oy+ev.Y
+		point := inkPoint{X: (sx - a.panX) / scale, Y: (sy - a.panY) / scale, Pressure: ev.Pressure}
+		if a.inkInput(ev, now, "", point, scale, true) {
+			a.notifyInk()
+			return
+		}
+		if !allowPan {
+			return
+		}
+		g := &a.canvasPointer
+		switch ev.Kind {
+		case ui.PointerPress:
+			a.lastZoomAt = time.Time{}
+			a.drawing.strokeConsumed = false
+			if ev.Button == 0 {
+				*g = canvasPointer{active: true, startX: ev.Window.X, startY: ev.Window.Y, left: a.panX, top: a.panY}
+			}
+		case ui.PointerMove:
+			if !g.active {
+				return
+			}
+			dx, dy := ev.Window.X-g.startX, ev.Window.Y-g.startY
+			if !g.dragged && abs(dx)+abs(dy) > 5 {
+				g.dragged = true
+			}
+			if g.dragged {
+				a.panX, a.panY = g.left+dx, g.top+dy
+				a.cancelCameraAnim()
+				a.notifyCanvas()
+			}
+		case ui.PointerRelease, ui.PointerCancel:
+			if !g.active {
+				return
+			}
+			if g.dragged {
+				a.drawing.strokeConsumed = true
+			}
+			*g = canvasPointer{}
+			a.notifyCanvas()
+		}
+	})
+}
+
+func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes []mapNode) {
 	if a.editing() {
-		return false
+		return
 	}
 	scale := a.scale
 	if scale <= 0 {
-		return false
+		return
 	}
 	point := inkPoint{X: (ev.X - a.panX) / scale, Y: (ev.Y - a.panY) / scale, Pressure: ev.Pressure}
-	if a.inkInput(ev, "", point, scale, true) {
-		return true
+	if a.inkInput(ev, now, "", point, scale, true) {
+		a.notifyInk()
+		return
 	}
 	g := &a.canvasPointer
 	switch ev.Kind {
-	case ui.InputZoom:
-		a.pinchZoomCanvas(ev, ev.X, ev.Y)
-	case ui.InputScroll:
-		a.lastZoomAt = time.Time{}
-		if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
-			a.zoomAt(scale*float32(math.Exp(float64(-ev.DY)/260)), ev.X, ev.Y)
-		} else {
-			a.panX -= ev.DX
-			a.panY -= ev.DY
-		}
-		a.cancelCameraAnim()
-	case ui.InputPointerDown:
+	case ui.PointerPress:
 		a.lastZoomAt = time.Time{}
 		if ev.Button != 0 && ev.Button != 2 {
-			return false
+			return
 		}
 		a.cancelCameraAnim()
-		*g = canvasPointer{active: true, startX: ev.X, startY: ev.Y, left: a.panX, top: a.panY}
-	case ui.InputPointerMove:
+		*g = canvasPointer{active: true, startX: ev.Window.X, startY: ev.Window.Y, left: a.panX, top: a.panY}
+	case ui.PointerMove:
 		if !g.active {
-			return false
+			return
 		}
-		dx, dy := ev.X-g.startX, ev.Y-g.startY
+		dx, dy := ev.Window.X-g.startX, ev.Window.Y-g.startY
 		g.dragged = g.dragged || abs(dx)+abs(dy) > 4
 		if g.dragged {
 			a.panX, a.panY = g.left+dx, g.top+dy
 			a.cancelCameraAnim()
+			a.notifyCanvas()
 		}
-	case ui.InputPointerUp:
+	case ui.PointerRelease, ui.PointerCancel:
 		if !g.active {
-			return false
+			return
 		}
-		click := !ev.Canceled && !g.dragged && ev.Button == 0
+		click := ev.Kind != ui.PointerCancel && !g.dragged && ev.Button == 0
 		*g = canvasPointer{}
 		if click {
 			if !a.drawing.canvasToolActive() {
 				for i := len(nodes) - 1; i >= 0; i-- {
 					n := nodes[i]
-					if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(point.X, point.Y) {
+					if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(ui.Point{X: point.X, Y: point.Y}) {
 						a.selectGraphNode(n.id, mapNodeTrail(nodes, i))
-						return true
+						return
 					}
 				}
 			}
 			a.cardMenuOpen = false
 			a.drawing.lasso, a.drawing.selected = nil, nil
+			a.notify()
+			return
 		}
-	default:
-		return false
+		a.notifyCanvas()
 	}
-	return true
 }
 
 func (a *workspace) syncCamera(s, x, y float32, now time.Time) {
@@ -1949,6 +2193,7 @@ func (a *workspace) cancelCameraAnim() {
 
 func (a *workspace) zoom(scale float32) {
 	a.scale, a.recenter = scale, true
+	a.notifyCanvas()
 }
 
 func (a *workspace) zoomAt(scale, x, y float32) {
@@ -1961,6 +2206,7 @@ func (a *workspace) zoomAt(scale, x, y float32) {
 	a.panX = x - (x-a.panX)*factor
 	a.panY = y - (y-a.panY)*factor
 	a.scale = scale
+	a.notifyCanvas()
 }
 
 // drawGrid renders a zoom-responsive dot grid (octave scaling like Figma/MarginNote).
@@ -2074,24 +2320,10 @@ func layoutBounds(nodes []mapNode, sections []boardSection) ui.Rect {
 	return ui.Rect{X: left, Y: top, W: right - left, H: bottom - top}
 }
 
-func (a *workspace) graphNode(c *ui.Context, p palette, node mapNode, box ui.Rect, scale float32, selected bool, click func()) {
+func (a *workspace) graphNode(p palette, key string, node mapNode, box ui.Rect, scale float32, selected bool, click func(), getOrigin func() (float32, float32)) {
 	n := a.tree.notes[node.id]
 	title := noteTitle(n)
 	ct := cardThemeFor(p, n)
-	item := ui.ButtonBase(c).Absolute().Left(box.X).Top(box.Y).Size(box.W, box.H).Clip().
-		IgnoreInput(a.drawing.canvasToolActive()).
-		Padding(0, 10*scale, 0, 0).Radius(9*scale).AlignItems(ui.Center).Gap(6*scale).
-		Label(title).Disabled(a.editing()).FocusRingColor(p.accent).
-		Transition(trColorMicro).
-		HandleInput(func(ev ui.InputEvent) bool {
-			return a.cardOverlayInput(ev, box.X, box.Y, true)
-		}).OnClick(func() {
-		if a.drawing.strokeConsumed {
-			a.drawing.strokeConsumed = false
-			return
-		}
-		click()
-	})
 	bg, border, fg := p.elevated, p.border, p.ink
 	if ct.tinted {
 		bg, border = ct.bodyBg, ct.border
@@ -2101,10 +2333,31 @@ func (a *workspace) graphNode(c *ui.Context, p palette, node mapNode, box ui.Rec
 	}
 	if selected {
 		border = p.accent
-	} else if item.Hovered() && !node.active {
-		bg = p.hover
 	}
-	item.Background(bg).Border(max(.75, 1.1*scale), border).Shadow(0, 1*scale, 3*scale, 0, p.shadowSoft)
+	var hoverAttr style.Attr
+	if !selected && !node.active {
+		hoverAttr = style.Hover(style.Background(p.hover))
+	}
+	item := ui.ButtonBase().Key(key).Style(
+		style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+		style.Overflow(style.Clip), style.Padding(0, 10*scale, 0, 0), style.Radius(9*scale), style.Align(style.Center), style.Gap(6*scale),
+		style.Background(bg), style.BorderWidth(max(.75, 1.1*scale)), style.BorderColor(border),
+		style.Shadow(style.BoxShadow{X: 0, Y: 1 * scale, Blur: 3 * scale, Spread: 0, Color: p.shadowSoft}),
+		hoverAttr,
+		trColorMicro,
+	).IgnoreInput(func() bool {
+		a.trackInk()
+		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
+	}).
+		Label(title).Disabled(a.editing()).FocusRingColor(p.accent).
+		OnClick(func() {
+			if a.drawing.strokeConsumed {
+				a.drawing.strokeConsumed = false
+				return
+			}
+			click()
+		})
+	a.attachCardOverlayHandlers(item, getOrigin, true)
 	item.Children(func() {
 		stripColor := ct.accent
 		if !ct.tinted {
@@ -2113,16 +2366,15 @@ func (a *workspace) graphNode(c *ui.Context, p palette, node mapNode, box ui.Rec
 				stripColor = p.accent
 			}
 		}
-		ui.Box(c).Width(max(1.5, 4*scale)).FillHeight().Background(stripColor).Shrink(0)
-		ui.Text(c, title).FontSize(max(3.5, 12.5*scale)).FontWeight(550).
-			TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+		ui.Box().Style(style.Width(max(1.5, 4*scale)), style.Height(style.Fill), style.Background(stripColor), style.NoShrink(true))
+		ui.Text(title).Style(style.FontSize(max(3.5, 12.5*scale)), style.FontWeight(550), style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
 		if count := len(a.tree.kids[node.id]); node.parent >= 0 && count > 0 && scale >= .5 {
-			ui.Text(c, fmt.Sprint(count)).FontSize(10 * scale).TextColor(p.quiet).Shrink(0)
+			ui.Text(fmt.Sprint(count)).Style(style.FontSize(10*scale), style.TextColor(p.quiet), style.NoShrink(true))
 		}
 	})
 }
 
-func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui.Rect, scale float32, selected bool, click func()) {
+func (a *workspace) richGraphNode(p palette, key string, node mapNode, box ui.Rect, scale float32, selected bool, click func(), getOrigin func() (float32, float32)) {
 	n := a.tree.notes[node.id]
 	title := noteTitle(n)
 	rawTitle := strings.TrimSpace(n.Title)
@@ -2167,29 +2419,38 @@ func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui
 	if node.isFrameHead {
 		radius = 8 * scale
 	}
-	card := ui.Box(c).Absolute().Left(box.X).Top(box.Y).Size(box.W, box.H).Radius(radius).Clip().
-		IgnoreInput(a.drawing.canvasToolActive()).
-		Background(bg).Border(borderW, border).Transition(trColorMicro)
+	var shadowAttr style.Attr
 	if selected && !node.isFrameHead {
 		// Draw extra ring thickness outward via zero-blur spread shadow so inner layout stays pixel-identical.
-		card.Shadow(0, 0, 0, max(.8, 1*scale), p.accent).
-			Shadow(0, 6*scale, 18*scale, -4*scale, p.accent.Alpha(.28))
+		shadowAttr = style.Shadow(
+			style.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: max(.8, 1*scale), Color: p.accent},
+			style.BoxShadow{X: 0, Y: 6 * scale, Blur: 18 * scale, Spread: -4 * scale, Color: p.accent.Alpha(.28)},
+		)
 	} else if !node.isFrameHead {
-		card.Shadow(0, 2*scale, 7*scale, -1*scale, p.shadowSoft)
+		shadowAttr = style.Shadow(style.BoxShadow{X: 0, Y: 2 * scale, Blur: 7 * scale, Spread: -1 * scale, Color: p.shadowSoft})
 	}
+	card := ui.Box().Key(key).Style(
+		style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+		style.Radius(radius), style.Overflow(style.Clip),
+		style.Background(bg), style.BorderWidth(borderW), style.BorderColor(border),
+		shadowAttr,
+		trColorMicro,
+	).IgnoreInput(func() bool {
+		a.trackInk()
+		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
+	})
 
 	card.Children(func() {
-		btn := ui.ButtonBase(c.Key("card-body")).Fill().Column().AlignItems(ui.Stretch).
+		btn := ui.ButtonBase().Key("card-body").Style(style.Width(style.Fill), style.Height(style.Fill), style.Direction(style.Vertical), style.Align(style.Stretch)).
 			Label(title).Disabled(a.editing()).FocusRingColor(p.accent).
-			HandleInput(func(ev ui.InputEvent) bool {
-				return a.cardOverlayInput(ev, box.X, box.Y, true)
-			}).OnClick(func() {
-			if a.drawing.strokeConsumed {
-				a.drawing.strokeConsumed = false
-				return
-			}
-			click()
-		})
+			OnClick(func() {
+				if a.drawing.strokeConsumed {
+					a.drawing.strokeConsumed = false
+					return
+				}
+				click()
+			})
+		a.attachCardOverlayHandlers(btn, getOrigin, true)
 
 		renderPageBadge := func() {
 			if !hasPage || scale < .5 {
@@ -2214,38 +2475,40 @@ func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui
 				badgeH = max(badgeH, 22)
 				badgePadX = max(badgePadX, 7)
 			}
-			pb := ui.ButtonBase(c.Key("page-badge")).Height(badgeH).PaddingX(badgePadX).Radius(99).Center().Shrink(0).
-				Label(label).Disabled(a.editing()).FocusRingColor(p.accent).
-				Background(badgeBg).Border(max(.75, 1*scale), badgeBorder).
-				Transition(trColorMicro).
-				HandleInput(func(ev ui.InputEvent) bool {
-					return a.cardOverlayInput(ev, box.X+box.W-50*scale, box.Y+7*scale, false)
-				}).
-				OnClick(func() { a.jumpToNotePDF(n) })
-			if pb.Hovered() && !a.editing() {
-				pb.Background(p.hover)
+			var hoverBadge style.Attr
+			if !a.editing() {
+				hoverBadge = style.Hover(style.Background(p.hover))
 			}
-			applyPressPose(pb, pb.Pressed(), a.editing())
+			pb := ui.ButtonBase().Key("page-badge").Style(
+				style.Height(badgeH), style.Padding(0, badgePadX, 0, badgePadX), style.Radius(99),
+				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+				style.Background(badgeBg), style.BorderWidth(max(.75, 1*scale)), style.BorderColor(badgeBorder),
+				hoverBadge,
+				pressPoseAttr(a.editing()),
+			).Label(label).Disabled(a.editing()).FocusRingColor(p.accent).
+				OnClick(func() { a.jumpToNotePDF(n) })
+			a.attachCardOverlayHandlers(pb, func() (float32, float32) {
+				ox, oy := getOrigin()
+				return ox + box.W - 50*scale, oy + 7*scale
+			}, false)
 			pb.Children(func() {
-				ui.Text(c, label).FontSize(9.5 * scale).
-					FontWeight(600).FontFeatures("tnum").TextColor(badgeFg).SingleLine()
+				ui.Text(label).Style(style.FontSize(9.5*scale), style.FontWeight(600), style.FontFeatures("tnum"), style.TextColor(badgeFg), style.SingleLine(true))
 			})
 		}
 
 		btn.Children(func() {
 			if node.isHeading {
-				ui.Row(c).Fill().AlignItems(ui.Center).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center)).Children(func() {
 					accentBar := ct.accent
 					if node.depth == 0 {
 						accentBar = p.accent
 					}
-					ui.Box(c).Width(max(1.8, 4.5*scale)).FillHeight().Background(accentBar).Shrink(0)
+					ui.Box().Style(style.Width(max(1.8, 4.5*scale)), style.Height(style.Fill), style.Background(accentBar), style.NoShrink(true))
 					padR := 12 * scale
 					if showFold {
 						padR = 46 * scale
 					}
-					ui.Row(c).Grow(1).MinWidth(0).FillHeight().AlignItems(ui.Center).
-						Padding(8*scale, padR, 8*scale, 10*scale).Gap(5 * scale).Children(func() {
+					ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.Align(style.Center), style.Padding(8*scale, padR, 8*scale, 10*scale), style.Gap(5*scale)).Children(func() {
 						titleColor := ct.headerInk
 						if selected {
 							titleColor = p.accent
@@ -2254,8 +2517,7 @@ func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui
 						if node.depth == 0 {
 							fontSize = 14.5 * scale
 						}
-						ui.Text(c, title).FontSize(max(3.5, fontSize)).FontWeight(700).LetterSpacing(-0.15 * scale).
-							LineHeight(1.3).TextColor(titleColor).MaxLines(2).Ellipsis("…").Grow(1).MinWidth(0)
+						ui.Text(title).Style(style.FontSize(max(3.5, fontSize)), style.FontWeight(700), style.LetterSpacing(-0.15*scale), style.LineHeight(1.3), style.TextColor(titleColor), style.MaxLines(2), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
 						renderPageBadge()
 					})
 				})
@@ -2268,26 +2530,23 @@ func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui
 				if showFold {
 					padR = 46 * scale
 				}
-				ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).
-					Padding(7*scale, padR, 7*scale, 11*scale).Gap(6 * scale).
-					Background(ct.headerBg).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.NoShrink(true), style.Align(style.Center), style.Padding(7*scale, padR, 7*scale, 11*scale), style.Gap(6*scale), style.Background(ct.headerBg)).Children(func() {
 					headerInk := ct.headerInk
 					if selected {
 						headerInk = p.accent
 					}
-					ui.Text(c, title).FontSize(max(3.5, 13*scale)).FontWeight(650).LetterSpacing(-0.1 * scale).
-						LineHeight(1.32).TextColor(headerInk).MaxLines(2).Ellipsis("…").Grow(1).MinWidth(0)
+					ui.Text(title).Style(style.FontSize(max(3.5, 13*scale)), style.FontWeight(650), style.LetterSpacing(-0.1*scale), style.LineHeight(1.32), style.TextColor(headerInk), style.MaxLines(2), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0))
 					renderPageBadge()
 				})
-				ui.Box(c).FillWidth().Height(max(.6, 1*scale)).Shrink(0).Background(ct.border.Alpha(.5))
+				ui.Box().Style(style.Width(style.Fill), style.Height(max(.6, 1*scale)), style.NoShrink(true), style.Background(ct.border.Alpha(.5)))
 			} else if !node.isFrameHead {
-				ui.Box(c).FillWidth().Height(max(2, 5*scale)).Shrink(0).Background(ct.accent.Alpha(.8))
+				ui.Box().Style(style.Width(style.Fill), style.Height(max(2, 5*scale)), style.NoShrink(true), style.Background(ct.accent.Alpha(.8)))
 			}
 
 			padX := 11 * scale
 			padY := 9 * scale
 			innerW := max(16, box.W-2*padX)
-			ui.Column(c).FillWidth().Grow(1).MinHeight(0).Padding(padY, padX).Gap(7 * scale).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Padding(padY, padX), style.Gap(7*scale)).Children(func() {
 				imgIdx := 0
 				renderImg := func(ref string) {
 					if ref == "" {
@@ -2301,10 +2560,8 @@ func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui
 					framePad := 4.5 * scale
 					frameW := max(12, innerW)
 					imgW := max(8, frameW-2*framePad)
-					ui.Box(c.Key("img-"+ref)).Width(frameW).Shrink(0).
-						Padding(framePad).Radius(6 * scale).Center().
-						Background(ui.Hex("#ffffff")).Border(max(.5, 1*scale), ct.border.Alpha(.45)).Children(func() {
-						ui.Box(c).Size(imgW, max(6, dispH)).Draw(func(p *ui.Painter, rect ui.Rect) {
+					ui.Box().Key("img-"+ref).Style(style.Width(frameW), style.NoShrink(true), style.Padding(framePad), style.Radius(6*scale), style.Align(style.Center), style.Justify(style.Center), style.Background(style.Hex("#ffffff")), style.BorderWidth(max(.5, 1*scale)), style.BorderColor(ct.border.Alpha(.45))).Children(func() {
+						ui.Box().Style(style.Width(imgW), style.Height(max(6, dispH))).Draw(func(p *ui.Painter, rect ui.Rect) {
 							a.paintMediaThumbnail(p, rect, ref)
 						})
 					})
@@ -2326,19 +2583,18 @@ func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui
 						// Ultra-zoomed-out panorama: clean proportional semantic tint lines (no ugly clipped text).
 						lines := wrapLineCount(cleaned, max(110, node.w-22), 12.2)
 						lineCount := clampInt(lines, 1, 6)
-						ui.Column(c.Key("mini-"+key)).FillWidth().Gap(3.5 * scale).Shrink(0).Children(func() {
+						ui.Column().Key("mini-"+key).Style(style.Width(style.Fill), style.Gap(3.5*scale), style.NoShrink(true)).Children(func() {
 							for li := 0; li < lineCount; li++ {
 								wFrac := float32(0.92)
 								if li == lineCount-1 && lineCount > 1 {
 									wFrac = 0.62
 								}
-								ui.Box(c).Width(innerW * wFrac).Height(max(1.5, 5*scale)).Radius(2 * scale).
-									Background(p.ink.Alpha(.18))
+								ui.Box().Style(style.Width(innerW*wFrac), style.Height(max(1.5, 5*scale)), style.Radius(2*scale), style.Background(p.ink.Alpha(.18)))
 							}
 						})
 						return
 					}
-					renderRichBlock(c.Key(key), p, blk, cleaned, max(3.2, 12.2*scale), 1.48, false)
+					renderRichBlock(p, blk, cleaned, max(3.2, 12.2*scale), 1.48, false)
 				}
 
 				useBlocks := n.BlocksCoverBody(bodyText)
@@ -2349,9 +2605,7 @@ func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui
 				renderedBlocks := 0
 				renderDivider := func(bi int) {
 					if useBlocks && len(n.Blocks) > 1 && renderedBlocks > 0 {
-						ui.Box(c.Key(fmt.Sprintf("div-%d", bi))).FillWidth().
-							Height(max(.6, 1*scale)).Shrink(0).
-							Background(ct.border.Alpha(.38))
+						ui.Box().Key(fmt.Sprintf("div-%d", bi)).Style(style.Width(style.Fill), style.Height(max(.6, 1*scale)), style.NoShrink(true), style.Background(ct.border.Alpha(.38)))
 					}
 				}
 
@@ -2391,25 +2645,26 @@ func (a *workspace) richGraphNode(c *ui.Context, p palette, node mapNode, box ui
 			if node.isHeading {
 				topOffset = max(2, (box.H-pillH)/2)
 			}
-			toggle := ui.ButtonBase(c.Key("toggle-"+node.id)).Absolute().
-				Right(7*scale).Top(topOffset).ZIndex(3).
-				Height(pillH).PaddingX(pillPadX).Gap(2.5*scale).Radius(99).Center().
-				Background(toggleBg).Border(max(.75, 1*scale), toggleBorder).
-				Transition(trColorMicro).
-				Label("展开或折叠" + title).Disabled(a.editing()).
-				HandleInput(func(ev ui.InputEvent) bool {
-					return a.cardOverlayInput(ev, box.X+box.W-40*scale, box.Y+topOffset, false)
-				}).
+			toggle := ui.ButtonBase().Key("toggle-"+node.id).Style(
+				style.Position(style.Absolute), style.Right(7*scale), style.Top(topOffset), style.ZIndex(3),
+				style.Height(pillH), style.Padding(0, pillPadX, 0, pillPadX), style.Gap(2.5*scale),
+				style.Radius(99), style.Align(style.Center), style.Justify(style.Center),
+				style.Background(toggleBg), style.BorderWidth(max(.75, 1*scale)), style.BorderColor(toggleBorder),
+				style.Hover(style.Background(p.hover)),
+				pressPoseAttr(a.editing()),
+			).Label("展开或折叠" + title).Disabled(a.editing()).
 				OnClick(func() { a.toggleBranch(node.id) })
-			if toggle.Hovered() {
-				toggle.Background(p.hover)
-			}
-			applyPressPose(toggle, toggle.Pressed(), a.editing())
+			a.attachCardOverlayHandlers(toggle, func() (float32, float32) {
+				ox, oy := getOrigin()
+				return ox + box.W - 40*scale, oy + topOffset
+			}, false)
 			toggle.Children(func() {
-				ic := ui.Icon(c, icChevronRight).Size(10*scale, 10*scale).TextColor(toggleFg).Shrink(0)
-				applyChevronPose(ic, node.expanded)
-				ui.Text(c, labelTxt).FontSize(10 * scale).
-					FontWeight(650).FontFeatures("tnum").TextColor(toggleFg).SingleLine().
+				ui.Icon(icChevronRight).Style(
+					style.Width(10*scale), style.Height(10*scale),
+					style.TextColor(toggleFg), style.NoShrink(true),
+					chevronPoseAttr(func() bool { return node.expanded }),
+				)
+				ui.Text(labelTxt).Style(style.FontSize(10*scale), style.FontWeight(650), style.FontFeatures("tnum"), style.TextColor(toggleFg), style.SingleLine(true)).
 					ContentTransition(ctNumeric(!node.expanded))
 			})
 		}
@@ -2440,102 +2695,128 @@ func (a *workspace) withInkAndCardBounds(world ui.Rect) ui.Rect {
 	return world
 }
 
-func (a *workspace) minimap(c *ui.Context, p palette, nodes []mapNode, sections []boardSection, extent ui.Rect, camX, camY, camScale, width, height float32) {
+func (a *workspace) minimap(p palette, width, height float32, getState func() ([]mapNode, []boardSection, ui.Rect, float32, float32, float32)) {
 	miniW, miniH, inset := float32(126), float32(82), float32(9)
 	if width < 700 {
 		miniW, miniH, inset = 104, 66, 7
 	}
-	if (width < 520 && a.drawing.dockOpen) || (width < 380 && a.mode == splitMode) {
+	computeGeom := func() (nodes []mapNode, sections []boardSection, extent, cam ui.Rect, camX, camY, camScale, k, x0, y0 float32) {
+		nodes, sections, extent, camX, camY, camScale = getState()
+		if camScale <= 0 {
+			camScale = 1
+		}
+		cam = ui.Rect{X: -camX / camScale, Y: -camY / camScale, W: width / camScale, H: height / camScale}
+		extent = unionRect(extent, cam)
+		extent = a.withInkAndCardBounds(extent)
+		k = min((miniW-2*inset)/max(1, extent.W), (miniH-2*inset)/max(1, extent.H))
+		x0, y0 = (miniW-extent.W*k)/2, (miniH-extent.H*k)/2
 		return
 	}
-	bottomPad := float32(16)
-	if a.drawing.dockOpen {
-		bottomPad = 78
-	}
-	cam := ui.Rect{X: -camX / camScale, Y: -camY / camScale, W: width / camScale, H: height / camScale}
-	extent = unionRect(extent, cam)
-	extent = a.withInkAndCardBounds(extent)
-	ink := &a.drawing.canvas.bounds
-	k := min((miniW-2*inset)/max(1, extent.W), (miniH-2*inset)/max(1, extent.H))
-	x0, y0 := (miniW-extent.W*k)/2, (miniH-extent.H*k)/2
-	mapRect := func(r ui.Rect) ui.Rect {
-		return ui.Rect{X: x0 + (r.X-extent.X)*k, Y: y0 + (r.Y-extent.Y)*k, W: max(1, r.W*k), H: max(1, r.H*k)}
-	}
 	center := func(x, y float32) {
+		_, _, extent, _, _, _, _, k, x0, y0 := computeGeom()
+		if k <= 0 {
+			return
+		}
 		a.panX = width/2 - (extent.X+(x-x0)/k)*a.scale
 		a.panY = height/2 - (extent.Y+(y-y0)/k)*a.scale
 		a.cancelCameraAnim()
+		a.notifyCanvas()
 	}
-	button := ui.ButtonBase(c.Key("minimap")).Absolute().Right(16).Bottom(bottomPad).ZIndex(5).Size(miniW, miniH).
-		Radius(10).Background(p.elevated).Border(1, p.border).Shadow(0, 3, 12, -2, p.shadow).
-		Transition(ui.ElementTransition{
-			Position:  true,
-			Colors:    true,
-			Shadows:   true,
-			Animation: &animLayout,
-		}).
-		Label("导航缩略图").
-		HandleInput(func(ev ui.InputEvent) bool {
-			switch ev.Kind {
-			case ui.InputPointerDown:
-				if ev.Button != 0 {
-					return false
+
+	ui.Show(func() bool {
+		a.trackInk()
+		a.trackUI()
+		return !((width < 520 && a.drawing.dockOpen) || (width < 380 && a.mode == splitMode))
+	}, func() {
+		var miniEl ui.Element
+		button := ui.ButtonBase().Key("minimap").Ref(&miniEl).Style(
+			style.Position(style.Absolute), style.Right(16),
+			style.Bottom(func() style.Length {
+				a.trackInk()
+				if a.drawing.dockOpen {
+					return style.Px(78)
 				}
-				a.minimapDragging = true
-				center(ev.X, ev.Y)
-				return true
-			case ui.InputPointerMove:
-				if !a.minimapDragging {
-					return false
+				return style.Px(16)
+			}),
+			style.ZIndex(5), style.Width(miniW), style.Height(miniH), style.Radius(10),
+			style.Background(p.elevated), style.BorderWidth(1), style.BorderColor(p.border),
+			style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 12, Spread: -2, Color: p.shadow}),
+			ui.Animate(&ui.Transition{Animation: animLayout, Position: true, Colors: true, Shadow: true}),
+		).Label("导航缩略图").
+			OnPointer(func(ev ui.PointerEvent) {
+				switch ev.Kind {
+				case ui.PointerPress:
+					if ev.Button != 0 {
+						return
+					}
+					a.minimapDragging = true
+					center(ev.X, ev.Y)
+				case ui.PointerMove:
+					if !a.minimapDragging {
+						return
+					}
+					center(ev.X, ev.Y)
+				case ui.PointerRelease, ui.PointerCancel:
+					if !a.minimapDragging {
+						return
+					}
+					a.minimapDragging = false
+					a.notifyCanvas()
 				}
-				center(ev.X, ev.Y)
-				return true
-			case ui.InputPointerUp:
-				if !a.minimapDragging {
-					return false
-				}
-				a.minimapDragging = false
-				return true
+			})
+
+		ui.Effect(func() {
+			a.trackCanvas()
+			a.trackUI()
+			a.trackInk()
+			if miniEl.Valid() {
+				miniEl.Repaint()
 			}
-			return false
 		})
-	button.Draw(func(paint *ui.Painter, rect ui.Rect) {
-		draw := func(r ui.Rect, color ui.Color, radius float32) {
-			r = mapRect(r)
-			r.X, r.Y = r.X+rect.X, r.Y+rect.Y
-			paint.Fill(r, color, radius)
-		}
-		for _, sec := range sections {
-			col := p.rule.Alpha(.45)
-			if !sec.isLeafGroup {
-				ct := cardThemeFor(p, sec.note)
-				if ct.tinted {
-					col = ct.headerBg.Alpha(.8)
+
+		button.Draw(func(paint *ui.Painter, rect ui.Rect) {
+			nodes, sections, extent, cam, _, _, _, k, x0, y0 := computeGeom()
+			ink := &a.drawing.canvas.bounds
+			mapRect := func(r ui.Rect) ui.Rect {
+				return ui.Rect{X: x0 + (r.X-extent.X)*k, Y: y0 + (r.Y-extent.Y)*k, W: max(1, r.W*k), H: max(1, r.H*k)}
+			}
+			draw := func(r ui.Rect, color style.Color, radius float32) {
+				r = mapRect(r)
+				r.X, r.Y = r.X+rect.X, r.Y+rect.Y
+				paint.Fill(r, color, radius)
+			}
+			for _, sec := range sections {
+				col := p.rule.Alpha(.45)
+				if !sec.isLeafGroup {
+					ct := cardThemeFor(p, sec.note)
+					if ct.tinted {
+						col = ct.headerBg.Alpha(.8)
+					}
 				}
+				draw(ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: sec.h}, col, 2)
 			}
-			draw(ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: sec.h}, col, 2)
-		}
-		for _, n := range nodes {
-			ct := cardThemeFor(p, a.tree.notes[n.id])
-			col := p.quiet.Alpha(.55)
-			if ct.tinted {
-				col = ct.accent.Alpha(.55)
+			for _, n := range nodes {
+				ct := cardThemeFor(p, a.tree.notes[n.id])
+				col := p.quiet.Alpha(.55)
+				if ct.tinted {
+					col = ct.accent.Alpha(.55)
+				}
+				if n.active {
+					col = p.accent.Alpha(.82)
+				}
+				draw(ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}, col, 1.5)
 			}
-			if n.active {
-				col = p.accent.Alpha(.82)
+			for _, card := range a.drawing.data.Cards {
+				draw(ui.Rect{X: card.X, Y: card.Y, W: card.W, H: card.H}, p.accent.Alpha(.55), 1.5)
 			}
-			draw(ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}, col, 1.5)
-		}
-		for _, card := range a.drawing.data.Cards {
-			draw(ui.Rect{X: card.X, Y: card.Y, W: card.W, H: card.H}, p.accent.Alpha(.55), 1.5)
-		}
-		for _, bounds := range ink.boxes {
-			draw(bounds, p.quiet.Alpha(.4), 1.5)
-		}
-		r := mapRect(cam)
-		r.X, r.Y = r.X+rect.X, r.Y+rect.Y
-		paint.Fill(r, p.accent.Alpha(.12), 2)
-		paint.StrokePath(rectPath(r), 1, p.accent)
+			for _, bounds := range ink.boxes {
+				draw(bounds, p.quiet.Alpha(.4), 1.5)
+			}
+			r := mapRect(cam)
+			r.X, r.Y = r.X+rect.X, r.Y+rect.Y
+			paint.Fill(r, p.accent.Alpha(.12), 2)
+			paint.StrokePath(rectPath(r), 1, p.accent)
+		})
 	})
 }
 
@@ -2544,7 +2825,7 @@ func rectPath(b ui.Rect) *ui.Path {
 		LineTo(b.X+b.W, b.Y+b.H).LineTo(b.X, b.Y+b.H).Close()
 }
 
-func (a *workspace) lassoMenu(c *ui.Context, p palette, camX, camY, camScale, width, height float32) {
+func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height float32) {
 	b := inkBounds(a.drawing.lasso)
 	touch := a.touchUI()
 	barH, btnH, btnPadX, fontSize, menuW := float32(30), float32(24), float32(4), float32(11.5), float32(190)
@@ -2553,61 +2834,83 @@ func (a *workspace) lassoMenu(c *ui.Context, p palette, camX, camY, camScale, wi
 	}
 	x := clamp(camX+(b.X+b.W/2)*camScale-menuW/2, 4, max(4, width-menuW))
 	y := clamp(camY+b.Y*camScale-(barH+6), 4, max(4, height-barH-4))
-	ui.Row(c.Key("lasso-menu")).Absolute().Left(x).Top(y).ZIndex(6).Height(barH).PaddingX(6).Gap(3).
-		AlignItems(ui.Center).Background(p.elevated).Radius(10).Border(1, p.border).
-		Shadow(0, 4, 14, -2, p.shadow).Transition(trFloatingBar).Children(func() {
+	ui.Row().Key("lasso-menu").Style(
+		style.Position(style.Absolute), style.Left(x), style.Top(y), style.ZIndex(6),
+		style.Height(barH), style.Padding(0, 6, 0, 6), style.Gap(3), style.Align(style.Center),
+		style.Background(p.elevated), style.Radius(10), style.BorderWidth(1), style.BorderColor(p.border),
+		style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: -2, Color: p.shadow}),
+		trFloatingBar,
+	).Children(func() {
 		for _, opt := range []segment[string]{{"转成脑图卡片", "card"}, {"换色", "color"}, {"删除", "delete"}} {
+			opt := opt
 			if opt.value == "delete" {
-				ui.Box(c).Width(1).Height(14).Background(p.rule).Margin(0, 2)
+				ui.Box().Style(style.Width(1), style.Height(14), style.Background(p.rule), style.Margin(0, 2))
 			}
-			btn := ui.ButtonBase(c.Key(opt.value)).Height(btnH).PaddingX(btnPadX).Center().Radius(6).
-				Label(opt.title).Transition(trColorMicro).OnClick(func() {
+			attr, fg, _ := actionPillButtonAttrs(p, p.secondary, opt.value == "delete", false)
+			ui.ButtonBase().Key(opt.value).Style(
+				style.Height(btnH), style.Padding(0, btnPadX, 0, btnPadX),
+				style.Align(style.Center), style.Justify(style.Center), style.Radius(6),
+				attr,
+			).Label(opt.title).OnClick(func() {
 				a.editLasso(opt.value)
 				if opt.value == "delete" {
-					a.showActionMessage("已删除选中笔迹", "撤销", func() { a.stepDrawing(true) })
+					a.showActionMessage("已删除选中笔迹", "撤销", func() {
+						a.stepDrawing(true)
+						a.notify()
+					})
 				}
+				a.notify()
+			}).Children(func() {
+				ui.Text(opt.title).Style(style.FontSize(fontSize), style.TextColor(fg))
 			})
-			fg, _ := styleActionPillButton(btn, p, p.secondary, opt.value == "delete", false)
-			btn.Children(func() { ui.Text(c, opt.title).FontSize(fontSize).TextColor(fg) })
 		}
 	})
 }
 
-func styleActionPillButton(btn ui.Element, p palette, normalFg ui.Color, danger, disabled bool) (fg, icFg ui.Color) {
+func actionPillButtonAttrs(p palette, normalFg style.Color, danger, disabled bool) (attr style.Attr, fg, icFg style.Color) {
 	fg, icFg = normalFg, p.secondary
 	if danger {
 		fg, icFg = p.danger, p.danger
 	}
 	if disabled {
 		fg, icFg = p.quiet.Alpha(.4), p.quiet.Alpha(.4)
-	} else if pressed := btn.Pressed(); pressed || btn.Hovered() {
-		switch {
-		case danger:
-			btn.Background(p.dangerWash)
-		case pressed:
-			btn.Background(p.pressed)
-		default:
-			btn.Background(p.hover)
-		}
+		return pressPoseAttr(true), fg, icFg
 	}
-	applyPressPose(btn, btn.Pressed(), disabled)
-	return fg, icFg
+	hoverBg, pressBg := p.hover, p.pressed
+	if danger {
+		hoverBg, pressBg = p.dangerWash, p.dangerWash
+	}
+	return style.Of(
+		style.Hover(style.Background(hoverBg)),
+		style.Pressed(style.Background(pressBg)),
+		pressPoseAttr(false),
+	), fg, icFg
 }
 
-func (a *workspace) canvasCard(c *ui.Context, p palette, card notebook.CanvasCard, box ui.Rect, scale float32) {
-	panel := ui.Column(c).Absolute().Left(box.X).Top(box.Y).Size(box.W, box.H).ZIndex(2).Clip().
-		IgnoreInput(a.drawing.canvasToolActive()).
-		Background(p.elevated).Border(max(1, 1.5*scale), p.accent).Radius(12*scale).
-		Shadow(0, 6*scale, 16*scale, -4*scale, p.accent.Alpha(.18)).
-		Transition(trFloatingBarStatic).
+func (a *workspace) canvasCard(p palette, card notebook.CanvasCard, box ui.Rect, scale float32, getOrigin func() (float32, float32)) {
+	panel := ui.Column().Key("card-"+card.ID).Style(
+		style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+		style.ZIndex(2), style.Overflow(style.Clip),
+		style.Background(p.elevated), style.BorderWidth(max(1, 1.5*scale)), style.BorderColor(p.accent),
+		style.Radius(12*scale),
+		style.Shadow(style.BoxShadow{X: 0, Y: 6 * scale, Blur: 16 * scale, Spread: -4 * scale, Color: p.accent.Alpha(.18)}),
+		trFloatingBarStatic,
+	).IgnoreInput(func() bool {
+		a.trackInk()
+		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
+	}).
 		ContextMenu(func(m *ui.Menu) {
-			if m.Item("删除画布卡片").Danger().Chosen() {
+			m.Item("删除画布卡片").Danger().OnClick(func() {
 				next := a.drawing.data
 				next.Cards = slices.DeleteFunc(slices.Clone(next.Cards), func(c notebook.CanvasCard) bool { return c.ID == card.ID })
 				if a.commitDrawing(next) {
-					a.showActionMessage("已删除画布卡片", "撤销", func() { a.stepDrawing(true) })
+					a.showActionMessage("已删除画布卡片", "撤销", func() {
+						a.stepDrawing(true)
+						a.notify()
+					})
+					a.notify()
 				}
-			}
+			})
 		})
 	if card.Excerpt == nil {
 		panel.Draw(func(paint *ui.Painter, rect ui.Rect) {
@@ -2615,30 +2918,32 @@ func (a *workspace) canvasCard(c *ui.Context, p palette, card notebook.CanvasCar
 		})
 	}
 	panel.Children(func() {
-		ui.Row(c).FillWidth().Padding(7*scale, 12*scale).Gap(4*scale).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, card.Title).Grow(1).MinWidth(0).FontSize(max(3.5, 13*scale)).FontWeight(650).TextColor(p.ink).SingleLine()
+		ui.Row().Style(style.Width(style.Fill), style.Padding(7*scale, 12*scale), style.Gap(4*scale), style.Align(style.Center)).Children(func() {
+			ui.Text(card.Title).Style(style.Grow(1), style.MinWidth(0), style.FontSize(max(3.5, 13*scale)), style.FontWeight(650), style.TextColor(p.ink), style.SingleLine(true))
 			if r := card.Excerpt; r != nil && scale >= .45 {
 				label := fmt.Sprintf("第 %d 页 ↗", r.Page+1)
 				pillH := 20 * scale
 				if a.touchUI() {
 					pillH = max(pillH, 26)
 				}
-				b := ui.ButtonBase(c).Height(pillH).PaddingX(max(7*scale, 8)).Center().Radius(pillH/2).
-					Background(p.tint).Border(max(.75, 1*scale), p.tintBorder).Label(label).
-					Transition(trColorMicro).
-					HandleInput(func(ev ui.InputEvent) bool {
-						return a.cardOverlayInput(ev, box.X+box.W-52*scale, box.Y+7*scale, false)
-					}).
-					OnClick(func() { a.jumpToPDF(*r) })
-				if b.Hovered() {
-					b.Background(p.hover)
-				}
-				applyPressPose(b, b.Pressed(), a.editing())
-				b.Children(func() { ui.Text(c, label).FontSize(max(10.5, 11*scale)).TextColor(p.accent).SingleLine() })
+				b := ui.ButtonBase().Style(
+					style.Height(pillH), style.Padding(0, max(7*scale, 8), 0, max(7*scale, 8)),
+					style.Align(style.Center), style.Justify(style.Center), style.Radius(pillH/2),
+					style.Background(p.tint), style.BorderWidth(max(.75, 1*scale)), style.BorderColor(p.tintBorder),
+					style.Hover(style.Background(p.hover)),
+					pressPoseAttr(a.editing()),
+				).Label(label).OnClick(func() { a.jumpToPDF(*r) })
+				a.attachCardOverlayHandlers(b, func() (float32, float32) {
+					ox, oy := getOrigin()
+					return ox + box.W - 52*scale, oy + 7*scale
+				}, false)
+				b.Children(func() {
+					ui.Text(label).Style(style.FontSize(max(10.5, 11*scale)), style.TextColor(p.accent), style.SingleLine(true))
+				})
 			}
 		})
 		if card.Excerpt != nil {
-			a.excerptPreview(c, p, *card.Excerpt)
+			a.excerptPreview(p, *card.Excerpt)
 		}
 	})
 }

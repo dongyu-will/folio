@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -78,50 +79,62 @@ func (a *workspace) setAllExpanded(expand bool) {
 	}
 }
 
-func (a *workspace) outlineView(c *ui.Context, p palette, width, height float32) {
-	items := a.outlineItems()
+func (a *workspace) outlineView(p palette, width, height float32) {
 	padX := float32(28)
 	if width < 520 {
 		padX = 14
 	}
 	streamW := min(800, max(240, width-2*padX))
 
-	ui.Scroll(c.Key("outline-scroll")).Fill().Background(p.canvas).TrackScroll(&a.outlineScroll).
-		AlignItems(ui.Center).Padding(20, padX, 40).Gap(10).Children(func() {
-		ui.Row(c).Width(streamW).Shrink(0).AlignItems(ui.Center).Gap(8).Padding(0, 2, 6).Children(func() {
-			badgePill(c, p, fmt.Sprintf("%d 条笔记", len(items)))
-			ui.Box(c).Grow(1).MinWidth(0)
-			if a.hasExpandableBranches() {
-				collapsed := a.hasCollapsedBranches()
-				label := "全部收起"
-				if collapsed {
-					label = "全部展开"
-				}
-				pillButton(c, p, label, icLayers, false, a.editing(), func() { a.setAllExpanded(collapsed) })
-			}
-		})
-
-		if len(items) == 0 {
-			ui.Box(c).Width(streamW).Padding(28).Radius(12).Background(p.surface).Border(1, p.rule).Center().Children(func() {
-				if a.hasActiveFilter() {
-					ui.Column(c).Center().Gap(8).Children(func() {
-						ui.Text(c, "当前筛选条件下暂无笔记").FontSize(13).TextColor(p.quiet)
-						pillButton(c, p, "清空筛选", icClose, true, false, a.clearFilters).Height(28)
+	ui.ScrollView().Key("outline-scroll").Style(
+		s.Width(s.Fill), s.Height(s.Fill),
+		s.Background(p.canvas), s.Align(s.Center), s.Gap(10),
+		s.Padding(20, padX, 40),
+	).TrackScroll(a.outlineScroll).Children(func() {
+		ui.Dynamic(func() {
+			a.trackUI()
+			items := a.outlineItems()
+			ui.Row().Style(s.Width(streamW), s.NoShrink(true), s.Align(s.Center), s.Gap(8), s.Padding(0, 2, 6)).Children(func() {
+				badgePill(p, fmt.Sprintf("%d 条笔记", len(items)))
+				ui.Box().Style(s.Grow(1), s.MinWidth(0))
+				if a.hasExpandableBranches() {
+					collapsed := a.hasCollapsedBranches()
+					label := "全部收起"
+					if collapsed {
+						label = "全部展开"
+					}
+					pillButton(p, label, icLayers, false, a.editing(), func() {
+						a.setAllExpanded(collapsed)
+						a.notify()
 					})
-				} else {
-					ui.Text(c, "当前分组暂无笔记").FontSize(13).TextColor(p.quiet)
 				}
 			})
-			return
-		}
 
-		for _, item := range items {
-			a.outlineCard(c.Key("outline-"+item.id), p, item, streamW, len(items) <= 60)
-		}
+			if len(items) == 0 {
+				ui.Box().Style(s.Width(streamW), s.Padding(28), s.Radius(12), s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.rule), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					if a.hasActiveFilter() {
+						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+							ui.Text("当前筛选条件下暂无笔记").Style(s.FontSize(13), s.TextColor(p.quiet))
+							pillButton(p, "清空筛选", icClose, true, false, func() {
+								a.clearFilters()
+								a.notify()
+							}).Style(s.Height(28))
+						})
+					} else {
+						ui.Text("当前分组暂无笔记").Style(s.FontSize(13), s.TextColor(p.quiet))
+					}
+				})
+				return
+			}
+
+			for _, item := range items {
+				a.outlineCard(p, item, streamW, len(items) <= 60)
+			}
+		})
 	})
 }
 
-func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, streamW float32, animateRow bool) {
+func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, animateRow bool) {
 	n := a.tree.notes[item.id]
 	title := noteTitle(n)
 	rawTitle := strings.TrimSpace(n.Title)
@@ -135,11 +148,11 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 	expanded := a.expanded != nil && a.expanded[item.id]
 	hasBody := bodyText != "" || len(imgs) > 0 || len(n.Tags) > 0
 
-	outer := ui.Row(c).Width(streamW).Shrink(0).Padding(0, 0, 0, indent).Gap(8).AlignItems(ui.Stretch)
+	var rowAnim s.Attr
 	if animateRow {
-		outer.Transition(trPanelSlideV)
+		rowAnim = trPanelSlideV
 	}
-	outer.Children(func() {
+	ui.Row().Key("orow-"+item.id).Style(s.Width(streamW), s.NoShrink(true), s.Padding(0, 0, 0, indent), s.Gap(8), s.Align(s.Stretch), rowAnim).Children(func() {
 		if item.depth > 0 {
 			railColor := ct.accent.Alpha(.45)
 			if !ct.tinted {
@@ -148,7 +161,7 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 			if selected {
 				railColor = p.accent
 			}
-			ui.Box(c).Width(2.5).Radius(1.5).Background(railColor).Margin(6, 0).Shrink(0).Transition(trColorMicro)
+			ui.Box().Style(s.Width(2.5), s.Radius(1.5), s.Background(railColor), s.Margin(6, 0), s.NoShrink(true), trColorMicro)
 		}
 
 		border := ct.border
@@ -160,47 +173,55 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 			cardBg = ct.headerBg
 		}
 		cardW := max(180, streamW-indent-10)
-		card := ui.Column(c).Grow(1).MinWidth(0).Radius(12).Clip().Background(cardBg).Border(1.2, border).Transition(trColorMicro)
+		cardShadow := s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: -1, Color: p.shadowSoft})
 		if selected {
-			card.Shadow(0, 0, 0, .85, p.accent).Shadow(0, 3, 10, -2, p.accent.Alpha(.18))
-		} else {
-			card.Shadow(0, 2, 6, -1, p.shadowSoft)
+			cardShadow = s.Shadow(
+				s.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: .85, Color: p.accent},
+				s.BoxShadow{X: 0, Y: 3, Blur: 10, Spread: -2, Color: p.accent.Alpha(.18)},
+			)
 		}
-		card.Children(func() {
+		ui.Column().Style(
+			s.Grow(1), s.MinWidth(0), s.Radius(12), s.Overflow(s.Clip),
+			s.Background(cardBg), s.BorderWidth(1.2), s.BorderColor(border),
+			cardShadow, trColorMicro,
+		).Children(func() {
 			// Header row with optional fold button on the left + clickable title area.
 			headerBg := ct.headerBg
 			if !ct.tinted && hasBody {
 				headerBg = p.shell
 			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Background(headerBg).
-				Padding(9, 12, 9, 10).Gap(6).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Background(headerBg), s.Padding(9, 12, 9, 10), s.Gap(6)).Children(func() {
 				if hasKids {
 					foldSz := float32(24)
 					if a.touchUI() {
 						foldSz = 34
 					}
-					foldBtn := ui.ButtonBase(c.Key("fold-"+item.id)).Size(foldSz, foldSz).Radius(6).Center().
-						Label("展开或折叠" + title).Disabled(a.editing()).Transition(trColorMicro).
-						OnClick(func() { a.toggleBranch(item.id) })
-					if foldBtn.Pressed() {
-						foldBtn.Background(p.pressed)
-					} else if foldBtn.Hovered() {
-						foldBtn.Background(p.hover)
-					}
-					applyPressPose(foldBtn, foldBtn.Pressed(), a.editing())
-					foldBtn.Children(func() {
-						ic := ui.Icon(c.Key("chevron"), icChevronRight).Size(13, 13).TextColor(ct.headerInk.Alpha(.75))
-						applyChevronPose(ic, expanded)
+					ui.ButtonBase().Key("fold-"+item.id).Style(
+						s.Width(foldSz), s.Height(foldSz),
+						s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
+						s.Hover(s.Background(p.hover)),
+						s.Pressed(s.Background(p.pressed)),
+						pressPoseAttr(a.editing()),
+					).Label("展开或折叠" + title).Disabled(a.editing()).OnClick(func() {
+						a.toggleBranch(item.id)
+						a.notify()
+					}).Children(func() {
+						ui.Icon(icChevronRight).Key("chevron").Style(
+							s.Width(13), s.Height(13),
+							s.TextColor(ct.headerInk.Alpha(.75)),
+							chevronPoseAttr(func() bool { return expanded }),
+						)
 					})
 				} else if ct.tinted {
-					ui.Box(c).Size(7, 7).Radius(99).Background(ct.accent).Margin(0, 2, 0, 4).Shrink(0)
+					ui.Box().Style(s.Width(7), s.Height(7), s.Radius(99), s.Background(ct.accent), s.Margin(0, 2, 0, 4), s.NoShrink(true))
 				}
 
-				openHeader := ui.ButtonBase(c.Key("open-" + item.id)).Grow(1).MinWidth(0).
-					AlignItems(ui.Center).Gap(8).Label(title).
+				ui.ButtonBase().Key("open-"+item.id).Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Label(title).
 					Disabled(a.editing()).FocusRingColor(p.accent).
-					OnClick(func() { a.openNote(item.id) })
-				openHeader.Children(func() {
+					OnClick(func() {
+						a.openNote(item.id)
+						a.notify()
+					}).Children(func() {
 					titleColor := ct.headerInk
 					if selected {
 						titleColor = p.accent
@@ -209,8 +230,7 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 					if rawTitle == "" && len(imgs) > 0 {
 						displayTitle = "手写 / 附图笔记"
 					}
-					ui.Text(c, displayTitle).FontSize(14.5).FontWeight(650).LetterSpacing(-0.15).
-						TextColor(titleColor).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+					ui.Text(displayTitle).Style(s.FontSize(14.5), s.FontWeight(650), s.LetterSpacing(-0.15), s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
 				})
 				if n.Page != nil && *n.Page > 0 {
 					pageLabel := fmt.Sprintf("第 %d 页", *n.Page)
@@ -219,28 +239,26 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 						if a.touchUI() {
 							pageBtnH = 30
 						}
-						pageBtn := ui.ButtonBase(c.Key("opage-"+item.id)).Height(pageBtnH).Padding(0, 10).Radius(99).
-							Center().Shrink(0).Label(pageLabel + " ↗").Disabled(a.editing()).
-							FocusRingColor(p.accent).Transition(trColorMicro).OnClick(func() { a.jumpToNotePDF(n) })
-						bg, bdr, fg := p.tint, p.tintBorder, p.accent
-						if !a.editing() {
-							if pageBtn.Pressed() {
-								bg = p.pressed
-							} else if pageBtn.Hovered() {
-								bg = p.hover
-							}
-						}
-						applyPressPose(pageBtn, pageBtn.Pressed(), a.editing())
-						pageBtn.Background(bg).Border(1, bdr).Children(func() {
-							ui.Text(c, pageLabel+" ↗").FontSize(11).FontWeight(600).
-								FontFeatures("tnum").TextColor(fg).SingleLine()
+						ui.ButtonBase().Key("opage-"+item.id).Style(
+							s.Height(pageBtnH), s.Padding(0, 10), s.Radius(99),
+							s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+							s.Hover(s.Background(p.hover)),
+							s.Pressed(s.Background(p.pressed)),
+							pressPoseAttr(a.editing()),
+						).Label(pageLabel + " ↗").Disabled(a.editing()).FocusRingColor(p.accent).OnClick(func() {
+							a.jumpToNotePDF(n)
+							a.notify()
+							a.notifyPDF()
+						}).Children(func() {
+							ui.Text(pageLabel+" ↗").Style(s.FontSize(11), s.FontWeight(600), s.FontFeatures("tnum"), s.TextColor(p.accent), s.SingleLine(true))
 						})
 					} else {
-						badgePill(c, p, pageLabel)
+						badgePill(p, pageLabel)
 					}
 				}
 				if hasKids {
-					badgePill(c, p, fmt.Sprintf("%d 项", len(kids)))
+					badgePill(p, fmt.Sprintf("%d 项", len(kids)))
 				}
 				if !a.editing() {
 					selectAnd := func(fn func()) func() {
@@ -248,38 +266,38 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 							a.selected = item.id
 							a.activeTrail = a.tree.trail(item.id)
 							fn()
+							a.notify()
 						}
 					}
 					actSz := float32(26)
 					if a.touchUI() {
 						actSz = 32
 					}
-					designToolbarButton(c, p, icEdit, "编辑笔记", actSz, false, a.busy, selectAnd(a.startEditNote))
-					designToolbarButton(c, p, icPlus, "新建子笔记", actSz, false, a.busy, selectAnd(a.startAddChild))
+					designToolbarButton(p, icEdit, "编辑笔记", actSz, false, a.busy, selectAnd(a.startEditNote))
+					designToolbarButton(p, icPlus, "新建子笔记", actSz, false, a.busy, selectAnd(a.startAddChild))
 					if item.id != "" {
-						iconButton(c, p, icSettingDelete, "删除笔记", false, a.busy, selectAnd(a.confirmDeleteNote))
+						iconButton(p, icSettingDelete, "删除笔记", false, a.busy, selectAnd(a.confirmDeleteNote))
 					}
 				}
 			})
 
 			if hasBody {
-				ui.Box(c).FillWidth().Height(1).Background(ct.border.Alpha(.45))
+				ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(ct.border.Alpha(.45)))
 				if a.reciteMode && !a.revealedNotes[item.id] {
-					occlude := ui.ButtonBase(c.Key("orec-" + item.id)).FillWidth().Padding(14).
-						Center().Background(p.tint.Alpha(.7)).Label("点击揭晓内容").
-						Transition(trCrossfade).
-						OnClick(func() {
-							a.setNoteRevealed(item.id, true)
-							hapticLight()
-						})
-					applyPressPose(occlude, occlude.Pressed(), false)
-					occlude.Children(func() {
-						ui.Text(c, "点击揭晓内容").FontSize(12.5).FontWeight(600).TextColor(p.accent)
+					ui.ButtonBase().Key("orec-"+item.id).Style(
+						s.Width(s.Fill), s.Padding(14), s.Align(s.Center), s.Justify(s.Center),
+						s.Background(p.tint.Alpha(.7)), trCrossfadePress,
+					).Label("点击揭晓内容").OnClick(func() {
+						a.setNoteRevealed(item.id, true)
+						hapticLight()
+						a.notify()
+					}).Children(func() {
+						ui.Text("点击揭晓内容").Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(p.accent))
 					})
 					return
 				}
 				imgMaxW := max(140, cardW-44)
-				ui.Column(c.Key("obody-"+item.id)).FillWidth().Padding(12, 16, 14).Gap(10).Transition(trCrossfade).Children(func() {
+				ui.Column().Key("obody-"+item.id).Style(s.Width(s.Fill), s.Gap(10), s.Padding(12, 16, 14), trCrossfade).Children(func() {
 					renderOutlineImg := func(ref string) bool {
 						iw, ih := a.imageDims(ref)
 						if iw <= 0 || ih <= 0 {
@@ -291,17 +309,17 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 							dispH = 340
 							dispW = max(16, dispH*float32(iw)/float32(max(1, ih)))
 						}
-						imgBtn := ui.ButtonBase(c.Key("oimg-"+ref)).AlignSelf(ui.Start).Radius(8).
-							Padding(8).Background(ui.Hex("#ffffff")).Border(1, ct.border.Alpha(.5)).
-							Transition(trColorMicro).Label("放大" + title + "的附图").OnClick(func() { a.preview = ref })
-						if imgBtn.Pressed() {
-							imgBtn.Border(1, p.accent)
-						} else if imgBtn.Hovered() {
-							imgBtn.Border(1, p.accent.Alpha(.65))
-						}
-						applyPressPose(imgBtn, imgBtn.Pressed(), false)
-						imgBtn.Children(func() {
-							ui.Box(c).Size(dispW, dispH).Draw(func(p *ui.Painter, rect ui.Rect) {
+						ui.ButtonBase().Key("oimg-"+ref).Style(
+							s.AlignSelf(s.Start), s.Radius(8), s.Padding(8),
+							s.Background(s.Hex("#ffffff")), s.BorderWidth(1), s.BorderColor(ct.border.Alpha(.5)),
+							s.Hover(s.BorderColor(p.accent.Alpha(.65))),
+							s.Pressed(s.BorderColor(p.accent)),
+							pressPoseAttr(false),
+						).Label("放大" + title + "的附图").OnClick(func() {
+							a.preview = ref
+							a.notify()
+						}).Children(func() {
+							ui.Box().Style(s.Width(dispW), s.Height(dispH)).Draw(func(p *ui.Painter, rect ui.Rect) {
 								a.paintMediaThumbnail(p, rect, ref)
 							})
 						})
@@ -313,14 +331,12 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 					}
 					useBlocks := n.BlocksCoverBody(bodyText)
 					if !useBlocks && bodyText != "" {
-						ui.Text(c, bodyText).FillWidth().FontSize(13.5).LineHeight(1.62).
-							TextColor(p.ink).Selectable()
+						ui.Text(bodyText).Style(s.Width(s.Fill), s.FontSize(13.5), s.LineHeight(1.62), s.TextColor(p.ink)).Selectable()
 					}
 					renderedBlocks := 0
 					addBlockDivider := func(bi int) {
 						if renderedBlocks > 0 && useBlocks && len(n.Blocks) > 1 {
-							ui.Box(c.Key(fmt.Sprintf("odiv-%d", bi))).FillWidth().Height(1).
-								Shrink(0).Background(ct.border.Alpha(.38))
+							ui.Box().Key(fmt.Sprintf("odiv-%d", bi)).Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(ct.border.Alpha(.38)))
 						}
 					}
 					for bi, blk := range n.Blocks {
@@ -333,12 +349,15 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 							}
 						} else if useBlocks && blockPlainText(blk) != "" {
 							addBlockDivider(bi)
-							renderRichBlock(c.Key(fmt.Sprintf("oblk-%d", bi)), p, blk, blk.Text, 13.5, 1.62, true)
+							renderRichBlock(p, blk, blk.Text, 13.5, 1.62, true)
 							renderedBlocks++
 						}
 					}
 					if len(n.Tags) > 0 {
-						tagPillsRowAction(c, p, n.Tags, a.applyTagFilter)
+						tagPillsRowAction(p, n.Tags, func(tag string) {
+							a.applyTagFilter(tag)
+							a.notify()
+						})
 					}
 				})
 			}
@@ -346,29 +365,33 @@ func (a *workspace) outlineCard(c *ui.Context, p palette, item outlineItem, stre
 	})
 }
 
-func tagPillsRowAction(c *ui.Context, p palette, tags []string, onTag func(string)) {
+func tagPillsRowAction(p palette, tags []string, onTag func(string)) {
 	if len(tags) == 0 {
 		return
 	}
-	ui.Row(c).FillWidth().Wrap().Gap(6).Shrink(0).Children(func() {
+	ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.NoShrink(true)).Children(func() {
 		for i, raw := range tags {
 			clean := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(raw), "#"))
 			if clean == "" {
 				continue
 			}
 			label := "#" + clean
-			key := c.Key(fmt.Sprintf("tag-%d", i))
+			key := fmt.Sprintf("tag-%d", i)
+			pillStyle := s.Of(
+				s.Height(21), s.Padding(0, 8), s.Radius(99),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder.Alpha(.7)),
+			)
 			var pill ui.Element
 			if onTag != nil {
-				pill = ui.ButtonBase(key).Transition(trColorMicro).Label(label).Tooltip("按标签筛选").
+				pill = ui.ButtonBase().Key(key).Style(pillStyle, s.Hover(s.Background(p.hover)), pressPoseAttr(false)).
+					Label(label).Tooltip("按标签筛选").
 					OnClick(func() { onTag(clean) })
-				applyPressPose(pill, pill.Pressed(), false)
 			} else {
-				pill = ui.Row(key)
+				pill = ui.Row().Key(key).Style(pillStyle)
 			}
-			pill.Height(21).Padding(0, 8).Radius(99).Center().Shrink(0).
-				Background(p.tint).Border(1, p.tintBorder.Alpha(.7)).Children(func() {
-				ui.Text(c, label).FontSize(11).FontWeight(550).TextColor(p.accent).SingleLine()
+			pill.Children(func() {
+				ui.Text(label).Style(s.FontSize(11), s.FontWeight(550), s.TextColor(p.accent), s.SingleLine(true))
 			})
 		}
 	})

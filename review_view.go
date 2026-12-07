@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -99,6 +100,7 @@ func (a *workspace) startReview() {
 	queue := a.collectReviewCandidates()
 	if len(queue) == 0 {
 		a.showMessage("当前没有可供背诵的内容卡片", false)
+		a.notify()
 		return
 	}
 	a.cardMenuOpen = false
@@ -110,6 +112,7 @@ func (a *workspace) startReview() {
 	a.reviewKnown = make(map[string]bool)
 	a.reviewOpen = true
 	hapticSelection()
+	a.notify()
 }
 
 func (a *workspace) shuffleReview() {
@@ -122,6 +125,7 @@ func (a *workspace) shuffleReview() {
 	a.reviewDir = 0
 	a.reviewStep++
 	hapticLight()
+	a.notify()
 }
 
 func (a *workspace) markReviewCard(known bool) {
@@ -150,131 +154,165 @@ func (a *workspace) markReviewCard(known bool) {
 	hapticLight()
 }
 
-func (a *workspace) reviewModal(c *ui.Context, p palette, paneW, paneH float32) {
+func (a *workspace) reviewModal(p palette, paneW, paneH float32) {
 	modalW, modalH := modalDimensions(paneW, paneH, 96, 520, 760, 56, 460, 680)
-	closeReview := func() { a.reviewOpen = false }
+	closeReview := func() {
+		a.reviewOpen = false
+		a.notify()
+	}
 
-	ui.ButtonBase(c.Key("review-modal-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-		Label("关闭抽卡背诵").Background(p.scrim).Transition(trScrim).OnClick(closeReview)
-	card := ui.Column(c.Key("review-modal-card")).ZIndex(16).Width(modalW).Height(modalH).Radius(14).Clip().
-		Background(p.elevated).Border(1, p.border).
-		InsetShadow(0, 1, 0, 0, p.specular).
-		Shadow(0, 20, 48, -10, p.modalShadow).
-		Transition(trModalCard)
-	card.Children(func() {
-		ui.Row(c).Height(50).FillWidth().Shrink(0).PaddingX(16).Gap(8).AlignItems(ui.Center).
-			Background(p.surface).Children(func() {
-			ui.Icon(c, icBook).Size(15, 15).TextColor(p.accent).Shrink(0)
-			ui.Text(c, "抽卡背诵").FontSize(14).FontWeight(650).TextColor(p.ink).SingleLine()
-			total := len(a.reviewQueue)
-			curNum := min(a.reviewIndex+1, total)
-			badgePill(c, p, fmt.Sprintf("第 %d / %d 张 · 已掌握 %d", curNum, total, len(a.reviewKnown)))
-			ui.Box(c).Grow(1).MinWidth(0)
-			if a.reviewIndex < total-1 {
-				pillButton(c, p, "随机打乱", icLayers, false, false, a.shuffleReview).Height(28)
-			}
-			iconButton(c, p, icClose, "关闭抽卡背诵", false, false, closeReview)
+	ui.ButtonBase().Key("review-modal-scrim").Style(
+		style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
+		style.Background(p.scrim), trScrim,
+	).Label("关闭抽卡背诵").OnClick(closeReview)
+	ui.Column().Key("review-modal-card").Style(
+		style.ZIndex(16), style.Width(modalW), style.Height(modalH),
+		style.Radius(14), style.Overflow(style.Clip),
+		style.Background(p.elevated), style.BorderWidth(1), style.BorderColor(p.border),
+		style.Shadow(
+			style.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+			style.BoxShadow{X: 0, Y: 20, Blur: 48, Spread: -10, Color: p.modalShadow},
+		),
+		trModalCard,
+	).Children(func() {
+		ui.Row().Style(style.Height(50), style.Width(style.Fill), style.NoShrink(true), style.Padding(0, 16, 0, 16), style.Gap(8), style.Align(style.Center), style.Background(p.surface)).Children(func() {
+			ui.Icon(icBook).Style(style.Width(15), style.Height(15), style.TextColor(p.accent), style.NoShrink(true))
+			ui.Text("抽卡背诵").Style(style.FontSize(14), style.FontWeight(650), style.TextColor(p.ink), style.SingleLine(true))
+			ui.Dynamic(func() {
+				a.trackUI()
+				total := len(a.reviewQueue)
+				curNum := min(a.reviewIndex+1, total)
+				badgePill(p, fmt.Sprintf("第 %d / %d 张 · 已掌握 %d", curNum, total, len(a.reviewKnown)))
+			})
+			ui.Box().Style(style.Grow(1), style.MinWidth(0))
+			ui.Show(func() bool {
+				a.trackUI()
+				return a.reviewIndex < len(a.reviewQueue)-1
+			}, func() {
+				pillButton(p, "随机打乱", icLayers, false, false, func() {
+					a.shuffleReview()
+					a.notify()
+				}).Style(style.Height(28))
+			})
+			iconButton(p, icClose, "关闭抽卡背诵", false, false, closeReview)
 		})
-		horizontalRule(c, p)
+		horizontalRule(p)
 
-		dir := float32(a.reviewDir)
-		ui.Box(c.Key("review-stage")).Grow(1).FillWidth().MinHeight(0).Clip().
-			ChildExit(childExitSlide(dir)).Children(func() {
-			if a.reviewIndex >= len(a.reviewQueue) {
-				ui.Column(c.Key("review-complete")).Absolute().Fill().Center().Padding(28).Gap(14).
-					Transition(trPageSlide(dir)).Children(func() {
-					checkIcon := ui.Icon(c, icCheck).Size(32, 32).TextColor(p.accent)
-					entered := ui.Local(checkIcon, "entered", func() bool { return false })
-					pose := ui.Pose{Scale: 1}
-					if !*entered {
-						pose = ui.Pose{Scale: 0.7, Fade: 0.4}
-						*entered = true
-						c.Invalidate()
-					}
-					checkIcon.AnimatePose(pose, animControl)
-					ui.Text(c, "本轮背诵已完成").FontSize(19).FontWeight(700).TextColor(p.ink)
-					ui.Text(c, fmt.Sprintf("共巩固 %d 张笔记卡片", len(a.reviewQueue))).FontSize(13).TextColor(p.quiet)
-					ui.Row(c).Gap(10).Padding(8, 0, 0).Children(func() {
-						pillButton(c, p, "重新开始", icUpdateRefresh, false, false, func() {
-							a.reviewIndex = 0
-							a.reviewRevealed = false
-							a.reviewKnown = make(map[string]bool)
-							a.reviewDir = -1
-							a.reviewStep++
-						}).Height(34)
-						primaryButton(c, p, "完成", nil, false, closeReview).Height(34)
-					})
-				})
-				return
-			}
-
-			curID := a.reviewQueue[a.reviewIndex]
-			n := a.tree.notes[curID]
-			cardKey := fmt.Sprintf("review-card-%d-%d", a.reviewStep, a.reviewIndex)
-			ui.Scroll(c.Key(cardKey)).Absolute().Fill().Padding(20, 24).Gap(12).
-				Transition(trPageSlide(dir)).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-					if pid := a.tree.parent[curID]; pid != "" && pid != a.tree.root {
-						badgePill(c, p, noteTitle(a.tree.notes[pid]))
-					}
-					if n.Page != nil && *n.Page > 0 && len(a.tree.book.Documents) > 0 {
-						pillButton(c, p, fmt.Sprintf("第 %d 页 ↗", *n.Page), icPage, false, false, func() {
-							a.reviewOpen = false
-							a.jumpToNotePDF(n)
-						}).Height(24)
-					}
-				})
-				ui.Text(c, noteTitle(n)).FontSize(20).FontWeight(700).TextColor(p.ink).LineHeight(1.3)
-				if len(n.Tags) > 0 {
-					tagPillsRowAction(c, p, n.Tags, nil)
-				}
-				horizontalRule(c, p)
-				if !a.reviewRevealed {
-					reveal := ui.ButtonBase(c.Key("review-reveal-box")).FillWidth().MinHeight(140).Radius(12).
-						Center().Background(p.tint).Border(1, p.tintBorder).Label("显示答案（空格）").
-						FocusRingColor(p.accent).Transition(trCrossfade).OnClick(func() {
-						a.reviewRevealed = true
-						hapticLight()
-					})
-					applyPressPose(reveal, reveal.Pressed(), false)
-					reveal.Children(func() {
-						ui.Column(c).Center().Gap(6).Children(func() {
-							ui.Text(c, "点击显示答案").FontSize(14).FontWeight(650).TextColor(p.accent)
-							ui.Text(c, "先回忆要点，再核对正文与附图（按空格键揭晓）").FontSize(12).TextColor(p.secondary)
+		ui.Box().Key("review-stage").Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Overflow(style.Clip)).
+			ChildExit(childExitSlide(float32(a.reviewDir))...).Children(func() {
+			ui.DynamicOn(func() string {
+				a.trackUI()
+				return fmt.Sprintf("%d:%d:%v", a.reviewStep, a.reviewIndex, a.reviewRevealed)
+			}, func(_ string) {
+				dir := float32(a.reviewDir)
+				if a.reviewIndex >= len(a.reviewQueue) {
+					ui.Column().Key("review-complete").Style(
+						style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill),
+						style.Align(style.Center), style.Justify(style.Center), style.Padding(28), style.Gap(14),
+						trPageSlide(dir),
+					).Children(func() {
+						ui.Icon(icCheck).Style(
+							style.Width(32), style.Height(32), style.TextColor(p.accent),
+							style.Enter(style.Scale(0.7), style.Opacity(0.6)),
+							ui.Animate(&ui.Transition{Pose: true, Opacity: true, Animation: animControl}),
+						)
+						ui.Text("本轮背诵已完成").Style(style.FontSize(19), style.FontWeight(700), style.TextColor(p.ink))
+						ui.Textf("共巩固 %d 张笔记卡片", len(a.reviewQueue)).Style(style.FontSize(13), style.TextColor(p.quiet))
+						ui.Row().Style(style.Gap(10), style.Padding(8, 0, 0)).Children(func() {
+							pillButton(p, "重新开始", icUpdateRefresh, false, false, func() {
+								a.reviewIndex = 0
+								a.reviewRevealed = false
+								a.reviewKnown = make(map[string]bool)
+								a.reviewDir = -1
+								a.reviewStep++
+								a.notify()
+							}).Style(style.Height(34))
+							primaryButton(p, "完成", nil, false, closeReview).Style(style.Height(34))
 						})
 					})
-				} else {
-					ui.Column(c.Key("review-answer-body")).FillWidth().Gap(12).Shrink(0).
-						Transition(trCrossfade).Children(func() {
-						a.noteContent(c, p, n, modalW-52)
-					})
+					return
 				}
+
+				curID := a.reviewQueue[a.reviewIndex]
+				n := a.tree.notes[curID]
+				cardKey := fmt.Sprintf("review-card-%d-%d", a.reviewStep, a.reviewIndex)
+				ui.ScrollView().Key(cardKey).Style(
+					style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill),
+					style.Padding(20, 24), style.Gap(12), trPageSlide(dir),
+				).Children(func() {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+						if pid := a.tree.parent[curID]; pid != "" && pid != a.tree.root {
+							badgePill(p, noteTitle(a.tree.notes[pid]))
+						}
+						if n.Page != nil && *n.Page > 0 && len(a.tree.book.Documents) > 0 {
+							pillButton(p, fmt.Sprintf("第 %d 页 ↗", *n.Page), icPage, false, false, func() {
+								a.reviewOpen = false
+								a.jumpToNotePDF(n)
+								a.notify()
+								a.notifyPDF()
+							}).Style(style.Height(24))
+						}
+					})
+					ui.Text(noteTitle(n)).Style(style.FontSize(20), style.FontWeight(700), style.TextColor(p.ink), style.LineHeight(1.3))
+					if len(n.Tags) > 0 {
+						tagPillsRowAction(p, n.Tags, nil)
+					}
+					horizontalRule(p)
+					if !a.reviewRevealed {
+						ui.ButtonBase().Key("review-reveal-box").Style(
+							style.Width(style.Fill), style.MinHeight(140), style.Radius(12),
+							style.Align(style.Center), style.Justify(style.Center),
+							style.Background(p.tint), style.BorderWidth(1), style.BorderColor(p.tintBorder),
+							trCrossfadePress,
+						).Label("显示答案（空格）").FocusRingColor(p.accent).OnClick(func() {
+							a.reviewRevealed = true
+							hapticLight()
+							a.notify()
+						}).Children(func() {
+							ui.Column().Style(style.Align(style.Center), style.Justify(style.Center), style.Gap(6)).Children(func() {
+								ui.Text("点击显示答案").Style(style.FontSize(14), style.FontWeight(650), style.TextColor(p.accent))
+								ui.Text("先回忆要点，再核对正文与附图（按空格键揭晓）").Style(style.FontSize(12), style.TextColor(p.secondary))
+							})
+						})
+					} else {
+						ui.Column().Key("review-answer-body").Style(style.Width(style.Fill), style.Gap(12), style.NoShrink(true), trCrossfade).Children(func() {
+							a.noteContent(p, n, modalW-52)
+						})
+					}
+				})
 			})
 		})
 
-		if a.reviewIndex < len(a.reviewQueue) {
-			horizontalRule(c, p)
-			ui.Box(c.Key("review-actions-host")).Height(56).FillWidth().Shrink(0).Background(p.surface).Children(func() {
-				if !a.reviewRevealed {
-					ui.Row(c.Key("review-actions-hidden")).Absolute().Fill().PaddingX(20).Gap(10).
-						AlignItems(ui.Center).Center().Transition(trCrossfade).Children(func() {
-						primaryButton(c, p, "显示答案", nil, false, func() {
+		ui.Show(func() bool {
+			a.trackUI()
+			return a.reviewIndex < len(a.reviewQueue)
+		}, func() {
+			horizontalRule(p)
+			ui.Box().Key("review-actions-host").Style(style.Height(56), style.Width(style.Fill), style.NoShrink(true), style.Background(p.surface)).Children(func() {
+				ui.Show(func() bool {
+					a.trackUI()
+					return !a.reviewRevealed
+				}, func() {
+					ui.Row().Key("review-actions-hidden").Style(style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill), style.Padding(0, 20, 0, 20), style.Gap(10), style.Align(style.Center), style.Justify(style.Center), trCrossfade).Children(func() {
+						primaryButton(p, "显示答案", nil, false, func() {
 							a.reviewRevealed = true
 							hapticLight()
-						}).Height(34)
+							a.notify()
+						}).Style(style.Height(34))
 					})
-				} else {
-					ui.Row(c.Key("review-actions-revealed")).Absolute().Fill().PaddingX(20).Gap(10).
-						AlignItems(ui.Center).Center().Transition(trCrossfade).Children(func() {
-						pillButton(c, p, "再记一遍", icUpdateRefresh, true, false, func() {
+				}, func() {
+					ui.Row().Key("review-actions-revealed").Style(style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill), style.Padding(0, 20, 0, 20), style.Gap(10), style.Align(style.Center), style.Justify(style.Center), trCrossfade).Children(func() {
+						pillButton(p, "再记一遍", icUpdateRefresh, true, false, func() {
 							a.markReviewCard(false)
-						}).Height(34)
-						primaryButton(c, p, "已掌握", icCheck, false, func() {
+							a.notify()
+						}).Style(style.Height(34))
+						primaryButton(p, "已掌握", icCheck, false, func() {
 							a.markReviewCard(true)
-						}).Height(34)
+							a.notify()
+						}).Style(style.Height(34))
 					})
-				}
+				})
 			})
-		}
+		})
 	})
 }

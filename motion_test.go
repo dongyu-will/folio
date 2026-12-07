@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -140,20 +141,20 @@ func TestFadeTrackerExpiryAndAutoPrune(t *testing.T) {
 }
 
 func TestButtonTransitionsAndBadgeNumericSettle(t *testing.T) {
-	count := 3
+	count := ui.NewSignal(3)
 	clicks := 0
-	view := func(c *ui.Context) {
+	view := func() {
 		p := light
-		ui.Column(c).Fill().Padding(24).Gap(12).Children(func() {
-			primaryButton(c, p, "主要按钮", nil, false, func() { clicks++ })
-			pillButton(c, p, "次要按钮", nil, true, false, func() {})
-			iconButton(c, p, icPlus, "添加", false, false, func() {})
-			badgePill(c, p, fmt.Sprintf("%d 条笔记", count))
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(24), style.Gap(12)).Children(func() {
+			primaryButton(p, "主要按钮", nil, false, func() { clicks++ })
+			pillButton(p, "次要按钮", nil, true, false, func() {})
+			iconButton(p, icPlus, "添加", false, false, func() {})
+			badgePill(p, func() string { return fmt.Sprintf("%d 条笔记", count.Get()) })
 		})
 	}
 	tt := ui.NewTester(view, 400, 300)
 	tt.Frame()
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected no pending frame on idle initial render")
 	}
 
@@ -162,84 +163,83 @@ func TestButtonTransitionsAndBadgeNumericSettle(t *testing.T) {
 		t.Fatal("primaryButton not found")
 	}
 	cx, cy := rect.X+rect.W/2, rect.Y+rect.H/2
-	tt.Press(cx, cy)
-	if !tt.FramePending() {
+	tt.Press(ui.Point{X: cx, Y: cy}, 0)
+	if !tt.FrameRequested() {
 		t.Fatal("expected pending frame while primaryButton press pose/color animates")
 	}
 	tt.Advance(400 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected primaryButton press animation to settle after 400ms")
 	}
 
-	tt.Release(cx, cy)
+	tt.Release(ui.Point{X: cx, Y: cy})
 	if clicks != 1 {
 		t.Fatalf("expected 1 click, got %d", clicks)
 	}
 	tt.Advance(400 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected button release animation to settle cleanly")
 	}
 
 	// Update badge numeric text and verify smooth settle to idle.
-	count = 14
+	count.Set(14)
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("expected pending frame when badgePill numeric count changes")
 	}
 	tt.Advance(500 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected badgePill numeric ContentTransition to settle after 500ms")
 	}
 }
 
 func TestErrorShakeAndReduceMotionBehavior(t *testing.T) {
-	var run uint64
-	showModal := false
-	view := func(c *ui.Context) {
+	run := ui.NewSignal[uint64](0)
+	showModal := ui.NewSignal(false)
+	view := func() {
 		p := light
-		ui.Box(c).Fill().Children(func() {
-			card := ui.Box(c).Key("shake-box").Size(120, 40).Background(p.surface)
-			applyErrorShake(card, run)
-			if showModal {
-				ui.Box(c).Key("modal-card").Size(200, 120).Background(p.elevated).Transition(trModalCard)
-			}
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			ui.Box().Key("shake-box").Style(style.Width(120), style.Height(40), style.Background(p.surface), errorShakeAttr(run.Get))
+			ui.Show(showModal.Get, func() {
+				ui.Box().Key("modal-card").Style(style.Width(200), style.Height(120), style.Background(p.elevated), trModalCard)
+			})
 		})
 	}
 	tt := ui.NewTester(view, 400, 300)
 	tt.Frame()
-	if tt.FramePending() {
-		t.Fatal("expected FramePending() == false when shake run == 0")
+	if tt.FrameRequested() {
+		t.Fatal("expected FrameRequested() == false when shake run == 0")
 	}
 
-	run = 1
+	run.Set(1)
 	tt.Frame()
-	if !tt.FramePending() {
-		t.Fatal("expected FramePending() == true while error shake plays")
+	if !tt.FrameRequested() {
+		t.Fatal("expected FrameRequested() == true while error shake plays")
 	}
 	tt.Advance(320 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected error shake to settle after 320ms")
 	}
 
 	// Under ReduceMotion, positional keyframes snap immediately.
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-	run = 2
+	run.Set(2)
 	tt.Frame()
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected error shake not to animate under ReduceMotion")
 	}
 
 	// Modal open/close settles cleanly even with ReduceMotion (opacity fade still settles).
-	showModal = true
+	showModal.Set(true)
 	tt.Frame()
 	tt.Advance(400 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected modal open to settle under ReduceMotion")
 	}
-	showModal = false
+	showModal.Set(false)
 	tt.Frame()
 	tt.Advance(400 * time.Millisecond)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("expected modal close to settle under ReduceMotion")
 	}
 }

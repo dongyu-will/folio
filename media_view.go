@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -162,7 +163,7 @@ func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string)
 						scale := min(rect.W/float32(bw), rect.H/float32(bh))
 						dw, dh := float32(bw)*scale, float32(bh)*scale
 						dst := ui.Rect{X: rect.X + (rect.W-dw)/2, Y: rect.Y + (rect.H-dh)/2, W: dw, H: dh}
-						p.ImageRegion(bitmap, ui.Rect{}, dst, ui.ImageOptions{Tint: ui.RGBA(255, 255, 255, alpha)})
+						p.ImageRegion(bitmap, ui.Rect{}, dst, ui.ImageOptions{Tint: s.RGBA(255, 255, 255, alpha)})
 						return
 					}
 				}
@@ -172,10 +173,10 @@ func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string)
 		return
 	}
 	if settled {
-		p.Fill(rect, ui.RGBA(140, 140, 148, .12), 6)
+		p.Fill(rect, s.RGBA(140, 140, 148, .12), 6)
 		pad := clamp(min(rect.W, rect.H)*.28, 6, 18)
 		cx, cy := rect.X+rect.W/2, rect.Y+rect.H/2
-		col := ui.RGBA(140, 140, 148, .42)
+		col := s.RGBA(140, 140, 148, .42)
 		p.Line(cx-pad/2, cy-pad/2, cx+pad/2, cy+pad/2, 1.5, col)
 		p.Line(cx-pad/2, cy+pad/2, cx+pad/2, cy-pad/2, 1.5, col)
 	} else {
@@ -186,7 +187,7 @@ func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string)
 			alpha = float32(0.06 + 0.05*wave)
 			p.AnimationFrame()
 		}
-		p.Fill(rect, ui.RGBA(128, 128, 136, alpha), 6)
+		p.Fill(rect, s.RGBA(128, 128, 136, alpha), 6)
 	}
 }
 

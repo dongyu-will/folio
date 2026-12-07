@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -26,25 +27,27 @@ const (
 )
 
 type pdfState struct {
-	document    string
-	page        int
-	displayed   pdfDisplay
-	cache       map[pageRef]renderedPDFPage
-	recent      []pageRef
-	thumbs      map[pageRef]renderedPDFPage
-	thumbRecent []pageRef
-	foreground  *pageRef
-	background  *pdfBackground
-	nightWork   bool
-	prefetchRef pageRef
-	prefetchAt  time.Time
-	qualityRef  pageRef
-	qualitySide int
-	qualityAt   time.Time
-	counts      map[string]int
-	serial      int
+	document       string
+	page           int
+	displayed      pdfDisplay
+	cache          map[pageRef]renderedPDFPage
+	recent         []pageRef
+	thumbs         map[pageRef]renderedPDFPage
+	thumbRecent    []pageRef
+	foreground     *pageRef
+	background     *pdfBackground
+	nightWork      bool
+	prefetchRef    pageRef
+	prefetchAt     time.Time
+	prefetchCancel func()
+	qualityRef     pageRef
+	qualitySide    int
+	qualityAt      time.Time
+	qualityCancel  func()
+	counts         map[string]int
+	serial         int
 
-	scroll                   ui.ScrollState
+	scroll                   *ui.ScrollState
 	zoom                     float32
 	lastZoomVPX, lastZoomVPY float32
 	lastZoomAt               time.Time
@@ -59,7 +62,7 @@ type pdfState struct {
 	highlightSelectedAt      string
 
 	thumbsOpen   bool
-	thumbScroll  ui.ScrollState
+	thumbScroll  *ui.ScrollState
 	searchOpen   bool
 	searchQuery  string
 	searchHits   []pdfSearchHit
@@ -69,25 +72,56 @@ type pdfState struct {
 	searchDone   bool
 	searchErr    string
 	searchSeq    uint64
-	searchScroll ui.ScrollState
+	searchScroll *ui.ScrollState
 	now          time.Time
 }
 
 type pdfDisplay struct {
 	ref    pageRef
 	page   renderedPDFPage
-	scroll ui.ScrollState
+	scroll *ui.ScrollState
+}
+
+func ensurePDFScroll(sp **ui.ScrollState) *ui.ScrollState {
+	if *sp == nil {
+		*sp = ui.NewScrollState()
+	}
+	return *sp
+}
+
+func (a *workspace) syncPDFJump(text string) {
+	a.pdf.jumpPageText = text
+	if a.sigPDFJump != nil {
+		a.sigPDFJump.Set(text)
+	}
+}
+
+func (a *workspace) setPDFTOC(open bool) {
+	a.pdfTOCOpen = open
+	if a.sigPDFTOC != nil {
+		a.sigPDFTOC.Set(open)
+	}
 }
 
 func (a *workspace) resetPDF(documents []notebook.Document) {
+	if a.pdf.prefetchCancel != nil {
+		a.pdf.prefetchCancel()
+	}
+	if a.pdf.qualityCancel != nil {
+		a.pdf.qualityCancel()
+	}
 	a.pdf = pdfState{
-		serial:     a.pdf.serial + 1,
-		marginOpen: a.settings.PDFMarginOpen,
-		margin:     a.settings.PDFMargin,
+		serial:       a.pdf.serial + 1,
+		marginOpen:   a.settings.PDFMarginOpen,
+		margin:       a.settings.PDFMargin,
+		scroll:       ui.NewScrollState(),
+		thumbScroll:  ui.NewScrollState(),
+		searchScroll: ui.NewScrollState(),
+		displayed:    pdfDisplay{scroll: ui.NewScrollState()},
 	}
 	a.maskFades.clear()
 	a.pdfHighlightNoteID = ""
-	a.pdfTOCOpen = false
+	a.setPDFTOC(false)
 	a.mode = canvasMode
 	if len(documents) > 0 {
 		a.pdf.document = documents[0].ID
@@ -99,14 +133,29 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 			a.mode = pdfMode
 		}
 	}
+	if a.sigPDFJump != nil {
+		a.sigPDFJump.Set(a.pdf.jumpPageText)
+	}
+	if a.sigPDFSearch != nil {
+		a.sigPDFSearch.Set("")
+	}
+	a.notify()
 }
 
 // releaseMemoryCaches drops in-memory PDF bitmaps, renderer handles, ink layers,
 // and image thumbnails without touching on-disk files or showing a toast.
 func (a *workspace) releaseMemoryCaches() {
 	closePDFRendererCache()
+	if a.pdf.prefetchCancel != nil {
+		a.pdf.prefetchCancel()
+		a.pdf.prefetchCancel = nil
+	}
+	if a.pdf.qualityCancel != nil {
+		a.pdf.qualityCancel()
+		a.pdf.qualityCancel = nil
+	}
 	a.pdf.cache, a.pdf.recent = nil, nil
-	a.pdf.displayed = pdfDisplay{}
+	a.pdf.displayed = pdfDisplay{scroll: ui.NewScrollState()}
 	a.pdf.thumbs, a.pdf.thumbRecent = nil, nil
 	a.pdf.serial++
 	a.pdf.foreground, a.pdf.background, a.pdf.nightWork = nil, nil, false
@@ -122,6 +171,7 @@ func (a *workspace) clearRenderCache() {
 	}
 	a.refreshStorageBytes()
 	a.showMessage("已清理临时与显示缓存", false)
+	a.notify()
 }
 
 type pdfRequest uint8
@@ -235,6 +285,7 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 				delete(*cache, (*recent)[0])
 				*recent = (*recent)[1:]
 			}
+			a.notifyPDF()
 		})
 	}()
 	return nil
@@ -266,6 +317,7 @@ func (a *workspace) requirePDFNight(ref pageRef, item renderedPDFPage, cache map
 				if current := cache[ref]; current.light == item.light {
 					current.night = bitmap
 					cache[ref] = current
+					a.notifyPDF()
 				}
 			})
 		}()
@@ -273,17 +325,31 @@ func (a *workspace) requirePDFNight(ref pageRef, item renderedPDFPage, cache map
 	return item, false
 }
 
-func (a *workspace) prefetchPDF(c *ui.Context, ref pageRef, count, side int) {
+func (a *workspace) prefetchPDF(ref pageRef, count, side int) {
+	c := a.uiCtx
 	if count < 2 || a.drawing.gesture.stroke.Points != nil || a.splitDragging || a.marginDragging {
 		return
 	}
+	now := time.Now()
+	if c != nil {
+		now = c.Now()
+	}
 	p := &a.pdf
 	if p.prefetchRef != ref || p.prefetchAt.IsZero() {
+		if p.prefetchCancel != nil {
+			p.prefetchCancel()
+			p.prefetchCancel = nil
+		}
 		p.prefetchRef = ref
-		p.prefetchAt = c.Now().Add(150 * time.Millisecond)
+		p.prefetchAt = now.Add(150 * time.Millisecond)
 	}
-	if remaining := p.prefetchAt.Sub(c.Now()); remaining > 0 {
-		c.After(remaining)
+	if remaining := p.prefetchAt.Sub(now); remaining > 0 {
+		if c != nil && p.prefetchCancel == nil {
+			p.prefetchCancel = c.After(remaining, func() {
+				p.prefetchCancel = nil
+				a.notifyPDF()
+			})
+		}
 		return
 	}
 	next := ref.page + 1
@@ -294,19 +360,23 @@ func (a *workspace) prefetchPDF(c *ui.Context, ref pageRef, count, side int) {
 }
 
 func (a *workspace) setPDFPage(page int) {
-	if a.pdf.displayed.ref == (pageRef{a.pdf.document, a.pdf.page}) {
-		a.pdf.displayed.scroll = ui.ScrollState{X: a.pdf.scroll.X, Y: a.pdf.scroll.Y}
+	if a.pdf.displayed.ref == (pageRef{a.pdf.document, a.pdf.page}) && a.pdf.scroll != nil {
+		ds := ensurePDFScroll(&a.pdf.displayed.scroll)
+		sx := ui.Untrack(func() float32 { return a.pdf.scroll.X() })
+		sy := ui.Untrack(func() float32 { return a.pdf.scroll.Y() })
+		ds.ScrollTo(sx, sy)
 	}
 	nextPage := max(0, page)
 	a.pdf.page = nextPage
 	a.androidInk.pdf = penZone{}
-	a.pdf.scroll = ui.ScrollState{}
+	ensurePDFScroll(&a.pdf.scroll).ScrollTo(0, 0)
 	a.pdf.highlight = nil
 	a.pdf.focusHighlight = false
 	a.pdf.focusedHighlightNoteID = ""
 	a.pdfHighlightNoteID = ""
-	a.pdf.jumpPageText = strconv.Itoa(a.pdf.page + 1)
+	a.syncPDFJump(strconv.Itoa(a.pdf.page + 1))
 	a.recordDocumentPage(a.bookID, a.pdf.document, nextPage+1)
+	a.notifyPDF()
 }
 
 func (a *workspace) recordDocumentPage(bookID, docID string, pageNo int) {
@@ -374,11 +444,11 @@ func (a *workspace) flushPendingPDFPageSave() {
 func (a *workspace) setPDFDocument(id string) {
 	a.flushPendingPDFPageSave()
 	if a.pdf.document != id {
-		a.pdf.displayed = pdfDisplay{}
+		a.pdf.displayed = pdfDisplay{scroll: ui.NewScrollState()}
 		a.clearPDFSearch()
 	}
 	a.pdf.document = id
-	a.pdfTOCOpen = false
+	a.setPDFTOC(false)
 	initialPage := 0
 	for _, doc := range a.tree.book.Documents {
 		if doc.ID == id && doc.LastPage > 0 {
@@ -401,6 +471,7 @@ func (a *workspace) activePDFDocument() (notebook.Document, bool) {
 func (a *workspace) jumpToPDF(region notebook.PDFRegion) {
 	if !slices.ContainsFunc(a.tree.book.Documents, func(d notebook.Document) bool { return d.ID == region.Document }) {
 		a.showMessage("找不到摘录对应的 PDF", true)
+		a.notify()
 		return
 	}
 	a.setPDFDocument(region.Document)
@@ -410,6 +481,7 @@ func (a *workspace) jumpToPDF(region notebook.PDFRegion) {
 		a.enterSplitMode()
 	}
 	a.page = browse
+	a.notify()
 }
 
 func (a *workspace) setMode(mode workspaceMode) {
@@ -427,166 +499,288 @@ func (a *workspace) setMode(mode workspaceMode) {
 		a.drawing.gesture = inkGesture{}
 		a.canvasPointer = canvasPointer{}
 		a.recenter = prev == pdfMode || mode == splitMode
+		a.notify()
 	}
 }
 
-func (a *workspace) documentWorkspace(c *ui.Context, p palette, width, height float32) {
+func (a *workspace) documentWorkspace(p palette, width, height float32) {
 	barH := float32(48)
 	if a.touchUI() {
 		barH = 52
 	}
-	ui.Column(c).Fill().Children(func() {
-		a.workspaceToolbar(c, p, width, barH)
-		horizontalRule(c, p)
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		a.workspaceToolbar(p, width, barH)
+		horizontalRule(p)
 		bodyHeight := max(1, height-barH-1)
 		showNotesPane := func(w, h float32) {
 			if a.settings.LayoutMode() == notebook.LayoutOutline {
-				a.outlineView(c, p, w, h)
+				a.outlineView(p, w, h)
 				return
 			}
-			a.graph(c, p, w, h)
-		}
-		if a.mode == canvasMode {
-			showNotesPane(width, bodyHeight)
-			return
+			a.graph(p, w, h)
 		}
 		gripSize := float32(7)
 		if a.touchUI() {
 			gripSize = 16
 		}
 		verticalSplit := width < 480 || (height > width*1.12 && width < 900)
-		if a.mode == splitMode && verticalSplit {
-			if a.splitRatio == 0 {
-				if a.settings.SplitRatioV >= .2 && a.settings.SplitRatioV <= .8 {
-					a.splitRatio = a.settings.SplitRatioV
-				} else {
-					a.splitRatio = .48
-				}
-			}
-			minPane := min(float32(180), max(90, (bodyHeight-gripSize)*.3))
-			pdfHeight := clamp((bodyHeight-gripSize)*a.splitRatio, minPane, max(minPane, bodyHeight-gripSize-minPane))
-			ui.Box(c).FillWidth().Height(pdfHeight).Shrink(0).Children(func() { a.pdfPane(c, p, width, pdfHeight) })
-			a.splitGrip(c, p, true, bodyHeight, pdfHeight, gripSize)
-			ui.Box(c).Grow(1).FillWidth().MinHeight(0).Children(func() { showNotesPane(width, max(1, bodyHeight-pdfHeight-gripSize)) })
-			return
+		type docBodyKey struct {
+			mode     workspaceMode
+			layout   string
+			vertical bool
 		}
-		pdfWidth := width
-		if a.mode == splitMode {
-			if a.splitRatio == 0 {
-				if a.settings.SplitRatioH >= .2 && a.settings.SplitRatioH <= .8 {
-					a.splitRatio = a.settings.SplitRatioH
-				} else {
-					a.splitRatio = .425
+		bodyKey := ui.NewMemo(func() docBodyKey {
+			a.trackUI()
+			return docBodyKey{
+				mode:     a.mode,
+				layout:   a.settings.LayoutMode(),
+				vertical: a.mode == splitMode && verticalSplit,
+			}
+		})
+		splitSig := ui.NewSignal(a.splitRatio)
+		ui.Dynamic(func() {
+			k := bodyKey.Get()
+			if k.mode == canvasMode {
+				showNotesPane(width, bodyHeight)
+				return
+			}
+			if k.vertical {
+				minPane := min(float32(180), max(90, (bodyHeight-gripSize)*.3))
+				calcPDFH := func() float32 {
+					r := splitSig.Get()
+					if r == 0 {
+						r = a.defaultSplitRatio(true)
+					}
+					return clamp((bodyHeight-gripSize)*r, minPane, max(minPane, bodyHeight-gripSize-minPane))
 				}
+				ui.Box().Style(
+					s.Width(s.Fill),
+					s.NoShrink(true),
+					s.Height(func() s.Length { return s.Px(calcPDFH()) }),
+				).Children(func() {
+					a.pdfPane(p, func() float32 { return width }, calcPDFH)
+				})
+				a.splitGrip(p, true, bodyHeight, gripSize, splitSig)
+				ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+					ui.Dynamic(func() {
+						showNotesPane(width, max(1, bodyHeight-calcPDFH()-gripSize))
+					})
+				})
+				return
 			}
 			minPane := min(float32(195), max(120, (width-gripSize)*.3))
-			pdfWidth = clamp((width-gripSize)*a.splitRatio, minPane, max(minPane, width-gripSize-minPane))
-		}
-		ui.Row(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
-			ui.Box(c).Width(pdfWidth).FillHeight().Shrink(0).Children(func() { a.pdfPane(c, p, pdfWidth, bodyHeight) })
-			if a.mode == splitMode {
-				a.splitGrip(c, p, false, width, pdfWidth, gripSize)
-				ui.Box(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
-					showNotesPane(max(1, width-pdfWidth-gripSize), bodyHeight)
-				})
+			calcPDFW := func() float32 {
+				if k.mode != splitMode {
+					return width
+				}
+				r := splitSig.Get()
+				if r == 0 {
+					r = a.defaultSplitRatio(false)
+				}
+				return clamp((width-gripSize)*r, minPane, max(minPane, width-gripSize-minPane))
 			}
+			ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.Box().Style(
+					s.Height(s.Fill),
+					s.NoShrink(true),
+					s.Width(func() s.Length { return s.Px(calcPDFW()) }),
+				).Children(func() {
+					a.pdfPane(p, calcPDFW, func() float32 { return bodyHeight })
+				})
+				if k.mode == splitMode {
+					a.splitGrip(p, false, width, gripSize, splitSig)
+					ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+						ui.Dynamic(func() {
+							showNotesPane(max(1, width-calcPDFW()-gripSize), bodyHeight)
+						})
+					})
+				}
+			})
 		})
 	})
 }
 
-func (a *workspace) workspaceToolbar(c *ui.Context, p palette, width, barH float32) {
+func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 	compact := width < 660
 	touch := a.touchUI()
 	btnSize := float32(30)
 	if touch {
 		btnSize = 36
 	}
-	ui.Row(c).Height(barH).FillWidth().Shrink(0).PaddingX(12).Gap(8).
-		AlignItems(ui.Center).Background(p.surface).Children(func() {
-		if a.lastViewWide && (a.settings.SidebarCollapsed || a.sidebarHiddenForSplit || !a.lastViewSidebar) {
-			designToolbarButton(c, p, icExpand, "展开侧边栏", btnSize, true, a.editing(), a.toggleSidebar)
-			ui.Box(c).Width(1).Height(16).Background(p.rule)
+	type toolbarLeftKey struct {
+		showExpand bool
+		editing    bool
+	}
+	leftKey := ui.NewMemo(func() toolbarLeftKey {
+		a.trackUI()
+		return toolbarLeftKey{
+			showExpand: a.lastViewWide && (a.settings.SidebarCollapsed || a.sidebarHiddenForSplit || !a.lastViewSidebar),
+			editing:    a.editing(),
 		}
-		title := a.tree.book.Title
-		if a.mode == canvasMode && a.scope != "" {
-			title = noteTitle(a.tree.notes[a.scope])
+	})
+	noteCount := ui.NewMemo(func() int {
+		a.trackUI()
+		return len(a.tree.order)
+	})
+	type scopeKey struct {
+		show    bool
+		editing bool
+	}
+	backKey := ui.NewMemo(func() scopeKey {
+		a.trackUI()
+		return scopeKey{
+			show:    a.scope != "" && a.mode != pdfMode,
+			editing: a.editing(),
 		}
-		ui.Text(c, title).FontSize(14).FontWeight(650).TextColor(p.ink).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1).
+	})
+	type segKey struct {
+		hasDoc bool
+		mode   workspaceMode
+	}
+	modeSegKey := ui.NewMemo(func() segKey {
+		a.trackUI()
+		a.trackPDF()
+		return segKey{hasDoc: a.pdf.document != "", mode: a.mode}
+	})
+	type rightKey struct {
+		mode         workspaceMode
+		layout       string
+		hasNotes     bool
+		recite       bool
+		reviewOpen   bool
+		editing      bool
+		marginOpen   bool
+		hasExpand    bool
+		hasCollapsed bool
+		showPrefs    bool
+		hasBadge     bool
+	}
+	rtKey := ui.NewMemo(func() rightKey {
+		a.trackUI()
+		a.trackPDF()
+		return rightKey{
+			mode:         a.mode,
+			layout:       a.settings.LayoutMode(),
+			hasNotes:     len(a.tree.order) > 0,
+			recite:       a.reciteMode,
+			reviewOpen:   a.reviewOpen,
+			editing:      a.editing(),
+			marginOpen:   a.pdf.marginOpen,
+			hasExpand:    a.hasExpandableBranches(),
+			hasCollapsed: a.hasCollapsedBranches(),
+			showPrefs:    a.lastViewWide && (a.settings.SidebarCollapsed || a.sidebarHiddenForSplit || a.mode != canvasMode),
+			hasBadge:     a.hasUpdateBadge(),
+		}
+	})
+	ui.Row().Style(s.Height(barH), s.Width(s.Fill), s.NoShrink(true), s.Padding(0, 12, 0, 12), s.Gap(8), s.Align(s.Center), s.Background(p.surface)).Children(func() {
+		ui.Dynamic(func() {
+			k := leftKey.Get()
+			if k.showExpand {
+				designToolbarButton(p, icExpand, "展开侧边栏", btnSize, true, k.editing, a.toggleSidebar)
+				ui.Box().Style(s.Width(1), s.Height(16), s.Background(p.rule))
+			}
+		})
+		ui.Text(func() string {
+			a.trackUI()
+			if a.mode == canvasMode && a.scope != "" {
+				return noteTitle(a.tree.notes[a.scope])
+			}
+			return a.tree.book.Title
+		}).Style(s.FontSize(14), s.FontWeight(650), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1)).
 			ContentTransition(ctText)
 		if !compact {
-			badgePill(c, p, fmt.Sprintf("%d 条笔记", len(a.tree.order)))
+			ui.Dynamic(func() {
+				badgePill(p, fmt.Sprintf("%d 条笔记", noteCount.Get()))
+			})
 		}
-		if a.scope != "" && a.mode != pdfMode {
-			pillButton(c, p, "返回全部", icArrowLeft, false, a.editing(), func() { a.selectScope("") }).Height(btnSize)
-		}
-		ui.Box(c).Grow(1).MinWidth(0)
-		if a.pdf.document != "" {
-			segmentsSized(c, p, touch, []segment[workspaceMode]{{"PDF", pdfMode}, {"分屏", splitMode}, {"画布", canvasMode}}, a.mode, a.setMode)
-			ui.Box(c).Grow(1).MinWidth(0)
-		}
-		if a.mode != pdfMode {
-			a.layoutSwitcher(c, p, btnSize)
-			if len(a.tree.order) > 0 && !compact {
-				if a.mode == canvasMode {
-					pillButton(c, p, "背诵", icBook, a.reciteMode, a.editing() || a.reviewOpen, a.toggleReciteMode).
-						Height(btnSize).Tooltip("开启或退出背诵遮罩模式")
-				}
-				pillButton(c, p, "抽卡", icLayers, a.reviewOpen, a.editing() || a.reviewOpen, a.startReview).
-					Height(btnSize).Tooltip("抽卡背诵当前范围笔记")
+		ui.Dynamic(func() {
+			k := backKey.Get()
+			if k.show {
+				pillButton(p, "返回全部", icArrowLeft, false, k.editing, func() { a.selectScope("") }).Style(s.Height(btnSize))
 			}
-		}
-		if a.mode != canvasMode {
-			marginAction := func() {
-				a.pdf.marginOpen = !a.pdf.marginOpen
-				next := a.settings
-				next.PDFMarginOpen = a.pdf.marginOpen
-				if a.pdf.margin > 0 {
-					next.PDFMargin = a.pdf.margin
-				} else if next.PDFMargin <= 0 {
-					next.PDFMargin = .32
-				}
-				a.saveSettings(next)
+		})
+		ui.Box().Style(s.Grow(1), s.MinWidth(0))
+		ui.Dynamic(func() {
+			k := modeSegKey.Get()
+			if k.hasDoc {
+				segmentsSized(p, touch, []segment[workspaceMode]{{"PDF", pdfMode}, {"分屏", splitMode}, {"画布", canvasMode}}, k.mode, a.setMode)
+				ui.Box().Style(s.Grow(1), s.MinWidth(0))
 			}
-			if compact || (touch && width < 860) {
-				designToolbarButton(c, p, icMargin, "批注留白", btnSize, a.pdf.marginOpen, false, marginAction)
-			} else {
-				pillButton(c, p, "批注留白", icMargin, a.pdf.marginOpen, false, marginAction).Height(btnSize)
-			}
-		}
-		if (!compact || a.mode == canvasMode) && a.mode != pdfMode {
-			if layout := a.settings.LayoutMode(); layout != notebook.LayoutOutline {
-				showFoldAll := !compact && (!touch || a.mode == canvasMode || width >= 960)
-				if showFoldAll && (layout == notebook.LayoutCards || layout == notebook.LayoutBoard) && a.hasExpandableBranches() {
-					collapsed := a.hasCollapsedBranches()
-					label := "全部收起"
-					if collapsed {
-						label = "全部展开"
+		})
+		ui.Dynamic(func() {
+			k := rtKey.Get()
+			if k.mode != pdfMode {
+				a.layoutSwitcher(p, btnSize)
+				if k.hasNotes && !compact {
+					if k.mode == canvasMode {
+						pillButton(p, "背诵", icBook, k.recite, k.editing || k.reviewOpen, a.toggleReciteMode).
+							Style(s.Height(btnSize)).Tooltip("开启或退出背诵遮罩模式")
 					}
-					pillButton(c, p, label, icLayers, false, a.editing(), func() {
-						a.setAllExpanded(collapsed)
-					}).Height(btnSize)
+					pillButton(p, "抽卡", icLayers, k.reviewOpen, k.editing || k.reviewOpen, a.startReview).
+						Style(s.Height(btnSize)).Tooltip("抽卡背诵当前范围笔记")
 				}
-				a.zoomControl(c, p, max(.10, a.scale), func(factor float32) {
-					switch factor {
-					case 0:
-						a.zoom(0)
-					case -1:
-						a.zoomAt(1, a.canvasWidth/2, a.canvasHeight/2)
-					default:
-						a.zoomAt(a.scale*factor, a.canvasWidth/2, a.canvasHeight/2)
+			}
+			if k.mode != canvasMode {
+				marginAction := func() {
+					a.pdf.marginOpen = !a.pdf.marginOpen
+					next := a.settings
+					next.PDFMarginOpen = a.pdf.marginOpen
+					if a.pdf.margin > 0 {
+						next.PDFMargin = a.pdf.margin
+					} else if next.PDFMargin <= 0 {
+						next.PDFMargin = .32
+					}
+					a.saveSettings(next)
+					a.notifyPDF()
+				}
+				if compact || (touch && width < 860) {
+					designToolbarButton(p, icMargin, "批注留白", btnSize, k.marginOpen, false, marginAction)
+				} else {
+					pillButton(p, "批注留白", icMargin, k.marginOpen, false, marginAction).Style(s.Height(btnSize))
+				}
+			}
+			if (!compact || k.mode == canvasMode) && k.mode != pdfMode {
+				if k.layout != notebook.LayoutOutline {
+					showFoldAll := !compact && (!touch || k.mode == canvasMode || width >= 960)
+					if showFoldAll && (k.layout == notebook.LayoutCards || k.layout == notebook.LayoutBoard) && k.hasExpand {
+						collapsed := k.hasCollapsed
+						label := "全部收起"
+						if collapsed {
+							label = "全部展开"
+						}
+						pillButton(p, label, icLayers, false, k.editing, func() {
+							a.setAllExpanded(collapsed)
+						}).Style(s.Height(btnSize))
+					}
+					a.zoomControl(p, func() float32 {
+						a.trackCanvas()
+						a.trackUI()
+						return max(.10, a.scale)
+					}, func(factor float32) {
+						switch factor {
+						case 0:
+							a.zoom(0)
+						case -1:
+							a.zoomAt(1, a.canvasWidth/2, a.canvasHeight/2)
+						default:
+							a.zoomAt(a.scale*factor, a.canvasWidth/2, a.canvasHeight/2)
+						}
+					})
+				}
+			}
+			if k.showPrefs {
+				ui.Box().Style(s.NoShrink(true)).Children(func() {
+					designToolbarButton(p, icSettings, "设置", btnSize, true, k.editing, a.openPreferences)
+					if k.hasBadge {
+						ui.Box().Key("toolbar-update-dot").Style(
+							s.Position(s.Absolute), s.Top(4), s.Right(4),
+							s.Width(6), s.Height(6),
+							s.Radius(99), s.Background(p.accent),
+						).IgnoreInput(true)
 					}
 				})
 			}
-		}
-		if a.lastViewWide && (a.settings.SidebarCollapsed || a.sidebarHiddenForSplit || a.mode != canvasMode) {
-			ui.Box(c).Shrink(0).Children(func() {
-				designToolbarButton(c, p, icSettings, "设置", btnSize, true, a.editing(), a.openPreferences)
-				if a.hasUpdateBadge() {
-					ui.Box(c.Key("toolbar-update-dot")).Absolute().Top(4).Right(4).Size(6, 6).
-						Radius(99).Background(p.accent).IgnoreInput(true)
-				}
-			})
-		}
+		})
 	})
 }
 
@@ -603,27 +797,26 @@ func (a *workspace) layoutLabel(mode string) string {
 	}
 }
 
-func (a *workspace) layoutSwitcher(c *ui.Context, p palette, btnSize float32) {
+func (a *workspace) layoutSwitcher(p palette, btnSize float32) {
 	mode := a.settings.LayoutMode()
 	label := a.layoutLabel(mode)
-	b := ui.ButtonBase(c.Key("layout-switcher")).Height(btnSize).Padding(0, 10).Gap(5).
-		Center().Radius(8).Shrink(0).Background(p.elevated).Border(1, p.border).
-		Shadow(0, 1, 2, 0, p.shadowSoft).Transition(trColorMicro).
-		Label("视图样式：" + label).Tooltip("切换视图样式").Disabled(a.editing()).FocusRingColor(p.accent)
 	fg := p.ink
-	switch {
-	case a.editing():
+	if a.editing() {
 		fg = p.quiet.Alpha(.55)
-	case b.Pressed():
-		b.Background(p.pressed)
-	case b.Hovered():
-		b.Background(p.hover)
 	}
-	applyPressPose(b, b.Pressed(), a.editing())
+	b := ui.ButtonBase().Key("layout-switcher").Style(
+		s.Height(btnSize), s.Padding(0, 10), s.Gap(5), s.Align(s.Center), s.Justify(s.Center),
+		s.Radius(8), s.NoShrink(true),
+		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: p.shadowSoft}),
+		s.Hover(s.Background(p.hover)),
+		s.Pressed(s.Background(p.pressed)),
+		pressPoseAttr(a.editing()),
+	).Label("视图样式：" + label).Tooltip("切换视图样式").Disabled(a.editing()).FocusRingColor(p.accent)
 	b.Children(func() {
-		ui.Icon(c, icLayers).Size(13, 13).TextColor(p.accent).Shrink(0)
-		ui.Text(c, label).FontSize(12).FontWeight(550).TextColor(fg).SingleLine().ContentTransition(ctText)
-		ui.Icon(c, icChevronDown).Size(11, 11).TextColor(p.quiet).Shrink(0)
+		ui.Icon(icLayers).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+		ui.Text(label).Style(s.FontSize(12), s.FontWeight(550), s.TextColor(fg), s.SingleLine(true)).ContentTransition(ctText)
+		ui.Icon(icChevronDown).Style(s.Width(11), s.Height(11), s.TextColor(p.quiet), s.NoShrink(true))
 	})
 	options := []segment[string]{
 		{"卡片树", notebook.LayoutCards},
@@ -633,163 +826,199 @@ func (a *workspace) layoutSwitcher(c *ui.Context, p palette, btnSize float32) {
 	}
 	b.PopoverMenuButton(func(m *ui.Menu) {
 		for _, opt := range options {
-			if m.Item(opt.title).ID("layout-" + opt.value).Radio(opt.value == mode).Chosen() {
+			opt := opt
+			m.Item(opt.title).ID("layout-" + opt.value).Radio(opt.value == mode).OnClick(func() {
 				next := a.settings
 				next.GraphLayout = opt.value
 				if a.saveSettings(next) {
 					a.canvasReady = false
 					a.focusSelected = true
 					a.cardMenuOpen = false
-					a.outlineScroll = ui.ScrollState{}
+					if a.outlineScroll != nil {
+						a.outlineScroll.ScrollTo(0, 0)
+					}
+					a.notify()
 				}
-			}
+			})
 		}
 	})
 }
 
-func applyHoverPressBg(b ui.Element, p palette, active bool, baseFg, activeFg ui.Color) ui.Color {
-	fg := baseFg
-	switch {
-	case active:
-		fg = activeFg
-	case b.Pressed():
-		b.Background(p.pressed)
-		fg = p.ink
-	case b.Hovered():
-		b.Background(p.hover)
-		fg = p.ink
+func hoverPressBgAttrs(p palette, active bool, baseFg, activeFg s.Color) s.Attr {
+	if active {
+		return s.Of(s.TextColor(activeFg), pressPoseAttr(false))
 	}
-	applyPressPose(b, b.Pressed(), false)
-	return fg
+	return s.Of(
+		s.TextColor(baseFg),
+		s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+		s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+		pressPoseAttr(false),
+	)
 }
 
-func hoverPressSurface(b ui.Element, p palette, active bool, baseBg, baseBorder, activeBg, activeBorder ui.Color) (bg, border ui.Color) {
-	bg, border = baseBg, baseBorder
-	switch {
-	case active:
-		bg, border = activeBg, activeBorder
-	case b.Pressed():
-		bg = p.pressed
-	case b.Hovered():
-		bg = p.hover
+func hoverPressSurfaceAttrs(p palette, active bool, baseBg, baseBorder, activeBg, activeBorder s.Color) s.Attr {
+	if active {
+		return s.Of(
+			s.Background(activeBg),
+			s.BorderColor(activeBorder),
+			s.Hover(s.Background(activeBg), s.BorderColor(activeBorder)),
+			s.Pressed(s.Background(p.pressed), s.BorderColor(activeBorder)),
+			pressPoseAttr(false),
+		)
 	}
-	applyPressPose(b, b.Pressed(), false)
-	return bg, border
+	return s.Of(
+		s.Background(baseBg),
+		s.BorderColor(baseBorder),
+		s.Hover(s.Background(p.hover)),
+		s.Pressed(s.Background(p.pressed)),
+		pressPoseAttr(false),
+	)
 }
 
-func (a *workspace) zoomControl(c *ui.Context, p palette, scale float32, action func(float32)) {
-	a.zoomControlWithLabels(c, p, scale, "", "", action)
+func (a *workspace) zoomControl(p palette, scaleFn func() float32, action func(float32)) {
+	a.zoomControlWithLabels(p, scaleFn, "", "", action)
 }
 
-func (a *workspace) zoomControlWithLabels(c *ui.Context, p palette, scale float32, keyPrefix, suffix string, action func(float32)) {
+func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, keyPrefix, suffix string, action func(float32)) {
 	touch := a.touchUI()
 	rowH, btnSz, pctW, icSz, fontSz := float32(32), float32(26), float32(46), float32(13.5), float32(11.5)
 	if touch {
 		rowH, btnSz, pctW, icSz, fontSz = 36, 30, 52, 15, 12
 	}
-	ui.Row(c).Height(rowH).Padding(2).Gap(1).Radius(9).AlignItems(ui.Center).Shrink(0).
-		Background(p.elevated).Border(1, p.border).
-		InsetShadow(0, 1, 0, 0, p.specular).
-		Shadow(0, 1, 2, 0, p.shadowSoft).Children(func() {
+	ui.Row().Style(
+		s.Height(rowH), s.Padding(2), s.Gap(1), s.Radius(9), s.Align(s.Center), s.NoShrink(true),
+		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true}, s.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: p.shadowSoft}),
+	).Children(func() {
 		zoomBtn := func(key string, icon *ui.SVG, label string, onClick func()) {
-			b := ui.ButtonBase(c.Key(keyPrefix+key)).Size(btnSz, btnSz).Radius(6).Center().
-				Label(label).Tooltip(label).FocusRingColor(p.accent).Transition(trColorMicro).OnClick(onClick)
-			fg := applyHoverPressBg(b, p, false, p.secondary, p.ink)
-			b.Children(func() {
-				ui.Icon(c, icon).Size(icSz, icSz).TextColor(fg)
+			ui.ButtonBase().Key(keyPrefix+key).Style(
+				s.Width(btnSz), s.Height(btnSz), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
+				hoverPressBgAttrs(p, false, p.secondary, p.ink),
+			).Label(label).Tooltip(label).FocusRingColor(p.accent).OnClick(onClick).Children(func() {
+				ui.Icon(icon).Style(s.Width(icSz), s.Height(icSz))
 			})
 		}
 
 		zoomBtn("zoom-out", icMinus, "缩小"+suffix, func() { action(1 / 1.18) })
 		resetLabel := "重置为 100%" + suffix
-		pct := ui.ButtonBase(c.Key(keyPrefix + "zoom-reset")).Height(btnSz).MinWidth(pctW).PaddingX(5).Radius(6).Center().
-			Label(resetLabel).Tooltip(resetLabel).FocusRingColor(p.accent).Transition(trColorMicro).OnClick(func() { action(-1) })
-		prevScale := ui.Local(pct, "prevScale", func() float32 { return scale })
-		down := scale < *prevScale
-		*prevScale = scale
-		pctColor := applyHoverPressBg(pct, p, false, p.secondary, p.ink)
-		pct.Children(func() {
-			ui.Text(c, fmt.Sprintf("%d%%", int(scale*100+.5))).FontSize(fontSz).FontWeight(600).
-				FontFeatures("tnum").TextColor(pctColor).SingleLine().ContentTransition(ctNumeric(down))
+		ui.ButtonBase().Key(keyPrefix+"zoom-reset").Style(
+			s.Height(btnSz), s.MinWidth(pctW), s.Padding(0, 5, 0, 5), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
+			hoverPressBgAttrs(p, false, p.secondary, p.ink),
+		).Label(resetLabel).Tooltip(resetLabel).FocusRingColor(p.accent).OnClick(func() { action(-1) }).Children(func() {
+			ui.Text(func() string {
+				return fmt.Sprintf("%d%%", int(scaleFn()*100+.5))
+			}).Style(s.FontSize(fontSz), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true)).ContentTransition(ctNumeric(false))
 		})
 		zoomBtn("zoom-in", icPlus, "放大"+suffix, func() { action(1.18) })
-		ui.Box(c).Width(1).Height(14).Background(p.rule).Margin(0, 2)
+		ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.rule), s.Margin(0, 2))
 		zoomBtn("zoom-fit", icFit, "适应视图"+suffix, func() { action(0) })
 	})
 }
 
-func (a *workspace) splitGrip(c *ui.Context, p palette, vertical bool, total, pos, gripSize float32) {
-	// The retained gesture lives on the workspace because layout rebuilds on each move.
+// defaultSplitRatio returns the initial or persisted PDF split fraction for vertical or horizontal layouts.
+func (a *workspace) defaultSplitRatio(vertical bool) float32 {
+	if vertical {
+		if a.settings.SplitRatioV >= .2 && a.settings.SplitRatioV <= .8 {
+			return a.settings.SplitRatioV
+		}
+		return .48
+	}
+	if a.settings.SplitRatioH >= .2 && a.settings.SplitRatioH <= .8 {
+		return a.settings.SplitRatioH
+	}
+	return .425
+}
+
+func (a *workspace) splitGrip(p palette, vertical bool, total, gripSize float32, splitSig *ui.Signal[float32]) {
 	avail := max(1, total-gripSize)
 	maxMin, floorMin := float32(195), float32(120)
-	key, pillKey, label, axis := "split-grip", "split-grip-pill", "拖动调整分屏宽度", ui.Horizontal
+	key, pillKey, label, axis := "split-grip", "split-grip-pill", "拖动调整分屏宽度", s.Horizontal
 	handleW, handleH := float32(3), float32(38)
 	if a.touchUI() {
 		handleW, handleH = 4, 44
 	}
 	if vertical {
 		maxMin, floorMin = 180, 90
-		key, pillKey, label, axis = "split-grip-v", "split-grip-v-pill", "拖动调整分屏高度", ui.Vertical
+		key, pillKey, label, axis = "split-grip-v", "split-grip-v-pill", "拖动调整分屏高度", s.Vertical
 		handleW, handleH = 44, 4
 	}
 	minPane := min(maxMin, max(floorMin, avail*.3))
 	minR, maxR := minPane/avail, max(minPane, avail-minPane)/avail
 
-	grip := ui.Box(c.Key(key)).Shrink(0).Center().
-		Background(p.shell).Label(label).Role(ui.RoleSeparator).
-		Draggable(nil, ui.DraggableOptions{Axis: axis, Bounds: &ui.Rect{}, Rigid: true})
+	hovered := ui.NewSignal(false)
+	dragging := ui.NewSignal(false)
+
+	sizeAttr := s.Of(s.Width(gripSize), s.Height(s.Fill))
 	if vertical {
-		grip.FillWidth().Height(gripSize)
-	} else {
-		grip.Width(gripSize).FillHeight()
+		sizeAttr = s.Of(s.Width(s.Fill), s.Height(gripSize))
 	}
-	grip.HandleInput(func(ev ui.InputEvent) bool {
-		delta := ev.X
-		if vertical {
-			delta = ev.Y
-		}
-		switch ev.Kind {
-		case ui.InputPointerDown:
-			a.splitDragging = ev.Button == 0
-			a.splitStart, a.splitPointerX = a.splitRatio, pos+delta
-			return a.splitDragging
-		case ui.InputPointerMove:
-			if a.splitDragging {
-				a.splitRatio = clamp(a.splitStart+(pos+delta-a.splitPointerX)/avail, minR, maxR)
-				return true
+
+	grip := ui.Box().Key(key).Style(sizeAttr, s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center), s.Background(p.shell)).
+		Label(label).Role(ui.RoleSeparator).
+		Draggable(nil, ui.DraggableOptions{Axis: axis, Bounds: &ui.Rect{}, Rigid: true}).
+		OnHover(hovered.Set).
+		OnPointer(func(ev ui.PointerEvent) {
+			coord := ev.Window.X
+			if vertical {
+				coord = ev.Window.Y
 			}
-		case ui.InputPointerUp:
-			if a.splitDragging {
-				a.splitDragging = false
-				if ev.Canceled {
-					a.splitRatio = a.splitStart
-				} else {
-					next := a.settings
-					if vertical {
-						next.SplitRatioV = a.splitRatio
-					} else {
-						next.SplitRatioH = a.splitRatio
+			switch ev.Kind {
+			case ui.PointerPress:
+				if ev.Button == 0 {
+					a.splitDragging = true
+					if a.splitRatio == 0 {
+						a.splitRatio = a.defaultSplitRatio(vertical)
 					}
-					a.saveSettings(next)
+					a.splitStart, a.splitPointerX = a.splitRatio, coord
+					dragging.Set(true)
 				}
-				return true
+			case ui.PointerMove:
+				if a.splitDragging {
+					a.splitRatio = clamp(a.splitStart+(coord-a.splitPointerX)/avail, minR, maxR)
+					splitSig.Set(a.splitRatio)
+				}
+			case ui.PointerRelease, ui.PointerCancel:
+				if a.splitDragging {
+					a.splitDragging = false
+					dragging.Set(false)
+					if ev.Kind == ui.PointerCancel {
+						a.splitRatio = a.splitStart
+						splitSig.Set(a.splitRatio)
+					} else {
+						next := a.settings
+						if vertical {
+							next.SplitRatioV = a.splitRatio
+						} else {
+							next.SplitRatioH = a.splitRatio
+						}
+						a.saveSettings(next)
+					}
+				}
 			}
-		}
-		return false
-	})
+		})
 	grip.Children(func() {
-		col := p.border
-		pillScale := float32(1)
-		if a.splitDragging {
-			col = p.accent
-			pillScale = 1.35
-		} else if grip.Hovered() {
-			col = p.secondary
-			pillScale = 1.15
-		}
-		ui.Box(c.Key(pillKey)).Width(handleW).Height(handleH).Radius(min(handleW, handleH)/2).
-			Background(col).Transition(trColorMicro).
-			AnimatePose(ui.Pose{Scale: pillScale}, animControl)
+		ui.Box().Key(pillKey).Style(
+			s.Width(handleW), s.Height(handleH), s.Radius(min(handleW, handleH)/2),
+			s.Background(func() s.Color {
+				if dragging.Get() {
+					return p.accent
+				}
+				if hovered.Get() {
+					return p.secondary
+				}
+				return p.border
+			}),
+			s.Dynamic(func() s.Attr {
+				if dragging.Get() {
+					return s.Scale(1.35)
+				}
+				if hovered.Get() {
+					return s.Scale(1.15)
+				}
+				return s.Scale(1)
+			}),
+			ui.Animate(&ui.Transition{Animation: animControl, Colors: true, Pose: true}),
+		)
 	})
 }
 
@@ -798,10 +1027,12 @@ func (a *workspace) zoomPDF(factor float32) {
 	a.pdf.qualityAt = time.Time{}
 	if factor <= 0 {
 		a.pdf.zoom = 1
-		a.pdf.scroll = ui.ScrollState{}
+		ensurePDFScroll(&a.pdf.scroll).ScrollTo(0, 0)
+		a.notifyPDF()
 		return
 	}
 	a.pdf.zoom = clamp(max(1, a.pdf.zoom)*factor, 1, 4)
+	a.notifyPDF()
 }
 
 // zoomPDFAt scales the PDF page while locking the pinched point (localX, localY on the sheet)
@@ -812,11 +1043,14 @@ func (a *workspace) zoomPDFAt(factor, localX, localY, viewW, pad, baseFit, ratio
 		a.zoomPDF(factor)
 		return
 	}
+	sc := ensurePDFScroll(&d.scroll)
+	oldSX := ui.Untrack(func() float32 { return sc.X() })
+	oldSY := ui.Untrack(func() float32 { return sc.Y() })
 	oldZoom := max(1, d.zoom)
 	oldPaperW := baseFit * oldZoom
 	oldPadX := max(pad, (viewW-oldPaperW*(1+ratio))/2)
-	vpX := oldPadX + localX - d.scroll.X
-	vpY := pad + localY - d.scroll.Y
+	vpX := oldPadX + localX - oldSX
+	vpY := pad + localY - oldSY
 
 	var panDX, panDY float32
 	if !d.lastZoomAt.IsZero() && !evTime.IsZero() {
@@ -839,9 +1073,9 @@ func (a *workspace) zoomPDFAt(factor, localX, localY, viewW, pad, baseFit, ratio
 	newPadX := max(pad, (viewW-newPaperW*(1+ratio))/2)
 
 	d.zoom = newZoom
-	d.scroll.X = max(0, newPadX+u*newPaperW-vpX-panDX)
-	d.scroll.Y = max(0, pad+v*newPaperW-vpY-panDY)
+	sc.ScrollTo(max(0, newPadX+u*newPaperW-vpX-panDX), max(0, pad+v*newPaperW-vpY-panDY))
 	d.lastZoomVPX, d.lastZoomVPY, d.lastZoomAt = vpX, vpY, evTime
+	a.notifyPDF()
 }
 
 const pdfPaperPadding = float32(16)
@@ -868,7 +1102,8 @@ func pdfRasterSide(width, height, aspect, margin, zoom, density float32) int {
 	return clampInt(int(math.Ceil(float64(pixels)/step))*step, 512, 2400)
 }
 
-func (a *workspace) pdfResolution(c *ui.Context, ref pageRef, width, height float32) (fitSide, renderSide int) {
+func (a *workspace) pdfResolution(ref pageRef, width, height float32) (fitSide, renderSide int) {
+	c := a.uiCtx
 	d := &a.pdf
 	page := d.cache[ref]
 	aspect := page.aspectRatio()
@@ -885,9 +1120,16 @@ func (a *workspace) pdfResolution(c *ui.Context, ref pageRef, width, height floa
 		d.qualityAt = time.Time{}
 		return fitSide, page.side
 	}
-	now := c.Now()
+	now := time.Now()
+	if c != nil {
+		now = c.Now()
+	}
 	interacting := a.splitDragging || a.marginDragging || len(a.drawing.gesture.stroke.Points) > 0
 	if d.qualityRef != ref || d.qualitySide != side || d.qualityAt.IsZero() || interacting {
+		if d.qualityCancel != nil {
+			d.qualityCancel()
+			d.qualityCancel = nil
+		}
 		d.qualityRef, d.qualitySide = ref, side
 		d.qualityAt = now.Add(180 * time.Millisecond)
 	}
@@ -895,7 +1137,12 @@ func (a *workspace) pdfResolution(c *ui.Context, ref pageRef, width, height floa
 		return fitSide, page.side
 	}
 	if remaining := d.qualityAt.Sub(now); remaining > 0 {
-		c.After(remaining)
+		if c != nil && d.qualityCancel == nil {
+			d.qualityCancel = c.After(remaining, func() {
+				d.qualityCancel = nil
+				a.notifyPDF()
+			})
+		}
 		return fitSide, page.side
 	}
 	return fitSide, side
@@ -909,7 +1156,8 @@ func (a *workspace) clearPDFSearch() {
 	a.pdf.searchDoc = ""
 	a.pdf.searchDone = false
 	a.pdf.searchErr = ""
-	a.pdf.searchScroll = ui.ScrollState{}
+	ensurePDFScroll(&a.pdf.searchScroll).ScrollTo(0, 0)
+	a.notifyPDF()
 }
 
 func (a *workspace) togglePDFSearch() {
@@ -918,10 +1166,16 @@ func (a *workspace) togglePDFSearch() {
 		a.pdf.searchBusy = false
 		a.pdf.searchSeq++
 	}
+	a.notifyPDF()
 }
 
 func (a *workspace) startPDFSearch() {
-	query := strings.TrimSpace(a.pdf.searchQuery)
+	query := a.pdf.searchQuery
+	if a.sigPDFSearch != nil {
+		query = a.sigPDFSearch.Get()
+		a.pdf.searchQuery = query
+	}
+	query = strings.TrimSpace(query)
 	if query == "" {
 		a.clearPDFSearch()
 		return
@@ -942,7 +1196,8 @@ func (a *workspace) startPDFSearch() {
 	a.pdf.searchDoc = docID
 	a.pdf.searchHits = nil
 	a.pdf.searchIndex = 0
-	a.pdf.searchScroll = ui.ScrollState{}
+	ensurePDFScroll(&a.pdf.searchScroll).ScrollTo(0, 0)
+	a.notifyPDF()
 
 	win := a.window()
 	if win == nil {
@@ -967,6 +1222,7 @@ func (a *workspace) applyPDFSearchResult(seq uint64, docID string, hits []pdfSea
 	if err != nil {
 		a.pdf.searchErr = err.Error()
 		a.pdf.searchHits = nil
+		a.notifyPDF()
 		return
 	}
 	a.pdf.searchErr = ""
@@ -974,7 +1230,9 @@ func (a *workspace) applyPDFSearchResult(seq uint64, docID string, hits []pdfSea
 	a.pdf.searchIndex = 0
 	if len(hits) > 0 {
 		a.jumpPDFSearchHit(0)
+		return
 	}
+	a.notifyPDF()
 }
 
 func (a *workspace) jumpPDFSearchHit(idx int) {
@@ -987,506 +1245,830 @@ func (a *workspace) jumpPDFSearchHit(idx int) {
 	hit := a.pdf.searchHits[idx]
 	if hit.Page >= 0 {
 		a.setPDFPage(hit.Page)
+		return
 	}
+	a.notifyPDF()
 }
 
-func (a *workspace) pdfPane(c *ui.Context, p palette, width, height float32) {
+func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
+	a.ensureReactive()
 	navH := float32(38)
 	if a.touchUI() {
 		navH = 46
 	}
-	searchH := float32(0)
-	if a.pdf.searchOpen {
-		searchH = 42
+	calcSearchH := func() float32 {
+		a.trackPDF()
+		if !a.pdf.searchOpen {
+			return 0
+		}
+		h := float32(42)
 		if len(a.pdf.searchHits) > 0 || a.pdf.searchDone || a.pdf.searchErr != "" {
 			if len(a.pdf.searchHits) > 0 {
-				searchH += min(116, float32(len(a.pdf.searchHits))*32+8)
+				h += min(116, float32(len(a.pdf.searchHits))*32+8)
 			} else {
-				searchH += 30
+				h += 30
 			}
 		}
+		return h
 	}
-	thumbRailW := float32(0)
-	refDoc := pageRef{a.pdf.document, a.pdf.page}
-	knownCount := a.pdf.counts[refDoc.document]
-	if a.pdf.thumbsOpen && width >= 360 && (knownCount == 0 || knownCount > 0) {
-		thumbRailW = 108
-	}
-	sheetWidth := max(1, width-thumbRailW)
-	sheetHeight := max(1, height-navH-searchH)
-	ref := refDoc
-	fitSide, renderSide := a.pdfResolution(c, ref, sheetWidth, sheetHeight)
-	page, ready := a.requestPDF(ref, pdfVisible, p.dark && a.settings.PDFNight, renderSide)
-	count := max(page.count, a.pdf.counts[ref.document])
-	if ready && page.err == nil {
-		a.pdf.displayed.ref, a.pdf.displayed.page = ref, page
-		a.prefetchPDF(c, ref, count, fitSide)
-	} else {
-		a.androidInk.pdf = penZone{}
-		a.publishPenZones()
-	}
-	ui.Column(c).Fill().Background(p.shell).Children(func() {
-		a.pdfNavigation(c, p, count, navH, width)
-		if a.pdf.searchOpen {
-			a.pdfSearchPanel(c, p, width)
+	calcThumbW := func() float32 {
+		a.trackPDF()
+		w := widthFn()
+		knownCount := a.pdf.counts[a.pdf.document]
+		if a.pdf.thumbsOpen && w >= 360 && (knownCount == 0 || knownCount > 0) {
+			return 108
 		}
-		ui.Row(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			if thumbRailW > 0 && count > 0 {
-				a.pdfThumbRail(c, p, thumbRailW, sheetHeight, count)
-			}
-			ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
-				if ready && page.err == nil {
-					a.pdfSheet(c, p, sheetWidth, sheetHeight, ref, page, false)
-					return
+		return 0
+	}
+	calcSheetW := func() float32 {
+		return max(1, widthFn()-calcThumbW())
+	}
+	calcSheetH := func() float32 {
+		return max(1, heightFn()-navH-calcSearchH())
+	}
+
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(p.shell)).Children(func() {
+		a.pdfNavigation(p, navH, widthFn)
+		ui.Show(func() bool {
+			a.trackPDF()
+			return a.pdf.searchOpen
+		}, func() {
+			a.pdfSearchPanel(p, widthFn)
+		})
+		ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+			ui.Show(func() bool {
+				a.trackPDF()
+				thumbW := calcThumbW()
+				count := a.pdf.counts[a.pdf.document]
+				return thumbW > 0 && count > 0
+			}, func() {
+				a.pdfThumbRail(p, calcThumbW, calcSheetH)
+			})
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+				type sheetState struct {
+					doc        string
+					page       int
+					side       int
+					light      *ui.Bitmap
+					night      *ui.Bitmap
+					ready      bool
+					hasErr     bool
+					nightReady bool
+					shownDoc   string
+					shownPage  int
+					shownLight bool
+					nightMode  bool
 				}
-				shown := &a.pdf.displayed
-				if !ready && shown.ref.document == ref.document && shown.page.light != nil {
-					a.pdfSheet(c, p, sheetWidth, sheetHeight, shown.ref, shown.page, true)
-					return
-				}
-				ui.Box(c).Grow(1).FillWidth().Center().Children(func() {
-					if page.err != nil {
-						msg := friendlyError(page.err)
-						if msg == "" {
-							msg = "这一页暂时无法显示"
+				var curPage renderedPDFPage
+				var curReady bool
+				var curRef pageRef
+				sheetKey := ui.NewMemo(func() sheetState {
+					a.trackPDF()
+					a.trackUI()
+					sw, sh := calcSheetW(), calcSheetH()
+					ref := pageRef{a.pdf.document, a.pdf.page}
+					fitSide, renderSide := a.pdfResolution(ref, sw, sh)
+					dark := p.dark && a.settings.PDFNight
+					pg, rdy := a.requestPDF(ref, pdfVisible, dark, renderSide)
+					count := max(pg.count, a.pdf.counts[ref.document])
+					if pg.count > 0 && a.pdf.counts[ref.document] < pg.count {
+						if a.pdf.counts == nil {
+							a.pdf.counts = make(map[string]int)
 						}
-						ui.Column(c).Center().Gap(10).Padding(16).Children(func() {
-							ui.Text(c, msg).TextColor(p.danger).FontSize(13).LineHeight(1.5).Center()
-							pillButton(c, p, "重新加载", icUpdateRefresh, true, false, func() {
-								delete(a.pdf.cache, ref)
-								if a.pdf.foreground != nil && *a.pdf.foreground == ref {
-									a.pdf.foreground = nil
-								}
-								_ = a.loadPDFPage(ref, pdfVisible, p.dark && a.settings.PDFNight, renderSide)
-							})
-						})
-					} else {
-						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Spinner(c).Size(18, 18).TextColor(p.quiet)
-							ui.Text(c, "正在渲染 PDF…").TextColor(p.quiet).FontSize(13)
-						})
+						a.pdf.counts[ref.document] = pg.count
 					}
+					if rdy && pg.err == nil {
+						a.pdf.displayed.ref, a.pdf.displayed.page = ref, pg
+						a.prefetchPDF(ref, count, fitSide)
+					} else {
+						a.androidInk.pdf = penZone{}
+						a.publishPenZones()
+					}
+					curRef, curPage, curReady = ref, pg, rdy
+					shown := &a.pdf.displayed
+					return sheetState{
+						doc:        ref.document,
+						page:       ref.page,
+						side:       pg.side,
+						light:      pg.light,
+						night:      pg.night,
+						ready:      rdy,
+						hasErr:     pg.err != nil,
+						nightReady: pg.night != nil,
+						shownDoc:   shown.ref.document,
+						shownPage:  shown.ref.page,
+						shownLight: shown.page.light != nil,
+						nightMode:  dark,
+					}
+				})
+				ui.Dynamic(func() {
+					_ = sheetKey.Get()
+					ref, page, ready := curRef, curPage, curReady
+					sw, sh := calcSheetW(), calcSheetH()
+					renderSide := 0
+					_, renderSide = a.pdfResolution(ref, sw, sh)
+					if ready && page.err == nil {
+						a.pdfSheet(p, calcSheetW, calcSheetH, ref, page, false)
+						return
+					}
+					shown := &a.pdf.displayed
+					if !ready && shown.ref.document == ref.document && shown.page.light != nil {
+						a.pdfSheet(p, calcSheetW, calcSheetH, shown.ref, shown.page, true)
+						return
+					}
+					ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						if page.err != nil {
+							msg := friendlyError(page.err)
+							if msg == "" {
+								msg = "这一页暂时无法显示"
+							}
+							ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Padding(16)).Children(func() {
+								ui.Text(msg).Style(s.TextColor(p.danger), s.FontSize(13), s.LineHeight(1.5), s.Align(s.Center), s.Justify(s.Center))
+								pillButton(p, "重新加载", icUpdateRefresh, true, false, func() {
+									delete(a.pdf.cache, ref)
+									if a.pdf.foreground != nil && *a.pdf.foreground == ref {
+										a.pdf.foreground = nil
+									}
+									_ = a.loadPDFPage(ref, pdfVisible, p.dark && a.settings.PDFNight, renderSide)
+									a.notifyPDF()
+								})
+							})
+						} else {
+							ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+								ui.Spinner().Style(s.Width(18), s.Height(18), s.TextColor(p.quiet))
+								ui.Text("正在渲染 PDF…").Style(s.TextColor(p.quiet), s.FontSize(13))
+							})
+						}
+					})
 				})
 			})
 		})
 	})
 }
 
-func (a *workspace) pdfNavigation(c *ui.Context, p palette, count int, navH, width float32) {
-	activeDoc, hasDoc := a.activePDFDocument()
-	hasTOC := hasDoc && len(activeDoc.TOC) > 0
+func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float32) {
 	touch := a.touchUI()
 	btnH, navBtnSz, inputW, inputH, tocRowH := float32(26), float32(24), float32(44), float32(23), float32(30)
+	inputFont := float32(11)
 	if touch {
 		btnH, navBtnSz, inputW, inputH, tocRowH = 34, 36, 54, 32, 38
+		inputFont = 13
 	}
-	ui.Row(c).Height(navH).PaddingX(8).Gap(6).AlignItems(ui.Center).Shrink(0).FillWidth().
-		Background(p.surface).BorderColor(p.rule).BorderWidth(0, 0, 1, 0).Children(func() {
-		if hasTOC {
-			tocBtn := ui.ButtonBase(c.Key("pdf-toc-btn")).Height(btnH).PaddingX(10).Radius(7).Center().
-				Gap(4).Shrink(0).Label("目录").Selected(a.pdfTOCOpen).FocusRingColor(p.accent).
-				Transition(trColorMicro).OnClick(func() { a.pdfTOCOpen = !a.pdfTOCOpen })
-			fg, bg, bdr := p.secondary, p.elevated, p.rule
-			switch {
-			case a.pdfTOCOpen:
-				fg, bg, bdr = p.accent, p.tint, p.tintBorder
-			case tocBtn.Pressed():
-				fg, bg, bdr = p.ink, p.pressed, p.border
-			case tocBtn.Hovered():
-				fg, bg, bdr = p.ink, p.hover, p.border
+	getCount := func() int {
+		a.trackPDF()
+		cnt := a.pdf.counts[a.pdf.document]
+		if pg, ok := a.pdf.cache[pageRef{a.pdf.document, a.pdf.page}]; ok && pg.count > cnt {
+			cnt = pg.count
+		}
+		return cnt
+	}
+	type tocNavKey struct {
+		hasTOC bool
+		doc    string
+		page   int
+	}
+	tocKey := ui.NewMemo(func() tocNavKey {
+		a.trackUI()
+		a.trackPDF()
+		activeDoc, hasDoc := a.activePDFDocument()
+		return tocNavKey{
+			hasTOC: hasDoc && len(activeDoc.TOC) > 0,
+			doc:    a.pdf.document,
+			page:   a.pdf.page,
+		}
+	})
+	docsKey := ui.NewMemo(func() struct {
+		count int
+		doc   string
+	} {
+		a.trackUI()
+		a.trackPDF()
+		return struct {
+			count int
+			doc   string
+		}{len(a.tree.book.Documents), a.pdf.document}
+	})
+	type navRightKey struct {
+		page       int
+		count      int
+		thumbsOpen bool
+		searchOpen bool
+		hasDoc     bool
+		recite     bool
+		editing    bool
+		pdfNight   bool
+		widthTier  int
+	}
+	widthTier := func(w float32) int {
+		t := 0
+		if w >= 300 {
+			t |= 1
+		}
+		if w >= 320 {
+			t |= 2
+		}
+		if w >= 340 {
+			t |= 4
+		}
+		if w >= 360 {
+			t |= 8
+		}
+		if w >= 380 {
+			t |= 16
+		}
+		return t
+	}
+	rightKey := ui.NewMemo(func() navRightKey {
+		a.trackUI()
+		a.trackPDF()
+		return navRightKey{
+			page:       a.pdf.page,
+			count:      getCount(),
+			thumbsOpen: a.pdf.thumbsOpen,
+			searchOpen: a.pdf.searchOpen,
+			hasDoc:     a.pdf.document != "",
+			recite:     a.reciteMode,
+			editing:    a.editing(),
+			pdfNight:   a.settings.PDFNight,
+			widthTier:  widthTier(widthFn()),
+		}
+	})
+
+	ui.Row().Style(s.Height(navH), s.Padding(0, 8, 0, 8), s.Gap(6), s.Align(s.Center), s.NoShrink(true), s.Width(s.Fill), s.Background(p.surface), s.BorderColor(p.rule), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+		ui.Dynamic(func() {
+			k := tocKey.Get()
+			if !k.hasTOC {
+				return
 			}
-			tocBtn.Background(bg).Border(1, bdr)
-			applyPressPose(tocBtn, tocBtn.Pressed(), false)
+			activeDoc, _ := a.activePDFDocument()
+			tocBtn := ui.ButtonBase().Key("pdf-toc-btn").Style(
+				s.Height(btnH), s.Padding(0, 10, 0, 10), s.Radius(7), s.Align(s.Center), s.Justify(s.Center), s.Gap(4), s.NoShrink(true),
+				s.BorderWidth(1),
+				s.Dynamic(func() s.Attr {
+					if a.sigPDFTOC.Get() {
+						return s.Of(s.Background(p.tint), s.BorderColor(p.tintBorder), s.TextColor(p.accent))
+					}
+					return s.Of(s.Background(p.elevated), s.BorderColor(p.rule), s.TextColor(p.secondary))
+				}),
+				s.Hover(s.Background(p.hover), s.BorderColor(p.border), s.TextColor(p.ink)),
+				s.Pressed(s.Background(p.pressed), s.BorderColor(p.border), s.TextColor(p.ink)),
+				pressPoseAttr(false),
+			).Label("目录").Selected(a.sigPDFTOC.Get).FocusRingColor(p.accent).
+				OnClick(func() { a.setPDFTOC(!a.pdfTOCOpen) })
 			tocBtn.Children(func() {
-				ui.Icon(c, icLayers).Size(12.5, 12.5).TextColor(fg)
-				ui.Text(c, "目录").FontSize(12).FontWeight(550).TextColor(fg).SingleLine()
+				ui.Icon(icLayers).Style(s.Width(12.5), s.Height(12.5))
+				ui.Text("目录").Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true))
 			})
-			tocW := min(300, max(180, width-24))
-			ui.PopoverBase(c.Key("pdf-toc-popover"), tocBtn, &a.pdfTOCOpen, func(panel ui.Element) {
-				panel.Width(tocW).MaxHeight(400).Radius(10).Clip().
-					Background(p.elevated).Border(1, p.border).
-					InsetShadow(0, 1, 0, 0, p.specular).
-					Shadow(0, 12, 32, -6, p.shadow).
-					Transition(trPopover)
-				ui.Column(c).FillWidth().MaxHeight(400).Children(func() {
-					ui.Row(c).FillWidth().Height(36).PaddingX(12).AlignItems(ui.Center).
-						Background(p.shell).BorderColor(p.rule).BorderWidth(0, 0, 1, 0).Shrink(0).Children(func() {
-						ui.Text(c, "文档目录").FontSize(12).FontWeight(600).TextColor(p.secondary).Grow(1).SingleLine()
-						ui.Text(c, fmt.Sprintf("%d 项", len(activeDoc.TOC))).FontSize(11).
-							FontFeatures("tnum").TextColor(p.quiet).SingleLine()
+			tocW := min(300, max(180, widthFn()-24))
+			ui.PopoverBase(tocBtn, a.sigPDFTOC, func(panel ui.Element) {
+				panel.Key("pdf-toc-popover").Style(
+					s.Width(tocW), s.MaxHeight(400), s.Radius(10), s.Overflow(s.Clip),
+					s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+					s.Shadow(
+						s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+						s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -6, Color: p.shadow},
+					),
+					trPopover,
+				)
+				ui.Column().Style(s.Width(s.Fill), s.MaxHeight(400)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Padding(0, 12, 0, 12), s.Align(s.Center), s.Background(p.shell), s.BorderColor(p.rule), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+						ui.Text("文档目录").Style(s.FontSize(12), s.FontWeight(600), s.TextColor(p.secondary), s.Grow(1), s.SingleLine(true))
+						ui.Textf("%d 项", len(activeDoc.TOC)).Style(s.FontSize(11), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.SingleLine(true))
 					})
-					ui.Scroll(c.Key("pdf-toc-scroll")).FillWidth().Shrink(1).Padding(6).Gap(2).Children(func() {
-						curPage := a.pdf.page + 1
+					ui.ScrollView().Key("pdf-toc-scroll").Style(s.Width(s.Fill), s.Shrink(1), s.Padding(6), s.Gap(2)).Children(func() {
+						curPage := k.page + 1
 						for idx, entry := range activeDoc.TOC {
 							entry := entry
 							indent := float32(min(max(0, entry.Level), 4)) * 14
 							active := entry.Page > 0 && entry.Page == curPage
-							row := ui.ButtonBase(c.Key(fmt.Sprintf("toc-%d", idx))).
-								FillWidth().MinHeight(tocRowH).Padding(4, 8, 4, 8+indent).Gap(8).
-								Justify(ui.SpaceBetween).AlignItems(ui.Center).Radius(6).
-								Label(entry.Title).FocusRingColor(p.accent).Transition(trColorMicro).
-								OnClick(func() {
-									if entry.Page > 0 {
-										a.setPDFPage(entry.Page - 1)
-									}
-									a.pdfTOCOpen = false
-								})
 							fg, weight := p.secondary, 500
 							if entry.Level == 0 {
 								fg, weight = p.ink, 600
 							}
+							var activeBgAttr s.Attr
 							if active {
-								row.Background(p.tint)
+								activeBgAttr = s.Background(p.tint)
 								weight = 600
 							}
-							fg = applyHoverPressBg(row, p, active, fg, p.accent)
-							row.Children(func() {
-								ui.Text(c, entry.Title).FontSize(12.5).FontWeight(weight).
-									TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							ui.ButtonBase().Key(fmt.Sprintf("toc-%d", idx)).Style(
+								s.Width(s.Fill), s.MinHeight(tocRowH), s.Padding(4, 8, 4, 8+indent), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Radius(6),
+								activeBgAttr,
+								hoverPressBgAttrs(p, active, fg, p.accent),
+							).Label(entry.Title).FocusRingColor(p.accent).OnClick(func() {
 								if entry.Page > 0 {
-									ui.Text(c, fmt.Sprintf("P.%d", entry.Page)).FontSize(11).
-										FontWeight(550).FontFeatures("tnum").TextColor(p.quiet).Shrink(0)
+									a.setPDFPage(entry.Page - 1)
+								}
+								a.setPDFTOC(false)
+							}).Children(func() {
+								ui.Text(entry.Title).Style(s.FontSize(12.5), s.FontWeight(s.Weight(weight)), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+								if entry.Page > 0 {
+									ui.Textf("P.%d", entry.Page).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true))
 								}
 							})
 						}
 					})
 				})
 			})
-		}
-		if docs := a.tree.book.Documents; len(docs) > 1 {
-			b := ui.ButtonBase(c).Height(btnH).PaddingX(8).Center().Label("切换 PDF").MinWidth(0).Shrink(1)
-			title := "PDF"
-			for _, doc := range docs {
-				if doc.ID == a.pdf.document {
-					title = doc.Title
-				}
-			}
-			b.Children(func() {
-				ui.Text(c, title+" ▾").SingleLine().Ellipsis("…").MaxWidth(160).FontSize(12).TextColor(p.secondary)
-			})
-			b.PopoverMenuButton(func(m *ui.Menu) {
+		})
+		ui.Dynamic(func() {
+			_ = docsKey.Get()
+			docs := a.tree.book.Documents
+			if len(docs) > 1 {
+				title := "PDF"
 				for _, doc := range docs {
-					if m.Item(doc.Title).ID(doc.ID).Radio(doc.ID == a.pdf.document).Chosen() {
-						a.setPDFDocument(doc.ID)
+					if doc.ID == a.pdf.document {
+						title = doc.Title
 					}
 				}
-			})
-		}
-		if len(a.tree.book.Documents) <= 1 {
-			ui.Box(c).Grow(1).MinWidth(0)
-		}
-		designToolbarButton(c, p, icChevronLeft, "上一页", navBtnSz, false, a.pdf.page == 0, func() { a.setPDFPage(a.pdf.page - 1) })
-		pageNum := strconv.Itoa(a.pdf.page + 1)
+				b := ui.ButtonBase().Style(s.Height(btnH), s.Padding(0, 8, 0, 8), s.Align(s.Center), s.Justify(s.Center), s.MinWidth(0), s.Shrink(1)).Label("切换 PDF")
+				b.Children(func() {
+					ui.Text(title+" ▾").Style(s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(160), s.FontSize(12), s.TextColor(p.secondary))
+				})
+				b.PopoverMenuButton(func(m *ui.Menu) {
+					for _, doc := range docs {
+						doc := doc
+						m.Item(doc.Title).ID(doc.ID).Radio(doc.ID == a.pdf.document).OnClick(func() {
+							a.setPDFDocument(doc.ID)
+						})
+					}
+				})
+			} else {
+				ui.Box().Style(s.Grow(1), s.MinWidth(0))
+			}
+		})
+		ui.Dynamic(func() {
+			a.trackPDF()
+			designToolbarButton(p, icChevronLeft, "上一页", navBtnSz, false, a.pdf.page == 0, func() { a.setPDFPage(a.pdf.page - 1) })
+		})
 		if a.pdf.jumpPageText == "" {
-			a.pdf.jumpPageText = pageNum
+			a.syncPDFJump(strconv.Itoa(a.pdf.page + 1))
 		}
-		inputFont := float32(11)
-		if touch {
-			inputFont = 13
-		}
-		field := ui.TextInput(c.Key("pdf-page-number"), &a.pdf.jumpPageText).Size(inputW, inputH).
-			PaddingX(6).Radius(6).FontSize(inputFont).Label("页码")
-		if field.Submitted() {
-			if n, err := strconv.Atoi(strings.TrimSpace(a.pdf.jumpPageText)); err == nil && count > 0 {
-				clamped := max(1, min(count, n))
+		ui.TextInput(a.sigPDFJump).OnSubmit(func() {
+			raw := a.sigPDFJump.Get()
+			a.pdf.jumpPageText = raw
+			c := getCount()
+			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && c > 0 {
+				clamped := max(1, min(c, n))
 				a.setPDFPage(clamped - 1)
 			} else {
-				a.pdf.jumpPageText = pageNum
+				a.syncPDFJump(strconv.Itoa(a.pdf.page + 1))
 				a.pdfPageShakeRun++
+				a.notifyPDF()
 			}
-		}
-		applyErrorShake(field, a.pdfPageShakeRun)
-		ui.Text(c, fmt.Sprintf("/ %d", count)).SingleLine().FontSize(inputFont).TextColor(p.quiet).Shrink(0).
+		}).Key("pdf-page-number").Style(
+			s.Width(inputW), s.Height(inputH), s.Padding(0, 6, 0, 6), s.Radius(6), s.FontSize(inputFont),
+			errorShakeAttr(func() uint64 { a.trackPDF(); return a.pdfPageShakeRun }),
+		).Label("页码")
+		ui.Text(func() string {
+			return fmt.Sprintf("/ %d", getCount())
+		}).Style(s.SingleLine(true), s.FontSize(inputFont), s.TextColor(p.quiet), s.NoShrink(true)).
 			ContentTransition(ctNumeric(false))
-		designToolbarButton(c, p, icChevronRight, "下一页", navBtnSz, false, count == 0 || a.pdf.page+1 >= count, func() { a.setPDFPage(a.pdf.page + 1) })
-		ui.Box(c).Grow(1).MinWidth(0)
-		if width >= 300 {
-			designToolbarButton(c, p, icSidebar, "缩略图", navBtnSz, a.pdf.thumbsOpen, count == 0, func() {
-				a.pdf.thumbsOpen = !a.pdf.thumbsOpen
-			})
-		}
-		if width >= 320 {
-			designToolbarButton(c, p, icPDFSearch, "搜全文", navBtnSz, a.pdf.searchOpen, a.pdf.document == "", a.togglePDFSearch)
-		}
-		if width >= 340 {
-			pillButton(c, p, "背诵", icBook, a.reciteMode, a.editing(), a.toggleReciteMode).
-				Height(btnH).Tooltip("遮盖并点按揭晓 PDF 挖空区")
-		}
-		if p.dark && width >= 360 {
-			nightLabel := "原色"
-			if a.settings.PDFNight {
-				nightLabel = "反色"
+		ui.Dynamic(func() {
+			k := rightKey.Get()
+			designToolbarButton(p, icChevronRight, "下一页", navBtnSz, false, k.count == 0 || k.page+1 >= k.count, func() { a.setPDFPage(a.pdf.page + 1) })
+			ui.Box().Style(s.Grow(1), s.MinWidth(0))
+			if k.widthTier&1 != 0 {
+				designToolbarButton(p, icSidebar, "缩略图", navBtnSz, k.thumbsOpen, k.count == 0, func() {
+					a.pdf.thumbsOpen = !a.pdf.thumbsOpen
+					a.notifyPDF()
+				})
 			}
-			pillButton(c, p, nightLabel, nil, a.settings.PDFNight, false, func() {
-				next := a.settings
-				next.PDFNight = !next.PDFNight
-				a.saveSettings(next)
-			}).Height(btnH).Tooltip("切换深色模式下 PDF 反色显示")
-		}
-		if width >= 380 {
-			a.zoomControlWithLabels(c, p, max(1, a.pdf.zoom), "pdf-", " PDF", a.zoomPDF)
-		}
+			if k.widthTier&2 != 0 {
+				designToolbarButton(p, icPDFSearch, "搜全文", navBtnSz, k.searchOpen, !k.hasDoc, a.togglePDFSearch)
+			}
+			if k.widthTier&4 != 0 {
+				pillButton(p, "背诵", icBook, k.recite, k.editing, a.toggleReciteMode).
+					Style(s.Height(btnH)).Tooltip("遮盖并点按揭晓 PDF 挖空区")
+			}
+			if p.dark && k.widthTier&8 != 0 {
+				nightLabel := "原色"
+				if k.pdfNight {
+					nightLabel = "反色"
+				}
+				pillButton(p, nightLabel, nil, k.pdfNight, false, func() {
+					next := a.settings
+					next.PDFNight = !next.PDFNight
+					a.saveSettings(next)
+					a.notifyPDF()
+				}).Style(s.Height(btnH)).Tooltip("切换深色模式下 PDF 反色显示")
+			}
+			if k.widthTier&16 != 0 {
+				a.zoomControlWithLabels(p, func() float32 {
+					a.trackPDF()
+					return max(1, a.pdf.zoom)
+				}, "pdf-", " PDF", a.zoomPDF)
+			}
+		})
 	})
 }
 
-func (a *workspace) pdfSearchPanel(c *ui.Context, p palette, width float32) {
-	ui.Column(c.Key("pdf-search-panel")).FillWidth().Shrink(0).Background(p.surface).
-		BorderColor(p.rule).BorderWidth(0, 0, 1, 0).Transition(trPanelSlideV).Children(func() {
-		ui.Row(c).Height(42).PaddingX(10).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-			field := ui.TextInput(c.Key("pdf-search-input"), &a.pdf.searchQuery).
-				Grow(1).MinWidth(80).Height(28).PaddingX(8).Radius(7).FontSize(12.5).
-				Background(p.inputBg).Border(1, p.border).TextColor(p.ink).
-				Placeholder("搜索 PDF 全文关键词…").Label("搜索 PDF 全文")
-			if field.Submitted() {
-				a.startPDFSearch()
-			}
-			searchLabel := "搜索"
-			if a.pdf.searchBusy {
-				searchLabel = "搜索中…"
-				ui.Spinner(c).Size(13, 13).TextColor(p.accent)
-			}
-			pillButton(c, p, searchLabel, nil, false, a.pdf.searchBusy || strings.TrimSpace(a.pdf.searchQuery) == "", a.startPDFSearch).Height(26)
-			if len(a.pdf.searchHits) > 0 {
-				hitCounter := ui.Text(c, fmt.Sprintf("%d/%d", a.pdf.searchIndex+1, len(a.pdf.searchHits))).
-					FontSize(11.5).TextColor(p.quiet).SingleLine().Shrink(0)
-				prevHit := ui.Local(hitCounter, "prevHit", func() int { return a.pdf.searchIndex })
-				down := a.pdf.searchIndex < *prevHit
-				*prevHit = a.pdf.searchIndex
-				hitCounter.ContentTransition(ctNumeric(down))
-				designToolbarButton(c, p, icChevronLeft, "上一处", 24, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex - 1) })
-				designToolbarButton(c, p, icChevronRight, "下一处", 24, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex + 1) })
-			}
-			designToolbarButton(c, p, icClose, "关闭全文搜索", 24, false, false, a.togglePDFSearch)
-		})
-		if a.pdf.searchErr != "" {
-			ui.Text(c, a.pdf.searchErr).Padding(4, 12, 8).FontSize(11.5).TextColor(p.danger)
-		} else if a.pdf.searchDone && len(a.pdf.searchHits) == 0 {
-			ui.Text(c, "未找到匹配内容（纯图片扫描版 PDF 暂不支持全文检索）").
-				Padding(4, 12, 8).FontSize(11.5).TextColor(p.quiet)
-		} else if len(a.pdf.searchHits) > 0 {
-			listH := min(116, float32(len(a.pdf.searchHits))*32+8)
-			ui.Scroll(c.Key("pdf-search-hits")).FillWidth().Height(listH).Padding(2, 10, 6).Gap(4).
-				TrackScroll(&a.pdf.searchScroll).Children(func() {
-				for idx, hit := range a.pdf.searchHits {
-					if idx >= 80 {
-						break
-					}
-					active := idx == a.pdf.searchIndex
-					row := ui.ButtonBase(c.Key(fmt.Sprintf("pdf-hit-%d", idx))).
-						FillWidth().Height(28).PaddingX(8).Radius(6).Gap(8).AlignItems(ui.Center).
-						Transition(trColorMicro).OnClick(func() { a.jumpPDFSearchHit(idx) })
-					bg, border := hoverPressSurface(row, p, active, p.canvas, p.rule, p.selectedBg, p.accent.Alpha(.45))
-					row.Background(bg).Border(1, border)
-					row.Children(func() {
-						ui.Text(c, fmt.Sprintf("P.%d", hit.Page+1)).FontSize(11).FontWeight(600).
-							TextColor(p.accent).SingleLine().Shrink(0)
-						ui.Text(c, hit.Snippet).FontSize(11.5).TextColor(p.ink).
-							SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-					})
+func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
+	type searchRowKey struct {
+		busy     bool
+		canStart bool
+		hitCount int
+		hitIdx   int
+	}
+	rowKey := ui.NewMemo(func() searchRowKey {
+		a.trackPDF()
+		q := a.sigPDFSearch.Get()
+		a.pdf.searchQuery = q
+		return searchRowKey{
+			busy:     a.pdf.searchBusy,
+			canStart: strings.TrimSpace(q) != "",
+			hitCount: len(a.pdf.searchHits),
+			hitIdx:   a.pdf.searchIndex,
+		}
+	})
+	type resultsKey struct {
+		err      string
+		done     bool
+		hitCount int
+		hitIdx   int
+		seq      uint64
+	}
+	resKey := ui.NewMemo(func() resultsKey {
+		a.trackPDF()
+		return resultsKey{
+			err:      a.pdf.searchErr,
+			done:     a.pdf.searchDone,
+			hitCount: len(a.pdf.searchHits),
+			hitIdx:   a.pdf.searchIndex,
+			seq:      a.pdf.searchSeq,
+		}
+	})
+
+	ui.Column().Key("pdf-search-panel").Style(
+		s.Width(s.Fill), s.NoShrink(true),
+		s.Background(p.surface), s.BorderColor(p.rule), s.BorderWidth(0, 0, 1, 0),
+		trPanelSlideV,
+	).Children(func() {
+		ui.Row().Style(s.Height(42), s.Padding(0, 10, 0, 10), s.Gap(6), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			ui.TextInput(a.sigPDFSearch).
+				Placeholder("搜索 PDF 全文关键词…").
+				OnSubmit(func() { a.startPDFSearch() }).
+				Key("pdf-search-input").
+				Style(s.Grow(1), s.MinWidth(80), s.Height(28), s.Padding(0, 8, 0, 8), s.Radius(7), s.FontSize(12.5), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink)).
+				Label("搜索 PDF 全文")
+			ui.Dynamic(func() {
+				k := rowKey.Get()
+				searchLabel := "搜索"
+				if k.busy {
+					searchLabel = "搜索中…"
+					ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(p.accent))
+				}
+				pillButton(p, searchLabel, nil, false, k.busy || !k.canStart, a.startPDFSearch).Style(s.Height(26))
+				if k.hitCount > 0 {
+					ui.Textf("%d/%d", k.hitIdx+1, k.hitCount).
+						Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
+						ContentTransition(ctNumeric(false))
+					designToolbarButton(p, icChevronLeft, "上一处", 24, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex - 1) })
+					designToolbarButton(p, icChevronRight, "下一处", 24, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex + 1) })
 				}
 			})
-		}
+			designToolbarButton(p, icClose, "关闭全文搜索", 24, false, false, a.togglePDFSearch)
+		})
+		ui.Dynamic(func() {
+			k := resKey.Get()
+			if k.err != "" {
+				ui.Text(k.err).Style(s.Padding(4, 12, 8), s.FontSize(11.5), s.TextColor(p.danger))
+			} else if k.done && k.hitCount == 0 {
+				ui.Text("未找到匹配内容（纯图片扫描版 PDF 暂不支持全文检索）").
+					Style(s.Padding(4, 12, 8), s.FontSize(11.5), s.TextColor(p.quiet))
+			} else if k.hitCount > 0 {
+				listH := min(116, float32(k.hitCount)*32+8)
+				ui.ScrollView().Key("pdf-search-hits").Style(s.Width(s.Fill), s.Height(listH), s.Gap(4), s.Padding(2, 10, 6)).
+					TrackScroll(ensurePDFScroll(&a.pdf.searchScroll)).Children(func() {
+					for idx, hit := range a.pdf.searchHits {
+						if idx >= 80 {
+							break
+						}
+						idx, hit := idx, hit
+						active := idx == k.hitIdx
+						ui.ButtonBase().Key(fmt.Sprintf("pdf-hit-%d", idx)).Style(
+							s.Width(s.Fill), s.Height(28), s.Padding(0, 8, 0, 8), s.Radius(6), s.Gap(8), s.Align(s.Center),
+							s.BorderWidth(1),
+							hoverPressSurfaceAttrs(p, active, p.canvas, p.rule, p.selectedBg, p.accent.Alpha(.45)),
+						).OnClick(func() { a.jumpPDFSearchHit(idx) }).Children(func() {
+							ui.Textf("P.%d", hit.Page+1).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(p.accent), s.SingleLine(true), s.NoShrink(true))
+							ui.Text(hit.Snippet).Style(s.FontSize(11.5), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+						})
+					}
+				})
+			}
+		})
 	})
 }
 
-func (a *workspace) pdfThumbRail(c *ui.Context, p palette, railW, railH float32, count int) {
+func (a *workspace) pdfThumbRail(p palette, railWFn, railHFn func() float32) {
 	const (
 		itemH   = float32(132)
 		itemGap = float32(6)
 		stride  = itemH + itemGap
 	)
-	ui.Scroll(c.Key("pdf-thumb-rail")).Width(railW).Height(railH).Shrink(0).
-		Background(p.surface).BorderColor(p.rule).BorderWidth(0, 1, 0, 0).
-		Padding(6, 6).Gap(itemGap).TrackScroll(&a.pdf.thumbScroll).Label("PDF 缩略图").
-		Transition(trPanelSlideH).
-		Children(func() {
-			start := max(0, int(a.pdf.thumbScroll.Y/stride)-2)
-			visibleCount := max(6, int(railH/stride)+4)
-			end := min(count, start+visibleCount)
-			if start > 0 {
-				ui.Box(c).FillWidth().Height(float32(start)*stride - itemGap).Shrink(0)
+	ts := ensurePDFScroll(&a.pdf.thumbScroll)
+	type thumbWindowKey struct {
+		start int
+		end   int
+		count int
+		page  int
+		doc   string
+		dark  bool
+		rev   uint64
+	}
+	winKey := ui.NewMemo(func() thumbWindowKey {
+		rev := a.trackPDF()
+		a.trackUI()
+		count := a.pdf.counts[a.pdf.document]
+		railH := railHFn()
+		start := max(0, int(ts.Y()/stride)-2)
+		visibleCount := max(6, int(railH/stride)+4)
+		end := min(count, start+visibleCount)
+		return thumbWindowKey{
+			start: start,
+			end:   end,
+			count: count,
+			page:  a.pdf.page,
+			doc:   a.pdf.document,
+			dark:  p.dark && a.settings.PDFNight,
+			rev:   rev,
+		}
+	})
+	ui.ScrollView().Key("pdf-thumb-rail").Style(
+		s.Width(func() s.Length { return s.Px(railWFn()) }),
+		s.Height(func() s.Length { return s.Px(railHFn()) }),
+		s.NoShrink(true),
+		s.Background(p.surface), s.BorderColor(p.rule), s.Padding(6, 6), s.Gap(itemGap), s.BorderWidth(0, 1, 0, 0),
+		trPanelSlideH,
+	).TrackScroll(ts).Label("PDF 缩略图").Children(func() {
+		ui.Dynamic(func() {
+			k := winKey.Get()
+			if k.start > 0 {
+				ui.Box().Style(s.Width(s.Fill), s.Height(float32(k.start)*stride-itemGap), s.NoShrink(true))
 			}
-			dark := p.dark && a.settings.PDFNight
-			for idx := start; idx < end; idx++ {
+			for idx := k.start; idx < k.end; idx++ {
 				pageIdx := idx
-				ref := pageRef{a.pdf.document, pageIdx}
-				thumb, ready := a.requestPDF(ref, pdfThumbnail, dark, 160)
-				active := pageIdx == a.pdf.page
-				cell := ui.ButtonBase(c.Key(fmt.Sprintf("thumb-%d", pageIdx))).
-					FillWidth().Height(itemH).Shrink(0).Padding(4).Radius(8).
-					Label(fmt.Sprintf("第 %d 页", pageIdx+1)).Transition(trColorMicro).
-					OnClick(func() { a.setPDFPage(pageIdx) })
-				bg, border := hoverPressSurface(cell, p, active, p.canvas, p.rule, p.selectedBg, p.accent)
-				cell.Background(bg).Border(1.5, border)
-				cell.Children(func() {
-					ui.Column(c).Fill().Center().Gap(3).Children(func() {
-						ui.Box(c).Grow(1).MinHeight(0).FillWidth().Radius(5).Clip().
-							Background(ui.Hex("#ffffff")).Center().Children(func() {
+				ref := pageRef{k.doc, pageIdx}
+				thumb, ready := a.requestPDF(ref, pdfThumbnail, k.dark, 160)
+				active := pageIdx == k.page
+				numColor := p.quiet
+				if active {
+					numColor = p.accent
+				}
+				ui.ButtonBase().Key(fmt.Sprintf("thumb-%d", pageIdx)).Style(
+					s.Width(s.Fill), s.Height(itemH), s.NoShrink(true), s.Padding(4), s.Radius(8),
+					s.BorderWidth(1.5),
+					hoverPressSurfaceAttrs(p, active, p.canvas, p.rule, p.selectedBg, p.accent),
+				).Label(fmt.Sprintf("第 %d 页", pageIdx+1)).OnClick(func() { a.setPDFPage(pageIdx) }).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(3)).Children(func() {
+						ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Radius(5), s.Overflow(s.Clip), s.Background(s.Hex("#ffffff")), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							if ready && thumb.err == nil && thumb.light != nil {
 								img := thumb.light
-								if dark && thumb.night != nil {
+								if k.dark && thumb.night != nil {
 									img = thumb.night
 								}
-								ui.Image(c, img).Fill().Fit(ui.Contain)
+								ui.Image(img).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
 							} else {
-								ui.Text(c, fmt.Sprintf("%d", pageIdx+1)).FontSize(12).TextColor(p.quiet)
+								ui.Textf("%d", pageIdx+1).Style(s.FontSize(12), s.TextColor(p.quiet))
 							}
 						})
-						numColor := p.quiet
-						if active {
-							numColor = p.accent
-						}
-						ui.Text(c, fmt.Sprintf("%d", pageIdx+1)).FontSize(10.5).FontWeight(600).TextColor(numColor).SingleLine()
+						ui.Textf("%d", pageIdx+1).Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(numColor), s.SingleLine(true))
 					})
 				})
 			}
-			if tail := count - end; tail > 0 {
-				ui.Box(c).FillWidth().Height(float32(tail)*stride - itemGap).Shrink(0)
+			if tail := k.count - k.end; tail > 0 {
+				ui.Box().Style(s.Width(s.Fill), s.Height(float32(tail)*stride-itemGap), s.NoShrink(true))
 			}
 		})
+	})
 }
 
-func (a *workspace) pdfSheet(c *ui.Context, p palette, width, height float32, ref pageRef, page renderedPDFPage, pending bool) {
+func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pageRef, page renderedPDFPage, pending bool) {
+	c := ui.Current()
 	d := &a.pdf
 	d.now = c.Now()
 	image := page.light
-	paper, marginPaper := ui.Hex("#ffffff"), ui.Hex("#f6f7fb")
+	paper, marginPaper := s.Hex("#ffffff"), s.Hex("#f6f7fb")
 	if p.dark && a.settings.PDFNight && page.night != nil {
 		image = page.night
-		paper, marginPaper = ui.Hex("#181818"), p.elevated
+		paper, marginPaper = s.Hex("#181818"), p.elevated
 	}
 	aspect := page.aspectRatio()
-	sheetHost := ui.Box(c.Key("pdf-sheet-host")).Grow(1).MinHeight(0).FillWidth().Clip()
-	targetRatio := d.marginRatio()
-	var ratio float32
-	if a.marginDragging || c.Instant() {
-		ratio = sheetHost.Jump("pdf-margin", targetRatio)
-	} else {
-		ratio = sheetHost.AnimateTo("pdf-margin", targetRatio, animLayout)
-	}
+	marginAnim := ui.NewAnimated(d.marginRatio(), animLayout)
+	ui.Watch(func() float32 {
+		a.trackPDF()
+		return d.marginRatio()
+	}, func(target, _ float32) {
+		if a.marginDragging || c.Instant() {
+			marginAnim.Jump(target)
+		} else {
+			marginAnim.Set(target)
+		}
+	})
 	const pad = pdfPaperPadding
-	baseFit := pdfFitWidth(width, height, aspect, ratio)
-	paperW := baseFit * max(1, d.zoom)
-	paperH, addedW := paperW*aspect, paperW*ratio
+	geom := func() (w, h, ratio, baseFit, paperW, paperH, addedW, hPad float32) {
+		a.trackPDF()
+		w, h = widthFn(), heightFn()
+		ratio = marginAnim.Get()
+		baseFit = pdfFitWidth(w, h, aspect, ratio)
+		paperW = baseFit * max(1, d.zoom)
+		paperH = paperW * aspect
+		addedW = paperW * ratio
+		hPad = max(pad, (w-paperW-addedW)/2)
+		return
+	}
+	_, _, _, initFit, initPaperW, initPaperH, _, _ := geom()
 	key := ref.document + ":" + strconv.Itoa(ref.page)
-	scroll := &d.scroll
+	scroll := ensurePDFScroll(&d.scroll)
 	if pending {
-		scroll = &d.displayed.scroll
+		scroll = ensurePDFScroll(&d.displayed.scroll)
 	} else {
 		d.aspect = aspect
-		a.checkShape(c)
-		a.focusPDFSheet(c, ref, paperW, paperH)
+		a.checkShape()
+		a.focusPDFSheet(ref, initPaperW, initPaperH)
 	}
-	sheetHost.Children(func() {
-		horizontalPadding := max(pad, (width-paperW-addedW)/2)
-		bottomPad := float32(70)
-		if a.touchUI() && a.mode == pdfMode {
-			bottomPad = 92
-		}
-		ui.ScrollBoth(c.Key("pdf-scroll")).Fill().Padding(pad, horizontalPadding, bottomPad).
-			TrackScroll(scroll).Label("PDF 页面").IgnoreInput(pending).
-			HandleInput(func(ev ui.InputEvent) bool {
-				if pending {
-					return false
+	bottomPad := float32(70)
+	if a.touchUI() && a.mode == pdfMode {
+		bottomPad = 92
+	}
+
+	ui.Box().Key("pdf-sheet-host").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Overflow(s.Clip)).Children(func() {
+		sv := ui.ScrollView().Style(
+			s.Overflow(s.ScrollBoth), s.Width(s.Fill), s.Height(s.Fill),
+			s.Dynamic(func() s.Attr {
+				_, _, _, _, _, _, _, hPad := geom()
+				return s.Padding(pad, hPad, bottomPad)
+			}),
+		).Key("pdf-scroll").TrackScroll(scroll).Label("PDF 页面").IgnoreInput(pending)
+		if !pending {
+			sv.OnPinch(func(ev ui.Pinch) {
+				if ev.Scale > 0 {
+					w, _, r, bf, pw, ph, aw, hPad := geom()
+					sx := ui.Untrack(func() float32 { return scroll.X() })
+					sy := ui.Untrack(func() float32 { return scroll.Y() })
+					lx := clamp(ev.X+sx-hPad, 0, pw+aw)
+					ly := clamp(ev.Y+sy-pad, 0, ph)
+					a.zoomPDFAt(ev.Scale, lx, ly, w, pad, bf, r, c.Now())
 				}
-				switch {
-				case ev.Kind == ui.InputZoom && ev.Scale > 0:
-					lx := clamp(ev.X+d.scroll.X-horizontalPadding, 0, paperW+addedW)
-					ly := clamp(ev.Y+d.scroll.Y-pad, 0, paperH)
-					a.zoomPDFAt(ev.Scale, lx, ly, width, pad, baseFit, ratio, ev.Time)
-					return true
-				case ev.Kind == ui.InputScroll && ev.Mods&(ui.Ctrl|ui.Super) != 0:
-					lx := clamp(ev.X+d.scroll.X-horizontalPadding, 0, paperW+addedW)
-					ly := clamp(ev.Y+d.scroll.Y-pad, 0, paperH)
-					a.zoomPDFAt(float32(math.Exp(float64(-ev.DY)/300)), lx, ly, width, pad, baseFit, ratio, ev.Time)
+			}).OnScroll(func(ev ui.ScrollEvent) bool {
+				if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
+					w, _, r, bf, pw, ph, aw, hPad := geom()
+					sx := ui.Untrack(func() float32 { return scroll.X() })
+					sy := ui.Untrack(func() float32 { return scroll.Y() })
+					lx := clamp(ev.X+sx-hPad, 0, pw+aw)
+					ly := clamp(ev.Y+sy-pad, 0, ph)
+					a.zoomPDFAt(float32(math.Exp(float64(-ev.DY)/300)), lx, ly, w, pad, bf, r, c.Now())
 					return true
 				}
 				return false
-			}).Children(func() {
-			sheet := ui.Box(c.Key(key)).Size(paperW+addedW, paperH).Shrink(0).
-				Radius(9).Clip().Background(paper).Border(1, p.rule).Label("PDF 原页与留白").
-				Shadow(0, 6, 16, -5, p.shadow).IgnoreInput(pending).
-				HandleInput(func(ev ui.InputEvent) bool {
-					if pending {
-						return false
+			})
+		}
+		sv.Children(func() {
+			var sheetEl ui.Element
+			sheet := ui.Box().Key(key).Ref(&sheetEl).Style(
+				s.NoShrink(true), s.Radius(9), s.Overflow(s.Clip),
+				s.Background(paper), s.BorderWidth(1), s.BorderColor(p.rule),
+				s.Shadow(s.BoxShadow{X: 0, Y: 6, Blur: 16, Spread: -5, Color: p.shadow}),
+				s.Width(func() s.Length {
+					_, _, _, _, pw, _, aw, _ := geom()
+					return s.Px(pw + aw)
+				}),
+				s.Height(func() s.Length {
+					_, _, _, _, _, ph, _, _ := geom()
+					return s.Px(ph)
+				}),
+				s.Dynamic(func() s.Attr {
+					a.trackInk()
+					if a.drawing.tool != panTool && a.drawing.tool != lassoTool {
+						return s.Cursor(s.CursorCrosshair)
 					}
-					switch {
-					case ev.Kind == ui.InputZoom && ev.Scale > 0:
-						a.zoomPDFAt(ev.Scale, ev.X, ev.Y, width, pad, baseFit, ratio, ev.Time)
+					return s.Of()
+				}),
+			).Label("PDF 原页与留白").IgnoreInput(pending)
+
+			ui.Effect(func() {
+				a.trackInk()
+				a.trackPDF()
+				a.trackUI()
+				if sheetEl.Valid() {
+					sheetEl.Repaint()
+				}
+			})
+
+			if !pending {
+				sheet.OnPinch(func(ev ui.Pinch) {
+					if ev.Scale > 0 {
+						w, _, r, bf, _, _, _, _ := geom()
+						a.zoomPDFAt(ev.Scale, ev.X, ev.Y, w, pad, bf, r, c.Now())
+					}
+				}).OnScroll(func(ev ui.ScrollEvent) bool {
+					if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
+						w, _, r, bf, _, _, _, _ := geom()
+						a.zoomPDFAt(float32(math.Exp(float64(-ev.DY)/300)), ev.X, ev.Y, w, pad, bf, r, c.Now())
 						return true
-					case ev.Kind == ui.InputScroll && ev.Mods&(ui.Ctrl|ui.Super) != 0:
-						a.zoomPDFAt(float32(math.Exp(float64(-ev.DY)/300)), ev.X, ev.Y, width, pad, baseFit, ratio, ev.Time)
-						return true
-					case ev.Kind == ui.InputPointerDown:
+					}
+					return false
+				}).OnPointer(func(ev ui.PointerEvent) {
+					_, _, _, _, pw, ph, _, _ := geom()
+					if ev.Kind == ui.PointerPress {
 						d.lastZoomAt = time.Time{}
 						d.now = c.Now()
-						if ev.Button == 0 && a.drawing.tool == panTool && a.reciteMode && a.toggleMaskAt(ref.document, ref.page, ui.Rect{W: paperW, H: paperH}, ev.X, ev.Y) {
-							return true
+						if ev.Button == 0 && a.drawing.tool == panTool && a.reciteMode && a.toggleMaskAt(ref.document, ref.page, ui.Rect{W: pw, H: ph}, ev.X, ev.Y) {
+							a.notifyPDF()
+							if sheetEl.Valid() {
+								sheetEl.Repaint()
+							}
+							return
 						}
 					}
-					point := inkPoint{X: ev.X / paperW, Y: ev.Y / paperW, Pressure: ev.Pressure}
-					accept := a.drawing.tool != excerptTool || ev.X <= paperW
-					return a.inkInput(ev, key, point, paperW, accept)
+					point := inkPoint{X: ev.X / pw, Y: ev.Y / pw, Pressure: ev.Pressure}
+					accept := a.drawing.tool != excerptTool || ev.X <= pw
+					if a.inkInput(ev, c.Now(), key, point, pw, accept) {
+						a.notifyInk()
+						if sheetEl.Valid() {
+							sheetEl.Repaint()
+						}
+					}
 				})
-			if a.drawing.tool != panTool && a.drawing.tool != lassoTool {
-				sheet.Cursor(ui.CursorCrosshair)
+				if a.drawing.tool == excerptTool && !a.splitDragging && !a.marginDragging {
+					// A touch drag selects a region; keep the sheet fixed within the scroll view.
+					sheet.Draggable(nil, ui.DraggableOptions{Bounds: &ui.Rect{}, Rigid: true})
+				}
 			}
-			if !pending && a.drawing.tool == excerptTool && !a.splitDragging && !a.marginDragging {
-				// A touch drag selects a region; keep the sheet fixed within the scroll view.
-				sheet.Draggable(nil, ui.DraggableOptions{Bounds: &ui.Rect{}, Rigid: true})
-			}
+			_ = initFit
+
 			sheet.Draw(func(paint *ui.Painter, rect ui.Rect) {
-				original := ui.Rect{X: rect.X, Y: rect.Y, W: paperW, H: paperH}
+				ph := rect.H
+				pw := ph / max(.1, aspect)
+				aw := max(0, rect.W-pw)
+				original := ui.Rect{X: rect.X, Y: rect.Y, W: pw, H: ph}
 				paint.Image(image, original, ui.Cover)
-				if addedW > 0 {
-					gutter := ui.Rect{X: rect.X + paperW, Y: rect.Y, W: addedW, H: rect.H}
+				if aw > 0 {
+					gutter := ui.Rect{X: rect.X + pw, Y: rect.Y, W: aw, H: rect.H}
 					paint.Fill(gutter, marginPaper, 0)
 					paint.Line(gutter.X, gutter.Y, gutter.X, gutter.Y+gutter.H, 1, p.edge)
-					if addedW >= 56 {
-						paint.Text(gutter.X+8, gutter.Y+14, "留白批注区", 11, p.quiet)
+					if aw >= 56 {
+						l := paint.ShapeText("留白批注区", s.FontSize(11), aw-16)
+						paint.Text(l, gutter.X+8, gutter.Y+14, p.quiet)
 					}
 				}
 				// Keep the ink render target to the visible portion at high page zoom.
 				vp := paint.Visible()
 				vis := intersect(rect, vp)
 				if !pending {
-					a.pdfPenZone(key, vis, rect.X, rect.Y, paperW, vp.Y+vp.H)
+					a.pdfPenZone(key, vis, rect.X, rect.Y, pw, vp.Y+vp.H)
 				}
-				a.drawing.drawInk(paint, vis, p, key, rect.X, rect.Y, paperW, &a.drawing.pdf)
+				a.drawing.drawInk(paint, vis, p, key, rect.X, rect.Y, pw, &a.drawing.pdf)
 				a.pdfHighlights(paint, p, original, ref, key)
 			})
-			if !pending && (addedW > 0 || d.marginOpen) {
-				marginGripW := float32(7)
-				if a.touchUI() {
-					marginGripW = 20
-				}
-				gripLeft := min(paperW-marginGripW/2, max(0, paperW+addedW-2-marginGripW))
-				sheet.Children(func() {
-					grip := ui.Box(c.Key("pdf-margin-grip")).Absolute().Top(0).Bottom(0).Left(gripLeft).Width(marginGripW).
-						Center().
-						Label("拖动调整留白宽度").Role(ui.RoleSeparator).
-						Draggable(nil, ui.DraggableOptions{Axis: ui.Horizontal, Bounds: &ui.Rect{}, Rigid: true}).
-						HandleInput(func(ev ui.InputEvent) bool {
+			if !pending {
+				ui.Show(func() bool {
+					_, _, r, _, _, _, aw, _ := geom()
+					return aw > 0 || (r > 0 && d.marginOpen) || d.marginOpen
+				}, func() {
+					marginGripW := float32(7)
+					if a.touchUI() {
+						marginGripW = 20
+					}
+					hovered := ui.NewSignal(false)
+					dragging := ui.NewSignal(false)
+					startWinX := float32(0)
+					grip := ui.Box().Key("pdf-margin-grip").Style(
+						s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Width(marginGripW),
+						s.Align(s.Center), s.Justify(s.Center),
+						s.Left(func() s.Length {
+							_, _, _, _, pw, _, aw, _ := geom()
+							return s.Px(min(pw-marginGripW/2, max(0, pw+aw-2-marginGripW)))
+						}),
+					).Label("拖动调整留白宽度").Role(ui.RoleSeparator).
+						Draggable(nil, ui.DraggableOptions{Axis: s.Horizontal, Bounds: &ui.Rect{}, Rigid: true}).
+						OnHover(hovered.Set).
+						OnPointer(func(ev ui.PointerEvent) {
 							if ev.Pointer == ui.PointerPen && a.drawing.tool != panTool {
-								return false
+								return
 							}
+							_, _, _, _, pw, _, _, _ := geom()
 							switch ev.Kind {
-							case ui.InputPointerDown:
+							case ui.PointerPress:
 								if ev.Button != 0 {
-									return false
+									return
 								}
 								a.marginDragging, a.marginStart = true, d.margin
-							case ui.InputPointerMove:
+								startWinX = ev.Window.X
+								dragging.Set(true)
+							case ui.PointerMove:
 								if !a.marginDragging {
-									return false
+									return
 								}
-								d.margin = clamp(d.margin-(ev.X-marginGripW/2)/max(120, paperW), .18, .85)
-							case ui.InputPointerUp:
+								d.margin = clamp(a.marginStart-(ev.Window.X-startWinX)/max(120, pw), .18, .85)
+								a.notifyPDF()
+							case ui.PointerRelease, ui.PointerCancel:
 								if !a.marginDragging {
-									return false
+									return
 								}
 								a.marginDragging = false
-								if ev.Canceled {
+								dragging.Set(false)
+								if ev.Kind == ui.PointerCancel {
 									d.margin = a.marginStart
 								} else {
 									next := a.settings
@@ -1494,93 +2076,112 @@ func (a *workspace) pdfSheet(c *ui.Context, p palette, width, height float32, re
 									next.PDFMarginOpen = true
 									a.saveSettings(next)
 								}
-							default:
-								return false
+								a.notifyPDF()
 							}
-							return true
 						})
-					if a.touchUI() || a.marginDragging || grip.Hovered() {
-						grip.Children(func() {
-							col := p.border
-							pillScale := float32(1)
-							if a.marginDragging {
-								col = p.accent
-								pillScale = 1.35
-							} else if grip.Hovered() {
-								col = p.secondary
-								pillScale = 1.15
-							}
-							ui.Box(c.Key("pdf-margin-grip-pill")).Width(3.5).Height(36).Radius(2).
-								Background(col).Transition(trColorMicro).
-								AnimatePose(ui.Pose{Scale: pillScale}, animControl)
+					grip.Children(func() {
+						ui.Show(func() bool {
+							return a.touchUI() || dragging.Get() || hovered.Get()
+						}, func() {
+							ui.Box().Key("pdf-margin-grip-pill").Style(
+								s.Width(3.5), s.Height(36), s.Radius(2),
+								s.Background(func() s.Color {
+									if dragging.Get() {
+										return p.accent
+									}
+									if hovered.Get() {
+										return p.secondary
+									}
+									return p.border
+								}),
+								s.Dynamic(func() s.Attr {
+									if dragging.Get() {
+										return s.Scale(1.35)
+									}
+									if hovered.Get() {
+										return s.Scale(1.15)
+									}
+									return s.Scale(1)
+								}),
+								ui.Animate(&ui.Transition{Animation: animControl, Colors: true, Pose: true}),
+							)
 						})
-					}
+					})
 				})
 			}
 		})
-		if a.mode == pdfMode || (a.mode == splitMode && a.settings.LayoutMode() == notebook.LayoutOutline) {
-			a.inkDock(c, p, pdfMode, width)
-		} else if !pending && width > 235 && a.touchUI() {
-			hint := "手指导航 · 触控笔书写"
-			if !a.stylusDrawsOnPDF() {
-				hint = "手指导航 · 触控笔选择"
+		ui.Dynamic(func() {
+			a.trackUI()
+			a.trackPDF()
+			w := widthFn()
+			if a.mode == pdfMode || (a.mode == splitMode && a.settings.LayoutMode() == notebook.LayoutOutline) {
+				a.inkDock(p, pdfMode, w)
+			} else if !pending && w > 235 && a.touchUI() {
+				hint := "手指导航 · 触控笔书写"
+				if !a.stylusDrawsOnPDF() {
+					hint = "手指导航 · 触控笔选择"
+				}
+				ui.Row().Style(s.Position(s.Absolute), s.Bottom(16), s.Left(16), s.Height(26), s.Padding(0, 10, 0, 10), s.Align(s.Center), s.Radius(13), s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.rule)).Children(func() {
+					ui.Text(hint).Style(s.FontSize(11), s.TextColor(p.quiet), s.SingleLine(true))
+				})
 			}
-			ui.Row(c).Absolute().Bottom(16).Left(16).Height(26).PaddingX(10).AlignItems(ui.Center).
-				Radius(13).Background(p.elevated).Border(1, p.rule).Children(func() {
-				ui.Text(c, hint).FontSize(11).TextColor(p.quiet).SingleLine()
-			})
-		}
+		})
 		if pending {
-			ui.Row(c.Key("pdf-loading")).Absolute().Top(8).Left(0).Right(0).Center().ZIndex(3).IgnoreInput(true).
-				Transition(trFloatingBarStatic).Children(func() {
-				ui.Row(c).Padding(6, 12).Radius(12).Gap(6).AlignItems(ui.Center).
-					Background(p.elevated).Border(1, p.rule).Shadow(0, 2, 8, -2, p.shadowSoft).Children(func() {
-					ui.Spinner(c).Size(13, 13).TextColor(p.secondary)
-					ui.Text(c, fmt.Sprintf("正在加载第 %d 页…", d.page+1)).TextColor(p.secondary).FontSize(12)
+			ui.Row().Key("pdf-loading").Style(s.Position(s.Absolute), s.Top(8), s.Left(0), s.Right(0), s.Align(s.Center), s.Justify(s.Center), s.ZIndex(3), trFloatingBarStatic).IgnoreInput(true).Children(func() {
+				ui.Row().Style(s.Padding(6, 12), s.Radius(12), s.Gap(6), s.Align(s.Center), s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.rule), s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft})).Children(func() {
+					ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(p.secondary))
+					ui.Textf("正在加载第 %d 页…", d.page+1).Style(s.TextColor(p.secondary), s.FontSize(12))
 				})
 			})
-		} else if a.pdfHighlightNoteID != "" {
-			if hlNote, ok := a.tree.notes[a.pdfHighlightNoteID]; ok && noteHasPageHighlight(hlNote, ref.page+1) {
+		} else {
+			ui.Dynamic(func() {
+				a.trackUI()
+				a.trackPDF()
+				if a.pdfHighlightNoteID == "" {
+					return
+				}
+				hlNote, ok := a.tree.notes[a.pdfHighlightNoteID]
+				if !ok || !noteHasPageHighlight(hlNote, ref.page+1) {
+					return
+				}
 				clearH := float32(26)
 				if a.touchUI() {
 					clearH = 34
 				}
-				clearBtn := ui.ButtonBase(c.Key("pdf-clear-hl")).Absolute().Top(10).Right(14).
-					Height(clearH).Padding(0, 10).Radius(99).AlignItems(ui.Center).Gap(5).
-					Background(p.elevated).Border(1, p.tintBorder).
-					Shadow(0, 2, 8, -2, p.shadowSoft).
-					Transition(trFloatingBarStatic).
-					Label("清除高亮定位").FocusRingColor(p.accent).
+				ui.ButtonBase().Key("pdf-clear-hl").Style(
+					s.Position(s.Absolute), s.Top(10), s.Right(14), s.Height(clearH), s.Padding(0, 10), s.Radius(99), s.Align(s.Center), s.Gap(5),
+					s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+					s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft}),
+					s.Hover(s.Background(p.tint)),
+					s.Pressed(s.Background(p.pressed)),
+					trFloatingBarStatic,
+				).Label("清除高亮定位").FocusRingColor(p.accent).
 					OnClick(func() {
 						a.pdfHighlightNoteID = ""
 						d.focusedHighlightNoteID = ""
 						d.highlight = nil
-					})
-				if clearBtn.Pressed() {
-					clearBtn.Background(p.pressed)
-				} else if clearBtn.Hovered() {
-					clearBtn.Background(p.tint)
-				}
-				applyPressPose(clearBtn, clearBtn.Pressed(), false)
-				clearBtn.Children(func() {
-					ui.Box(c).Size(6.5, 6.5).Radius(99).Background(p.accent).Shrink(0)
-					ui.Text(c, noteTitle(hlNote)).FontSize(11).FontWeight(550).
-						TextColor(p.ink).SingleLine().Ellipsis("…").MaxWidth(150)
-					ui.Icon(c, icClose).Size(11, 11).TextColor(p.quiet).Shrink(0)
+						a.notifyPDF()
+					}).Children(func() {
+					ui.Box().Style(s.Width(6.5), s.Height(6.5), s.Radius(99), s.Background(p.accent), s.NoShrink(true))
+					ui.Text(noteTitle(hlNote)).Style(s.FontSize(11), s.FontWeight(550), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(150))
+					ui.Icon(icClose).Style(s.Width(11), s.Height(11), s.TextColor(p.quiet), s.NoShrink(true))
 				})
-			}
+			})
 		}
 	})
 }
 
-func (a *workspace) focusPDFSheet(c *ui.Context, ref pageRef, paperW, paperH float32) {
+func (a *workspace) focusPDFSheet(ref pageRef, paperW, paperH float32) {
+	c := a.uiCtx
+	instant := c == nil || c.Instant()
 	d := &a.pdf
+	sc := ensurePDFScroll(&d.scroll)
 	scrollTo := func(tx, ty float32) {
-		if !c.Instant() && (d.scroll.MaxX > 0 || d.scroll.MaxY > 0) {
-			d.scroll.ScrollTo(tx, ty, animCamera)
+		hasMax := ui.Untrack(func() bool { return sc.MaxX() > 0 || sc.MaxY() > 0 })
+		if !instant && hasMax {
+			sc.ScrollTo(tx, ty, animCamera)
 		} else {
-			d.scroll.X = tx
-			d.scroll.Y = ty
+			sc.ScrollTo(tx, ty)
 		}
 	}
 	if a.pdfHighlightNoteID == "" {
@@ -1825,9 +2426,9 @@ func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect
 			show(*r, a.pdf.highlight != nil && *r == *a.pdf.highlight)
 		}
 	}
-	amber := ui.Hex("#f59e0b")
+	amber := s.Hex("#f59e0b")
 	if p.dark {
-		amber = ui.Hex("#b45309")
+		amber = s.Hex("#b45309")
 	}
 	if a.reciteMode {
 		pageNo := ref.page + 1
@@ -1844,7 +2445,7 @@ func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect
 				revealed := a.revealedMasks[maskKey]
 				prog, active := a.maskFades.progress(maskKey, paint.Now(), animFade.Duration)
 				if active {
-					paint.AnimationFrame()
+					paint.RepaintNext()
 				}
 				fillAlpha := float32(1)
 				if revealed {
@@ -1859,7 +2460,8 @@ func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect
 					paint.Fill(r, amber, 4)
 					paint.StrokePath(rectPath(r), 1.25, amber.Alpha(.9))
 					if r.W >= 54 && r.H >= 18 {
-						paint.Text(r.X+6, r.Y+4, "点击揭晓", 10, ui.Hex("#ffffff"))
+						l := paint.ShapeText("点击揭晓", s.FontSize(10), max(0, r.W-12))
+						paint.Text(l, r.X+6, r.Y+4, s.Hex("#ffffff"))
 					}
 				} else {
 					paint.Fill(r, amber.Alpha(fillAlpha), 4)
@@ -1871,7 +2473,8 @@ func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect
 						paint.StrokePath(rectPath(r), 1.25, amber.Alpha(borderAlpha))
 					}
 					if r.W >= 54 && r.H >= 18 && t > 0.05 {
-						paint.Text(r.X+6, r.Y+4, "点击揭晓", 10, ui.Hex("#ffffff").Alpha(t))
+						l := paint.ShapeText("点击揭晓", s.FontSize(10), max(0, r.W-12))
+						paint.Text(l, r.X+6, r.Y+4, s.Hex("#ffffff").Alpha(t))
 					}
 				}
 			}
@@ -1947,7 +2550,9 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 			}
 			a.setMode(splitMode)
 			a.jumpToCard = card.ID
+			a.notify()
 		})
+		a.notify()
 		return
 	}
 	if a.settings.LayoutMode() == notebook.LayoutOutline {
@@ -1956,20 +2561,23 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 			next.GraphLayout = notebook.LayoutCards
 			a.saveSettings(next)
 			a.jumpToCard = card.ID
+			a.notify()
 		})
+		a.notify()
 		return
 	}
 	a.jumpToCard = card.ID
+	a.notify()
 }
 
-func (a *workspace) excerptPreview(c *ui.Context, p palette, region notebook.PDFRegion) {
+func (a *workspace) excerptPreview(p palette, region notebook.PDFRegion) {
 	page, ok := a.requestPDF(pageRef{region.Document, region.Page}, pdfThumbnail, p.dark && a.settings.PDFNight, 480)
 	if !ok || page.err != nil {
 		message := "正在加载摘录…"
 		if page.err != nil {
 			message = "原文暂不可用"
 		}
-		ui.Text(c, message).PaddingX(10).FontSize(10).TextColor(p.quiet).SingleLine()
+		ui.Text(message).Style(s.Padding(0, 10, 0, 10), s.FontSize(10), s.TextColor(p.quiet), s.SingleLine(true))
 		return
 	}
 	image := page.light
@@ -1978,7 +2586,7 @@ func (a *workspace) excerptPreview(c *ui.Context, p palette, region notebook.PDF
 	}
 	w, h := image.Size()
 	src := ui.Rect{X: region.X * float32(w), Y: region.Y * float32(h), W: region.W * float32(w), H: region.H * float32(h)}
-	ui.Box(c).Grow(1).FillWidth().MinHeight(0).Margin(0, 10, 8).Clip().Draw(func(paint *ui.Painter, rect ui.Rect) {
+	ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Overflow(s.Clip), s.Margin(0, 10, 8)).Draw(func(paint *ui.Painter, rect ui.Rect) {
 		k := min(rect.W/max(1, src.W), rect.H/max(1, src.H))
 		dst := ui.Rect{X: rect.X, Y: rect.Y, W: src.W * k, H: src.H * k}
 		paint.ImageRegion(image, src, dst, ui.ImageOptions{})

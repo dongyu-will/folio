@@ -22,6 +22,7 @@ import (
 
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -52,14 +53,14 @@ func TestWorkbenchCanvasGesturesAndSettings(t *testing.T) {
 		t.Fatal("Escape did not close settings")
 	}
 	origin := app.panX
-	tester.Press(150, 210)
-	tester.Move(230, 255)
-	tester.Release(230, 255)
+	tester.Press(ui.Point{X: 150, Y: 210}, 0)
+	tester.MoveTo(ui.Point{X: 230, Y: 255})
+	tester.Release(ui.Point{X: 230, Y: 255})
 	if app.panX < origin+75 {
 		t.Fatalf("canvas did not pan: %g -> %g", origin, app.panX)
 	}
 	scale := app.scale
-	tester.Pinch(250, 300, 1.25)
+	tester.Pinch(ui.Point{X: 250, Y: 300}, 1.25)
 	if app.scale < scale*1.20 {
 		t.Fatal("canvas did not zoom")
 	}
@@ -69,16 +70,16 @@ func TestWorkbenchCanvasGesturesAndSettings(t *testing.T) {
 	tester.Key(0, ui.KeyEscape)
 
 	tester.UsePointer(ui.PointerPen, .18)
-	tester.Press(210, 240)
+	tester.Press(ui.Point{X: 210, Y: 240}, 0)
 	tester.UsePointer(ui.PointerPen, .75)
-	tester.Move(230, 244)
-	tester.Move(250, 239)
-	tester.Move(275, 243)
+	tester.MoveTo(ui.Point{X: 230, Y: 244})
+	tester.MoveTo(ui.Point{X: 250, Y: 239})
+	tester.MoveTo(ui.Point{X: 275, Y: 243})
 	tester.Advance(500 * time.Millisecond)
 	if len(app.drawing.gesture.regularized) != 2 {
 		t.Fatal("holding a near-straight stroke did not preview a line")
 	}
-	tester.Release(275, 243)
+	tester.Release(ui.Point{X: 275, Y: 243})
 	data, err := app.store.ReadDrawing(book.ID)
 	if err != nil || len(data.Ink) != 1 || len(data.Ink[0].Points) != 2 || data.Ink[0].Points[0].Pressure == 0 {
 		t.Fatalf("vector stroke was not saved: %+v, %v", data, err)
@@ -117,9 +118,9 @@ func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
 	}
 
 	drag := func(x, y, x2, y2 float32) {
-		tester.Press(x, y)
-		tester.Move(x2, y2)
-		tester.Release(x2, y2)
+		tester.Press(ui.Point{X: x, Y: y}, 0)
+		tester.MoveTo(ui.Point{X: x2, Y: y2})
+		tester.Release(ui.Point{X: x2, Y: y2})
 	}
 	click("批注留白")
 	click("折叠侧边栏")
@@ -134,10 +135,10 @@ func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
 	}
 	tester.UsePointer(ui.PointerMouse, 0)
 	click("框选摘录")
-	tester.FingerDown(sheet.X+88, sheet.Y+175)
-	tester.FingerMove(sheet.X+185, sheet.Y+210)
-	tester.FingerMove(sheet.X+280, sheet.Y+260)
-	tester.FingerUp(sheet.X+280, sheet.Y+260)
+	tester.FingerDown(ui.Point{X: sheet.X + 88, Y: sheet.Y + 175})
+	tester.FingerMove(ui.Point{X: sheet.X + 185, Y: sheet.Y + 210})
+	tester.FingerMove(ui.Point{X: sheet.X + 280, Y: sheet.Y + 260})
+	tester.FingerUp(ui.Point{X: sheet.X + 280, Y: sheet.Y + 260})
 	if len(app.drawing.data.Cards) != 1 || app.mode != pdfMode {
 		t.Fatalf("excerpt should stay in pdfMode without disrupting reading: cards=%+v mode=%d", app.drawing.data.Cards, app.mode)
 	}
@@ -163,10 +164,10 @@ func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
 	}
 	ratio := app.splitRatio
 	gx, gy := grip.X+grip.W/2, grip.Y+grip.H/2
-	tester.FingerDown(gx, gy)
-	tester.FingerMove(gx+30, gy)
-	tester.FingerMove(gx+65, gy)
-	tester.FingerUp(gx+65, gy)
+	tester.FingerDown(ui.Point{X: gx, Y: gy})
+	tester.FingerMove(ui.Point{X: gx + 30, Y: gy})
+	tester.FingerMove(ui.Point{X: gx + 65, Y: gy})
+	tester.FingerUp(ui.Point{X: gx + 65, Y: gy})
 	if app.splitRatio <= ratio+.04 {
 		t.Fatalf("split ratio did not follow drag: %v -> %v", ratio, app.splitRatio)
 	}
@@ -184,22 +185,28 @@ func TestPDFResolutionFollowsViewportAndSettles(t *testing.T) {
 		side: fit, aspect: aspect, light: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 10, 10))),
 	}}
 	var requested int
-	tester := ui.NewTester(func(c *ui.Context) {
-		_, requested = app.pdfResolution(c, ref, width, height)
-		ui.Box(c).Fill()
+	tester := ui.NewTester(func() {
+		app.ensureReactive()
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			ui.Dynamic(func() {
+				app.trackPDF()
+				_, requested = app.pdfResolution(ref, width, height)
+			})
+		})
 	}, width, height)
 	tester.Frame()
 	app.pdf.zoom = 2
-	tester.Frame()
-	tester.Advance(179 * time.Millisecond)
+	app.notifyPDF()
+	tester.Advance(160 * time.Millisecond)
 	if requested != fit {
 		t.Fatalf("requested %d px during the settle period, want %d px", requested, fit)
 	}
-	tester.Advance(time.Millisecond)
+	tester.Advance(20 * time.Millisecond)
 	if sharper := pdfRasterSide(width, height, aspect, 0, 2, app.pdfDensity); requested != sharper || sharper <= fit {
 		t.Fatalf("requested %d px after zoom, want %d px (fit was %d px)", requested, sharper, fit)
 	}
 	app.splitDragging = true
+	app.notifyPDF()
 	tester.Frame()
 	tester.Advance(250 * time.Millisecond)
 	if requested != fit {
@@ -255,9 +262,9 @@ func TestPDFFastTurnsKeepPreviousPageWhileLoading(t *testing.T) {
 		t.Fatal("loading feedback did not follow the newest page request")
 	}
 	tester.UsePointer(ui.PointerPen, .7)
-	tester.Press(sheet.X+50, sheet.Y+120)
-	tester.Move(sheet.X+140, sheet.Y+140)
-	tester.Release(sheet.X+140, sheet.Y+140)
+	tester.Press(ui.Point{X: sheet.X + 50, Y: sheet.Y + 120}, 0)
+	tester.MoveTo(ui.Point{X: sheet.X + 140, Y: sheet.Y + 140})
+	tester.Release(ui.Point{X: sheet.X + 140, Y: sheet.Y + 140})
 	if len(app.drawing.data.Pages) != 0 {
 		t.Fatal("the temporary preview accepted annotations")
 	}
@@ -279,8 +286,8 @@ func TestMarkerOverlapAndPartialEraser(t *testing.T) {
 	first := inkStroke{Color: "#F4C545", Width: 14, Marker: true, Points: []inkPoint{{X: 25, Y: 50}, {X: 160, Y: 50}}}
 	second := inkStroke{Color: first.Color, Width: 14, Marker: true, Points: []inkPoint{{X: 90, Y: 20}, {X: 90, Y: 82}}}
 	data := drawingState{data: notebook.Drawing{Ink: []inkStroke{first, second}}}
-	tester := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().Background(ui.Hex("#ffffff")).Draw(func(p *ui.Painter, b ui.Rect) {
+	tester := ui.NewTester(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, b ui.Rect) {
 			data.drawInk(p, b, light, "", b.X, b.Y, 1, &data.canvas)
 		})
 	}, 180, 100)
@@ -348,7 +355,7 @@ func TestGraphLayoutModesAndMultiBranchExpansion(t *testing.T) {
 		for j := i + 1; j < len(nodes); j++ {
 			bNode := nodes[j]
 			overlapX := aNode.x < bNode.x+bNode.w && bNode.x < aNode.x+aNode.w
-			overlapY := (aNode.y - aNode.h/2) < (bNode.y + bNode.h/2) && (bNode.y - bNode.h/2) < (aNode.y + aNode.h/2)
+			overlapY := (aNode.y-aNode.h/2) < (bNode.y+bNode.h/2) && (bNode.y-bNode.h/2) < (aNode.y+aNode.h/2)
 			if overlapX && overlapY {
 				t.Fatalf("nodes %q and %q overlap in cards layout: %+v vs %+v", aNode.id, bNode.id, aNode, bNode)
 			}
@@ -507,14 +514,14 @@ func TestTwoDimensionalMultiColumnAndZoomControls(t *testing.T) {
 	if cardRect, ok := tester.Find("卡片一"); ok {
 		cx, cy := cardRect.X+cardRect.W/2, cardRect.Y+cardRect.H/2
 		prevScale := app.scale
-		tester.Pinch(cx, cy, 1.2)
+		tester.Pinch(ui.Point{X: cx, Y: cy}, 1.2)
 		if app.scale <= prevScale*1.1 {
 			t.Fatalf("pinch-zooming directly over a card did not zoom canvas: %v -> %v", prevScale, app.scale)
 		}
 		prevPan := app.panX
-		tester.Press(cx, cy)
-		tester.Move(cx+60, cy+20)
-		tester.Release(cx+60, cy+20)
+		tester.Press(ui.Point{X: cx, Y: cy}, 0)
+		tester.MoveTo(ui.Point{X: cx + 60, Y: cy + 20})
+		tester.Release(ui.Point{X: cx + 60, Y: cy + 20})
 		if app.panX < prevPan+50 {
 			t.Fatalf("dragging starting on a card did not pan canvas: %v -> %v", prevPan, app.panX)
 		}
@@ -705,6 +712,7 @@ func TestMultiBlockCommentsTagsLinksAndMetadata(t *testing.T) {
 
 	// Verify Outline mode displays both blocks and hashtags.
 	app.settings.GraphLayout = notebook.LayoutOutline
+	app.notifyAll()
 	tester.Frame()
 	if !tester.HasText(blk1) || !tester.HasText(blk2) || !tester.HasText("#重点") {
 		t.Fatalf("outline mode missing multi-block content or tags; texts=%v", tester.Texts())
@@ -713,6 +721,7 @@ func TestMultiBlockCommentsTagsLinksAndMetadata(t *testing.T) {
 	// Verify Detail Focus Reader displays book title, tags, cross-note link, and navigates on link click.
 	app.selected = "n1"
 	app.page = detail
+	app.notifyAll()
 	tester.Frame()
 	if !tester.HasText("示例参考书") || !tester.HasText("#定理") || !tester.HasText("关联定理卡片") {
 		t.Fatalf("detail reader missing book title, tag, or linked note chip; texts=%v", tester.Texts())
@@ -781,7 +790,7 @@ func TestHybridBoardMiniTreeLayout(t *testing.T) {
 		for j := i + 1; j < len(nodes); j++ {
 			bNode := nodes[j]
 			overlapX := aNode.x < bNode.x+bNode.w && bNode.x < aNode.x+aNode.w
-			overlapY := (aNode.y - aNode.h/2) < (bNode.y + bNode.h/2) && (bNode.y - bNode.h/2) < (aNode.y + aNode.h/2)
+			overlapY := (aNode.y-aNode.h/2) < (bNode.y+bNode.h/2) && (bNode.y-bNode.h/2) < (aNode.y+aNode.h/2)
 			if overlapX && overlapY {
 				t.Fatalf("hybrid board nodes %q and %q overlap: %+v vs %+v", aNode.id, bNode.id, aNode, bNode)
 			}
@@ -977,10 +986,10 @@ func TestDrawAndEraseDirectlyOverCardsWithPenAndMouse(t *testing.T) {
 	cx := cardRect.X + cardRect.W*0.25
 	cy := cardRect.Y + cardRect.H*0.65
 	tester.UsePointer(ui.PointerPen, 0.7)
-	tester.Press(cx, cy)
-	tester.Move(cx+40, cy+4)
-	tester.Move(cx+90, cy+8)
-	tester.Release(cx+90, cy+8)
+	tester.Press(ui.Point{X: cx, Y: cy}, 0)
+	tester.MoveTo(ui.Point{X: cx + 40, Y: cy + 4})
+	tester.MoveTo(ui.Point{X: cx + 90, Y: cy + 8})
+	tester.Release(ui.Point{X: cx + 90, Y: cy + 8})
 	tester.Frame()
 
 	if len(app.drawing.data.Ink) != 1 {
@@ -993,8 +1002,8 @@ func TestDrawAndEraseDirectlyOverCardsWithPenAndMouse(t *testing.T) {
 	// Verify ink pixels actually rendered ON TOP of the opaque card interior (DrawOver, not buried behind card).
 	afterImg := tester.Image()
 	changed := 0
-	for py := int(cy) - 8; py <= int(cy) + 16; py++ {
-		for px := int(cx) + 4; px <= int(cx) + 86; px++ {
+	for py := int(cy) - 8; py <= int(cy)+16; py++ {
+		for px := int(cx) + 4; px <= int(cx)+86; px++ {
 			if beforeImg.RGBAAt(px, py) != afterImg.RGBAAt(px, py) {
 				changed++
 			}
@@ -1005,9 +1014,9 @@ func TestDrawAndEraseDirectlyOverCardsWithPenAndMouse(t *testing.T) {
 	}
 
 	// 2. Stylus barrel / tail eraser (PointerPen + Button 1) erases the stroke directly on top of the card.
-	tester.PressButton(1, cx+20, cy+2)
-	tester.Move(cx+60, cy+6)
-	tester.ReleaseButton(1, cx+60, cy+6)
+	tester.PressButton(ui.Point{X: cx + 20, Y: cy + 2}, 1, 1)
+	tester.MoveTo(ui.Point{X: cx + 60, Y: cy + 6})
+	tester.ReleaseButton(ui.Point{X: cx + 60, Y: cy + 6}, 1)
 	tester.Frame()
 	if len(app.drawing.data.Ink) != 0 {
 		t.Fatalf("expected stylus eraser button to erase stroke over card, got %d remaining", len(app.drawing.data.Ink))
@@ -1017,10 +1026,11 @@ func TestDrawAndEraseDirectlyOverCardsWithPenAndMouse(t *testing.T) {
 	tester.UsePointer(ui.PointerMouse, 0)
 	app.drawing.dockOpen = true
 	app.drawing.tool = penTool
+	app.notifyInk()
 	tester.Frame()
-	tester.Press(cx, cy)
-	tester.Move(cx+75, cy+10)
-	tester.Release(cx+75, cy+10)
+	tester.Press(ui.Point{X: cx, Y: cy}, 0)
+	tester.MoveTo(ui.Point{X: cx + 75, Y: cy + 10})
+	tester.Release(ui.Point{X: cx + 75, Y: cy + 10})
 	tester.Frame()
 	if len(app.drawing.data.Ink) != 1 || app.page != browse {
 		t.Fatalf("expected mouse penTool stroke directly over card without opening card: ink=%d page=%v", len(app.drawing.data.Ink), app.page)
@@ -1044,6 +1054,7 @@ func TestDrawAndEraseDirectlyOverCardsWithPenAndMouse(t *testing.T) {
 		t.Fatalf("expected 浏览与选择 to switch back to panTool, got %v", app.drawing.tool)
 	}
 	app.drawing.tool = markerTool
+	app.notifyInk()
 	tester.Frame()
 	tester.Key(0, ui.KeyEscape)
 	if app.drawing.tool != panTool {
@@ -1100,8 +1111,8 @@ func TestAndroidTabletStylusBrowseAndMultiTouchGestures(t *testing.T) {
 		t.Fatal("missing card 重点卡片二")
 	}
 	tester.UsePointer(ui.PointerPen, 0.5)
-	tester.Press(card2.X+card2.W/2, card2.Y+card2.H/2)
-	tester.Release(card2.X+card2.W/2, card2.Y+card2.H/2)
+	tester.Press(ui.Point{X: card2.X + card2.W/2, Y: card2.Y + card2.H/2}, 0)
+	tester.Release(ui.Point{X: card2.X + card2.W/2, Y: card2.Y + card2.H/2})
 	tester.Frame()
 	if len(app.drawing.data.Ink) != 0 || app.selected != "c2" {
 		t.Fatalf("expected stylus tap in browse mode to select card c2 without drawing ink: ink=%d sel=%q", len(app.drawing.data.Ink), app.selected)
@@ -1131,9 +1142,9 @@ func TestAndroidTabletStylusBrowseAndMultiTouchGestures(t *testing.T) {
 
 	// 3. Simultaneous two-finger pinch + midpoint pan on canvas.
 	panXBefore, panYBefore := app.panX, app.panY
-	tester.Pinch(500, 350, 1.02)
+	tester.Pinch(ui.Point{X: 500, Y: 350}, 1.02)
 	tester.Advance(16 * time.Millisecond)
-	tester.Pinch(560, 395, 1.02)
+	tester.Pinch(ui.Point{X: 560, Y: 395}, 1.02)
 	if app.panX < panXBefore+30 || app.panY < panYBefore+20 {
 		t.Fatalf("two-finger midpoint shift did not pan canvas: (%g,%g) -> (%g,%g)", panXBefore, panYBefore, app.panX, app.panY)
 	}
@@ -1143,14 +1154,15 @@ func TestAndroidTabletStylusBrowseAndMultiTouchGestures(t *testing.T) {
 	app.drawing.tool = penTool
 	app.selected = "c1"
 	app.page = browse
+	app.notifyAll()
 	tester.Frame()
 	c2Rect, ok := tester.Find("重点卡片二")
 	if !ok {
 		t.Fatal("missing card 重点卡片二 during penTool")
 	}
-	tester.FingerDown(c2Rect.X+20, c2Rect.Y+20)
-	tester.FingerMove(c2Rect.X+42, c2Rect.Y+22)
-	tester.FingerUp(c2Rect.X+42, c2Rect.Y+22)
+	tester.FingerDown(ui.Point{X: c2Rect.X + 20, Y: c2Rect.Y + 20})
+	tester.FingerMove(ui.Point{X: c2Rect.X + 42, Y: c2Rect.Y + 22})
+	tester.FingerUp(ui.Point{X: c2Rect.X + 42, Y: c2Rect.Y + 22})
 	tester.Frame()
 	if app.selected != "c1" || app.page != browse {
 		t.Fatalf("finger pan while penTool active must not select/open card: sel=%q page=%v", app.selected, app.page)
@@ -1163,6 +1175,7 @@ func TestAndroidTabletStylusBrowseAndMultiTouchGestures(t *testing.T) {
 	}
 	app.drawing.lasso = []inkPoint{{X: 0, Y: 0}, {X: 20, Y: 0}, {X: 20, Y: 20}}
 	app.drawing.selected = []int{0}
+	app.notifyInk()
 	tester.Frame()
 	tester.Key(0, ui.KeyBack)
 	if len(app.drawing.selected) != 0 || len(app.drawing.lasso) != 0 {
@@ -1211,10 +1224,10 @@ func TestAndroidTabletPortraitSplitAndTouchTargets(t *testing.T) {
 	}
 	ratioBefore := app.splitRatio
 	gx, gy := vGrip.X+vGrip.W/2, vGrip.Y+vGrip.H/2
-	tester.FingerDown(gx, gy)
-	tester.FingerMove(gx, gy+55)
-	tester.FingerMove(gx, gy+110)
-	tester.FingerUp(gx, gy+110)
+	tester.FingerDown(ui.Point{X: gx, Y: gy})
+	tester.FingerMove(ui.Point{X: gx, Y: gy + 55})
+	tester.FingerMove(ui.Point{X: gx, Y: gy + 110})
+	tester.FingerUp(ui.Point{X: gx, Y: gy + 110})
 	if app.splitRatio <= ratioBefore+0.05 {
 		t.Fatalf("vertical split ratio did not follow drag: %v -> %v", ratioBefore, app.splitRatio)
 	}
@@ -1237,8 +1250,8 @@ func TestAndroidTabletPortraitSplitAndTouchTargets(t *testing.T) {
 	if !ok {
 		t.Fatal("PDF sheet missing in portrait split")
 	}
-	tester.Pinch(sheet.X+sheet.W*0.8, sheet.Y+sheet.H*0.8, 2.2)
-	if app.pdf.zoom < 2.0 || app.pdf.scroll.Y <= 0 {
+	tester.Pinch(ui.Point{X: sheet.X + sheet.W*0.8, Y: sheet.Y + sheet.H*0.8}, 2.2)
+	if app.pdf.zoom < 2.0 || app.pdf.scroll.Y() <= 0 {
 		t.Fatalf("expected focal-point PDF pinch zoom to scale and scroll toward pinched point: zoom=%g scroll=%+v", app.pdf.zoom, app.pdf.scroll)
 	}
 
@@ -1291,7 +1304,7 @@ func TestSettingsAboutGitHubAndUpdateFlows(t *testing.T) {
 	scrollSettingsToBottom := func() {
 		// Settings card is centered inside the wide document pane (right of 240px sidebar).
 		// Scroll down generously so the bottom "关于 Folio" group is always inside the viewport.
-		tester.Scroll(760, 400, 0, 1200)
+		tester.Scroll(ui.Point{X: 760, Y: 400}, 0, 1200)
 		tester.Frame()
 	}
 
@@ -1354,7 +1367,7 @@ func TestSettingsAboutGitHubAndUpdateFlows(t *testing.T) {
 		t.Fatalf("expected in-flight checking state, texts=%v", tester.Texts())
 	}
 	// Disabled button should not re-trigger another concurrent check.
-	app.checkForUpdates(ui.Services{})
+	app.checkForUpdates()
 	close(releaseCheck)
 	waitUpdate(updateUpToDate)
 	if checkCalls != 1 {
@@ -1465,6 +1478,7 @@ func TestSettingsAboutGitHubAndUpdateFlows(t *testing.T) {
 	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
 		return updateInstallResult{PermissionRequired: true}, nil
 	}
+	app.notify()
 	tester.Frame()
 	scrollSettingsToBottom()
 	if err := tester.Click("下载更新"); err != nil {
@@ -1532,7 +1546,7 @@ func TestSettingsAboutCompactAndHelpers(t *testing.T) {
 	app.openPreferences()
 	tester := ui.NewTester(app.view, 480, 800)
 	tester.Frame()
-	tester.Scroll(240, 400, 0, 2000)
+	tester.Scroll(ui.Point{X: 240, Y: 400}, 0, 2000)
 	tester.Frame()
 	if !tester.HasText("关于 Folio") || !tester.HasText("打开 GitHub") {
 		t.Fatalf("compact settings missing About section; texts=%v", tester.Texts())
@@ -1570,12 +1584,13 @@ func TestAppearanceThemeAndRootBackgroundMatchesShell(t *testing.T) {
 	// Safe-area insets expose the root element's background along top and bottom bars.
 	tester.SetInsets(40, 0, 28, 0)
 
-	wantRGBA := func(c ui.Color) color.RGBA {
+	wantRGBA := func(c style.Color) color.RGBA {
 		return color.RGBA{R: c.R, G: c.G, B: c.B, A: c.A}
 	}
 
 	// System appearance (light in default tester) must still match light.shell, not #ffffff.
 	app.settings.Appearance = ""
+	app.notify()
 	tester.Frame()
 	if got := tester.Image().RGBAAt(16, 12); got != wantRGBA(light.shell) {
 		t.Fatalf("system top safe-area pixel = %v, want light.shell %v", got, wantRGBA(light.shell))
@@ -1583,6 +1598,7 @@ func TestAppearanceThemeAndRootBackgroundMatchesShell(t *testing.T) {
 
 	// Explicit light mode.
 	app.settings.Appearance = "light"
+	app.notify()
 	tester.Frame()
 	img := tester.Image()
 	if got := img.RGBAAt(16, 12); got != wantRGBA(light.shell) {
@@ -1594,6 +1610,7 @@ func TestAppearanceThemeAndRootBackgroundMatchesShell(t *testing.T) {
 
 	// Explicit dark mode.
 	app.settings.Appearance = "dark"
+	app.notify()
 	tester.Frame()
 	img = tester.Image()
 	if got := img.RGBAAt(16, 12); got != wantRGBA(dark.shell) {
@@ -1991,7 +2008,7 @@ func TestUpdateDownloadFailureRetryCancelDeferredAndTouchTargets(t *testing.T) {
 	tester := ui.NewTester(app.view, 480, 800)
 	scrollToBottom := func() {
 		tester.Frame()
-		tester.Scroll(240, 400, 0, 2000)
+		tester.Scroll(ui.Point{X: 240, Y: 400}, 0, 2000)
 		tester.Frame()
 	}
 	waitPhase := func(want updatePhase) {
@@ -2171,6 +2188,7 @@ func TestImportLiveStatusBannerDuringAndAfterImport(t *testing.T) {
 
 	// Completed toast expires cleanly once messageUntil has passed.
 	app.messageUntil = time.Now().Add(-time.Second)
+	app.notify()
 	tester.Frame()
 	if tester.HasText("已导入「示例笔记集」") {
 		t.Fatalf("expected completed import banner to auto-dismiss after timeout; texts=%v", tester.Texts())
@@ -2640,6 +2658,7 @@ func TestWave1EditorDiscardGuardAndUntitledEdit(t *testing.T) {
 	// Modified draft asks for confirmation before discarding.
 	app.startEditNote()
 	app.draftBody = "修改后的正文"
+	app.notify()
 	tester.Frame()
 	tester.Key(0, ui.KeyEscape)
 	if !app.editing() || !app.discardPrompt {
@@ -2826,6 +2845,7 @@ func TestWave2FriendlyErrorsLayoutScopeAndConditionalSettings(t *testing.T) {
 
 	// Compact layout respects scope too, and toolbar layout switcher switches cleanly.
 	app.settings.GraphLayout = notebook.LayoutCompact
+	app.notifyAll()
 	nodes, _ := app.compactMapNodes()
 	if len(nodes) == 0 || nodes[0].id != "ch1" {
 		t.Fatalf("expected compactMapNodes root=ch1, got %+v", nodes)
@@ -2854,6 +2874,7 @@ func TestWave2FriendlyErrorsLayoutScopeAndConditionalSettings(t *testing.T) {
 	app.pdf.cache = map[pageRef]renderedPDFPage{
 		{"doc1", 0}: {err: errors.New("render timeout")},
 	}
+	app.notifyAll()
 	tester.Frame()
 	if !tester.HasText("重新加载") {
 		t.Fatalf("expected 重新加载 button on PDF error, texts=%v", tester.Texts())
@@ -2988,11 +3009,13 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 
 	// 1. Spans search + "搜索结果 · N" + "清空搜索" + Cmd+F.
 	app.query = "量子力学"
+	app.notifyAll()
 	tester.Frame()
 	if !tester.HasText("搜索结果 · 1") || !tester.HasText("富文本量子力学") {
 		t.Fatalf("expected Spans search hit and snippet, texts=%v", tester.Texts())
 	}
 	app.query = "不存在的词条"
+	app.notifyAll()
 	tester.Frame()
 	if !tester.HasText("清空搜索") {
 		t.Fatal("expected 清空搜索 button on zero results")
@@ -3029,6 +3052,7 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 	// 3. Multi-image viewer with zoom & 1 / 2 stepping.
 	app.openNote("g3")
 	app.preview = "a1.png"
+	app.notify()
 	tester.Frame()
 	if !tester.HasText("1 / 2") {
 		t.Fatalf("expected multi-image 1 / 2 indicator, texts=%v", tester.Texts())
@@ -3072,6 +3096,7 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 	app.settings.GraphLayout = notebook.LayoutOutline
 	app.commitStrokes("", []inkStroke{{Width: 2, Points: []inkPoint{{X: 10, Y: 10}}}})
 	undoBefore := len(app.drawing.undo)
+	app.notifyAll()
 	tester.Frame()
 	tester.Key(ui.Cmd, ui.KeyZ)
 	if len(app.drawing.undo) != undoBefore {
@@ -3082,6 +3107,7 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 	app.dismissMessage()
 	app.mode = splitMode
 	app.settings.GraphLayout = notebook.LayoutCards
+	app.notifyAll()
 	tester.Frame()
 	if err := tester.Click("放大 PDF"); err != nil {
 		t.Fatalf("click PDF nav zoom-in in splitMode: %v", err)
@@ -3090,6 +3116,8 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 		t.Fatalf("expected PDF zoom > 1 in splitMode, got %g", app.pdf.zoom)
 	}
 	app.pdf.jumpPageText = "999"
+	app.notify()
+	tester.Frame()
 	field, ok := tester.Find("页码")
 	if !ok {
 		t.Fatal("missing 页码 input")
@@ -3243,6 +3271,7 @@ func TestPhase1FiltersMetaEditingAndReciteReview(t *testing.T) {
 	// 3. PDF recite mode masks and toggles on tap, and readerPanel hides/reveals body.
 	app.mode = splitMode
 	app.setPDFPage(1)
+	app.notifyAll()
 	tester.Frame()
 	if err := tester.Click("背诵"); err != nil {
 		t.Fatalf("enable reciteMode: %v", err)
@@ -3278,6 +3307,7 @@ func TestPhase1FiltersMetaEditingAndReciteReview(t *testing.T) {
 
 	// 4. Flashcard review flow: open -> reveal -> 再记一遍 -> 已掌握 -> done.
 	app.page = browse
+	app.notify()
 	tester.Frame()
 	if err := tester.Click("抽卡"); err != nil {
 		t.Fatalf("open flashcard review: %v", err)

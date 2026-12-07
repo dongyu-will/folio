@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,137 +21,222 @@ var (
 )
 
 var (
-	trColorMicro = ui.ElementTransition{
+	trColorMicro = ui.Animate(&ui.Transition{
 		Colors:    true,
-		Shadows:   true,
-		Animation: &animMicro,
-	}
-	trScrim = ui.ElementTransition{
-		Animation:    &animFade,
-		Enter:        &ui.Motion{Opacity: 0},
-		Exit:         &ui.Motion{Opacity: 0},
-		ExitDuration: 140 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
-	trModalCard = ui.ElementTransition{
-		Animation:    &animSurface,
-		Enter:        &ui.Motion{Y: 14, Scale: 0.96, Opacity: 0},
-		Exit:         &ui.Motion{Y: 8, Scale: 0.97, Opacity: 0},
-		ExitDuration: 150 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
-	trPopover = ui.ElementTransition{
-		Animation:    &animSurface,
-		Enter:        &ui.Motion{Y: -6, Scale: 0.96, Opacity: 0, Flip: true},
-		Exit:         &ui.Motion{Y: -4, Scale: 0.97, Opacity: 0, Flip: true},
-		ExitDuration: 120 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
-	trToast = ui.ElementTransition{
-		Animation:    &animSurface,
-		Enter:        &ui.Motion{Y: -12, Scale: 0.96, Opacity: 0},
-		Exit:         &ui.Motion{Y: -10, Scale: 0.96, Opacity: 0},
-		ExitDuration: 150 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
-	trFloatingBar = ui.ElementTransition{
-		Animation:    &animControl,
-		Position:     true,
-		Colors:       true,
-		Shadows:      true,
-		Enter:        &ui.Motion{Y: 6, Scale: 0.96, Opacity: 0},
-		Exit:         &ui.Motion{Y: 4, Scale: 0.97, Opacity: 0},
-		ExitDuration: 120 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
-	trFloatingBarStatic = ui.ElementTransition{
-		Animation:    &animControl,
-		Colors:       true,
-		Shadows:      true,
-		Enter:        &ui.Motion{Y: 6, Scale: 0.96, Opacity: 0},
-		Exit:         &ui.Motion{Y: 4, Scale: 0.97, Opacity: 0},
-		ExitDuration: 120 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
+		Shadow:    true,
+		Animation: animMicro,
+	})
+	trScrim = s.Of(
+		s.Enter(s.Opacity(0)),
+		s.Exit(s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Opacity:      true,
+			Animation:    animFade,
+			ExitDuration: 140 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trModalCard = s.Of(
+		s.Enter(s.Y(14), s.Scale(0.96), s.Opacity(0)),
+		s.Exit(s.Y(8), s.Scale(0.97), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Pose:         true,
+			Opacity:      true,
+			Animation:    animSurface,
+			ExitDuration: 150 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trPopover = s.Of(
+		s.Enter(s.Y(-6), s.Scale(0.96), s.Opacity(0)),
+		s.Exit(s.Y(-4), s.Scale(0.97), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Pose:         true,
+			Opacity:      true,
+			Flip:         true,
+			Animation:    animSurface,
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trToast = s.Of(
+		s.Enter(s.Y(-12), s.Scale(0.96), s.Opacity(0)),
+		s.Exit(s.Y(-10), s.Scale(0.96), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Pose:         true,
+			Opacity:      true,
+			Animation:    animSurface,
+			ExitDuration: 150 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trFloatingBar = s.Of(
+		s.Enter(s.Y(6), s.Scale(0.96), s.Opacity(0)),
+		s.Exit(s.Y(4), s.Scale(0.97), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    animControl,
+			Position:     true,
+			Colors:       true,
+			Shadow:       true,
+			Pose:         true,
+			Opacity:      true,
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trFloatingBarStatic = s.Of(
+		s.Enter(s.Y(6), s.Scale(0.96), s.Opacity(0)),
+		s.Exit(s.Y(4), s.Scale(0.97), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    animControl,
+			Colors:       true,
+			Shadow:       true,
+			Pose:         true,
+			Opacity:      true,
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trFloatingPillPress = s.Of(
+		s.Pressed(s.Scale(0.97)),
+		s.Enter(s.Y(6), s.Scale(0.96), s.Opacity(0)),
+		s.Exit(s.Y(4), s.Scale(0.97), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    animControl,
+			Colors:       true,
+			Shadow:       true,
+			Pose:         true,
+			Opacity:      true,
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
 	// Non-collapsing panel transitions keep full layout bounds at t=0 so
 	// newly opened panels can receive clicks immediately while still collapsing on Exit.
-	trPanelSlideV = ui.ElementTransition{
-		Animation:    &animLayout,
-		Height:       true,
-		Enter:        &ui.Motion{Y: -6, Opacity: 0},
-		Exit:         &ui.Motion{Collapse: true, Opacity: 0},
-		ExitDuration: 160 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
-	trPanelSlideH = ui.ElementTransition{
-		Animation:    &animLayout,
-		Width:        true,
-		Enter:        &ui.Motion{X: -12, Opacity: 0},
-		Exit:         &ui.Motion{Collapse: true, Opacity: 0},
-		ExitDuration: 180 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
-	trCrossfade = ui.ElementTransition{
-		Animation:    &animFade,
-		Enter:        &ui.Motion{Opacity: 0},
-		Exit:         &ui.Motion{Opacity: 0},
-		ExitDuration: 130 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
+	trPanelSlideV = s.Of(
+		s.Enter(s.Y(-6), s.Opacity(0)),
+		s.Exit(s.Collapse(true), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    animLayout,
+			Height:       true,
+			Pose:         true,
+			Opacity:      true,
+			ExitDuration: 160 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trPanelSlideH = s.Of(
+		s.Enter(s.X(-12), s.Opacity(0)),
+		s.Exit(s.Collapse(true), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    animLayout,
+			Width:        true,
+			Pose:         true,
+			Opacity:      true,
+			ExitDuration: 180 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trCrossfade = s.Of(
+		s.Enter(s.Opacity(0)),
+		s.Exit(s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    animFade,
+			Opacity:      true,
+			ExitDuration: 130 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
+	trCrossfadePress = s.Of(
+		s.Pressed(s.Scale(0.97)),
+		s.Enter(s.Opacity(0)),
+		s.Exit(s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    animFade,
+			Pose:         true,
+			Opacity:      true,
+			ExitDuration: 130 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
 )
 
-func trPageSlide(dir float32) ui.ElementTransition {
-	return ui.ElementTransition{
-		Animation:    &animSurface,
-		Enter:        &ui.Motion{X: 20 * dir, Opacity: 0},
-		Exit:         &ui.Motion{X: -14 * dir, Opacity: 0},
-		ExitDuration: 160 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
-	}
+func trPageSlide(dir float32) s.Attr {
+	return s.Of(
+		s.Enter(s.X(20*dir), s.Opacity(0)),
+		s.Exit(s.X(-14*dir), s.Opacity(0)),
+		ui.Animate(&ui.Transition{
+			Animation:    animSurface,
+			Pose:         true,
+			Opacity:      true,
+			ExitDuration: 160 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+		}),
+	)
 }
 
-func childExitSlide(dir float32) ui.Motion {
-	return ui.Motion{X: -14 * dir, Opacity: 0}
+func childExitSlide(dir float32) []s.Attr {
+	return []s.Attr{s.X(-14 * dir), s.Opacity(0)}
 }
 
 func ctNumeric(down bool) ui.ContentTransition {
-	return ui.ContentTransition{Numeric: true, Down: down, Animation: &animContent}
+	return ui.ContentTransition{Numeric: true, Animation: animContent}
 }
 
 var (
-	ctIcon = ui.ContentTransition{Animation: &animContent}
-	ctText = ui.ContentTransition{Animation: &animContent}
+	ctIcon = ui.ContentTransition{Animation: animContent}
+	ctText = ui.ContentTransition{Animation: animContent}
 )
 
-// applyPressPose applies a paint-only tactile press scale without triggering layout.
-func applyPressPose(el ui.Element, pressed, disabled bool) ui.Element {
-	s := float32(1)
-	if pressed && !disabled {
-		s = 0.97
+// pressPoseAttr applies tactile press scale alongside color/shadow transitions.
+func pressPoseAttr(disabled bool) s.Attr {
+	if disabled {
+		return trColorMicro
 	}
-	return el.AnimatePose(ui.Pose{Scale: s}, animPress)
+	return s.Of(
+		s.Pressed(s.Scale(0.97)),
+		ui.Animate(&ui.Transition{
+			Colors:    true,
+			Shadow:    true,
+			Pose:      true,
+			Animation: animPress,
+		}),
+	)
 }
 
-// applyChevronPose rotates a disclosure chevron smoothly between collapsed (0) and expanded (90).
-func applyChevronPose(el ui.Element, expanded bool) ui.Element {
-	rot := float32(0)
-	if expanded {
-		rot = 90
-	}
-	return el.AnimatePose(ui.Pose{Rotate: rot}, animControl)
+// chevronPoseAttr rotates a disclosure chevron smoothly between collapsed (0) and expanded (90).
+func chevronPoseAttr(expanded func() bool) s.Attr {
+	return s.Of(
+		s.Rotate(func() float32 {
+			if expanded() {
+				return 90
+			}
+			return 0
+		}),
+		ui.Animate(&ui.Transition{
+			Pose:      true,
+			Animation: animControl,
+		}),
+	)
 }
 
-// applySelectScalePose gives swatches subtle selection pop and press depression.
-func applySelectScalePose(el ui.Element, selected, pressed bool) ui.Element {
-	s := float32(1)
-	a := animControl
-	if pressed {
-		s = 0.94
-		a = animPress
-	} else if selected {
-		s = 1.12
-	}
-	return el.AnimatePose(ui.Pose{Scale: s}, a)
+// selectScalePoseAttr gives swatches subtle selection pop and press depression.
+func selectScalePoseAttr(selected func() bool) s.Attr {
+	return s.Of(
+		s.Scale(func() float32 {
+			if selected() {
+				return 1.12
+			}
+			return 1
+		}),
+		s.Pressed(s.Scale(0.94)),
+		ui.Animate(&ui.Transition{
+			Colors:    true,
+			Shadow:    true,
+			Pose:      true,
+			Animation: animControl,
+		}),
+	)
 }
 
 var errorShakeFrames = []ui.Keyframe{
@@ -162,27 +248,27 @@ var errorShakeFrames = []ui.Keyframe{
 	{At: 260 * time.Millisecond, Value: 0, Ease: ui.EaseOut},
 }
 
-// applyErrorShake plays a damped horizontal shake when run > 0 changes.
-// When run == 0 it is a no-op so initial frames never allocate keyframe state.
-func applyErrorShake(el ui.Element, run uint64) ui.Element {
-	if run == 0 {
-		return el
-	}
-	if dx := el.Keyframes("errorShake", errorShakeFrames, ui.KeyframeOptions{Run: run}); dx != 0 {
-		el.Translate(dx, 0)
-	}
-	return el
+// errorShakeAttr plays a damped horizontal shake when run > 0 changes.
+// When run == 0 it stays idle so initial frames never allocate keyframe motion.
+func errorShakeAttr(run func() uint64) s.Attr {
+	kf := ui.NewAnimated(0, ui.Animation{})
+	ui.Watch(run, func(n, _ uint64) {
+		if n > 0 {
+			kf.Play(errorShakeFrames)
+		}
+	})
+	return ui.LivePose(ui.AnimatedPose{X: kf})
 }
 
 type segmentMatchKey struct{ group string }
 
-func trSegmentPill(group string) ui.ElementTransition {
-	return ui.ElementTransition{
+func trSegmentPill(group string) s.Attr {
+	return ui.Animate(&ui.Transition{
 		Match:     segmentMatchKey{group: group},
-		Animation: &animControl,
+		Animation: animControl,
 		Position:  true,
 		Size:      true,
-	}
+	})
 }
 
 const (

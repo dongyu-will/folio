@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 )
@@ -75,6 +76,7 @@ type drawingState struct {
 	shapeSnapKey     string
 	shapeSnapPoints  []inkPoint
 	shapeSnapWidth   float32
+	shapeCancel      func()
 }
 
 func (d *drawingState) canvasToolActive() bool {
@@ -91,6 +93,7 @@ var penColorLabels = [...]string{"默认色", "钴蓝", "红色", "绿色"}
 var markerColorLabels = [...]string{"暖黄", "天蓝", "樱粉", "薄荷绿"}
 var penWidths = [...]float32{2, 3.5, 6}
 var penWidthLabels = [...]string{"细", "中", "粗"}
+
 const (
 	dockLasso = iota
 	dockPen
@@ -239,6 +242,7 @@ func (a *workspace) stepDrawing(undo bool) {
 			}
 		}
 	}
+	a.notifyAll()
 }
 
 func diffDrawingPageKey(before, after map[string][]inkStroke) string {
@@ -260,14 +264,34 @@ func inkStrokeEqual(a, b inkStroke) bool {
 	return a.Color == b.Color && a.Width == b.Width && a.Marker == b.Marker && slices.Equal(a.Points, b.Points)
 }
 
-func (a *workspace) inkInput(ev ui.InputEvent, key string, point inkPoint, scale float32, accept bool) bool {
+func (a *workspace) cancelShapeCheck() {
+	if a.drawing.shapeCancel != nil {
+		a.drawing.shapeCancel()
+		a.drawing.shapeCancel = nil
+	}
+}
+
+func (a *workspace) scheduleShapeCheck(wait time.Duration) {
+	a.cancelShapeCheck()
+	c := a.uiCtx
+	if c == nil {
+		return
+	}
+	a.drawing.shapeCancel = c.After(wait, func() {
+		a.drawing.shapeCancel = nil
+		a.checkShape()
+		a.notifyInk()
+	})
+}
+
+func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, point inkPoint, scale float32, accept bool) bool {
 	d := &a.drawing
 	gesture := &d.gesture
 	if ev.Pointer == ui.PointerTouch && len(gesture.stroke.Points) > 0 && gesture.tool != excerptTool && gesture.tool != lassoTool {
 		return true
 	}
 	switch ev.Kind {
-	case ui.InputPointerDown:
+	case ui.PointerPress:
 		isPenEraser := ev.Pointer == ui.PointerPen && ev.Button == 1
 		if !accept || (ev.Button != 0 && !isPenEraser) || a.editing() || a.busy {
 			return false
@@ -302,14 +326,16 @@ func (a *workspace) inkInput(ev ui.InputEvent, key string, point inkPoint, scale
 			d.strokeConsumed = true
 		}
 		width /= scale
-		*gesture = inkGesture{key: key, tool: tool, lastMove: ev.Time, scale: scale,
+		a.cancelShapeCheck()
+		*gesture = inkGesture{key: key, tool: tool, lastMove: now, scale: scale,
 			stroke: inkStroke{Points: []inkPoint{point}, Width: width, Color: color, Marker: marker}}
 		return true
-	case ui.InputPointerMove, ui.InputPointerUp:
+	case ui.PointerMove, ui.PointerRelease, ui.PointerCancel:
 		if len(gesture.stroke.Points) == 0 || gesture.key != key {
 			return false
 		}
-		if ev.Canceled {
+		if ev.Kind == ui.PointerCancel {
+			a.cancelShapeCheck()
 			*gesture = inkGesture{}
 			d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
 			a.shapeSnapAt = time.Time{}
@@ -317,18 +343,24 @@ func (a *workspace) inkInput(ev ui.InputEvent, key string, point inkPoint, scale
 		}
 		points := gesture.stroke.Points
 		last := points[len(points)-1]
-		if ev.Kind == ui.InputPointerMove {
+		if ev.Kind == ui.PointerMove {
 			dist := distance(point, last) * scale
 			if dist >= .75 || abs(point.Pressure-last.Pressure) > .08 {
 				gesture.stroke.Points = append(points, point)
 			}
 			if dist >= 1.8 {
-				gesture.lastMove, gesture.regularized, gesture.shapeTried = ev.Time, nil, false
+				gesture.lastMove, gesture.regularized, gesture.shapeTried = now, nil, false
 				d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
 				a.shapeSnapAt = time.Time{}
+				if !d.shapeOff && gesture.tool == penTool && len(gesture.stroke.Points) >= 4 {
+					a.scheduleShapeCheck(470 * time.Millisecond)
+				} else {
+					a.cancelShapeCheck()
+				}
 			}
 			return true
 		}
+		a.cancelShapeCheck()
 		if distance(point, last)*scale > 4 {
 			gesture.regularized = nil
 			d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
@@ -360,15 +392,24 @@ func (a *workspace) inkInput(ev ui.InputEvent, key string, point inkPoint, scale
 	return false
 }
 
-func (a *workspace) checkShape(c *ui.Context) {
+func (a *workspace) checkShape() {
+	c := a.uiCtx
 	d := &a.drawing
 	g := &d.gesture
 	if d.shapeOff || g.tool != penTool || len(g.stroke.Points) < 4 || g.shapeTried {
 		return
 	}
-	wait := 470*time.Millisecond - c.Now().Sub(g.lastMove)
+	now := time.Now()
+	instant := true
+	reduceMotion := false
+	if c != nil {
+		now = c.Now()
+		instant = c.Instant()
+		reduceMotion = c.Preferences().ReduceMotion
+	}
+	wait := 470*time.Millisecond - now.Sub(g.lastMove)
 	if wait > 0 {
-		c.After(wait)
+		a.scheduleShapeCheck(wait)
 		return
 	}
 	g.shapeTried = true
@@ -382,8 +423,7 @@ func (a *workspace) checkShape(c *ui.Context) {
 		g.regularized[i].X /= g.scale
 		g.regularized[i].Y /= g.scale
 	}
-	if len(g.regularized) > 1 && !c.Instant() && !c.Preferences().ReduceMotion {
-		now := c.Now()
+	if len(g.regularized) > 1 && !instant && !reduceMotion {
 		a.shapeSnapAt = now
 		a.shapeSnapKey = g.key
 		d.shapeSnapAt = now
@@ -474,7 +514,7 @@ func (d *drawingState) drawInk(paint *ui.Painter, rect ui.Rect, p palette, key s
 				alpha := 0.55 * (1 - t)
 				haloW := max(2, d.shapeSnapWidth*scale) + 10*t
 				paint.StrokePath(inkPath(d.shapeSnapPoints, ox, oy, scale), haloW, p.accent.Alpha(alpha))
-				paint.AnimationFrame()
+				paint.RepaintNext()
 			} else if elapsed >= shapeSnapDur {
 				d.shapeSnapAt = time.Time{}
 				d.shapeSnapPoints = nil
@@ -540,7 +580,7 @@ func paintStrokes(paint *ui.Painter, rect ui.Rect, p palette, strokes []inkStrok
 		options := ui.ImageOptions{}
 		if marker {
 			// Composite the opaque marker layer once so overlaps keep their opacity.
-			options.Tint = ui.Hex("#ffffff").Alpha(.37)
+			options.Tint = s.Hex("#ffffff").Alpha(.37)
 		}
 		paint.ImageRegion((*layer).Bitmap(), ui.Rect{}, rect, options)
 	}
@@ -553,140 +593,173 @@ func paintStrokes(paint *ui.Painter, rect ui.Rect, p palette, strokes []inkStrok
 	layers.frame, layers.hadLiveMarker = frame, liveMarker
 }
 
-func (a *workspace) inkDock(c *ui.Context, p palette, mode workspaceMode, width float32) {
-	d := &a.drawing
-	icons := dockIcons[0]
-	if p.dark {
-		icons = dockIcons[1]
-	}
-	if mode != canvasMode && d.pdfDockCollapsed && d.tool == panTool {
-		dockBtnSize := float32(38)
-		if a.touchUI() {
-			dockBtnSize = 44
+func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
+	ui.Dynamic(func() {
+		a.trackInk()
+		a.trackUI()
+		d := &a.drawing
+		icons := dockIcons[0]
+		if p.dark {
+			icons = dockIcons[1]
 		}
-		ui.Box(c.Key("ink-fab")).Absolute().Left(16).Bottom(16).ZIndex(4).Radius(99).Background(p.elevated).Border(1, p.border).
-			Shadow(0, 4, 12, -2, p.shadow).Transition(trFloatingBarStatic).Children(func() {
-			designToolbarButton(c, p, icons[dockPen], "打开笔盒", dockBtnSize, false, a.editing(), func() { d.pdfDockCollapsed = false })
-		})
-		return
-	}
-	touch := a.touchUI()
-	size, btnH, barH, gap, padV, padH := float32(32), float32(32), float32(44), float32(4), float32(5), float32(7)
-	closeSize := float32(26)
-	if touch {
-		size, btnH, barH, gap, padV, padH = 38, 38, 52, 5, 6, 9
-		closeSize = 34
-	}
-	maxButtons := float32(10)
-	if mode == pdfMode {
-		maxButtons = 8
-	}
-	if avail := width - 24 - 2*padH - 12; avail > 0 && maxButtons*(size+gap) > avail {
-		gap = 2
-		if width < 360 {
-			gap = 1
-		}
-		size = clamp((avail-maxButtons*gap)/maxButtons, 20, size)
-		btnH = min(btnH, max(30, size))
-		closeSize = min(closeSize, size)
-	}
-	ui.Column(c.Key("ink-dock")).Absolute().Bottom(16).Left(0).Right(0).ZIndex(4).
-		AlignItems(ui.Center).Gap(10).Transition(trFloatingBarStatic).Children(func() {
-		if d.loadErr != nil {
-			inkRetryPill(c, p, "ink-load-retry", "手写读取异常 · 重试", func() { a.loadDrawing(a.bookID) })
-		} else if d.saveFailed {
-			inkRetryPill(c, p, "ink-save-retry", "有未保存笔迹 · 重试", func() { a.saveDrawing(d.data) })
-		}
-		if d.toolPrefs {
-			a.penOptions(c, p)
-		}
-		ui.Row(c).Height(barH).Padding(padV, padH).Gap(gap).Radius(14).AlignItems(ui.Center).
-			Background(p.elevated).Border(1, p.border).Shadow(0, 5, 14, -3, p.shadow).Children(func() {
-			a.inkButton(c, p, size, btnH, icPointer, "浏览与选择", d.tool == panTool, false, func() {
-				d.tool, d.toolPrefs, d.penBrowseMode = panTool, false, true
-				hapticSelection()
+		if mode != canvasMode && d.pdfDockCollapsed && d.tool == panTool {
+			dockBtnSize := float32(38)
+			if a.touchUI() {
+				dockBtnSize = 44
+			}
+			ui.Box().Key("ink-fab").Style(
+				s.Position(s.Absolute), s.Left(16), s.Bottom(16), s.ZIndex(4), s.Radius(99),
+				s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+				s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
+				trFloatingBarStatic,
+			).Children(func() {
+				designToolbarButton(p, icons[dockPen], "打开笔盒", dockBtnSize, false, a.editing(), func() {
+					d.pdfDockCollapsed = false
+					a.notify()
+				})
 			})
-			toolButton := func(tool inkTool, icon *ui.SVG, label string) {
-				a.inkButton(c, p, size, btnH, icon, label, d.tool == tool, false, func() {
+			return
+		}
+		touch := a.touchUI()
+		size, btnH, barH, gap, padV, padH := float32(32), float32(32), float32(44), float32(4), float32(5), float32(7)
+		closeSize := float32(26)
+		if touch {
+			size, btnH, barH, gap, padV, padH = 38, 38, 52, 5, 6, 9
+			closeSize = 34
+		}
+		maxButtons := float32(10)
+		if mode == pdfMode {
+			maxButtons = 8
+		}
+		if avail := width - 24 - 2*padH - 12; avail > 0 && maxButtons*(size+gap) > avail {
+			gap = 2
+			if width < 360 {
+				gap = 1
+			}
+			size = clamp((avail-maxButtons*gap)/maxButtons, 20, size)
+			btnH = min(btnH, max(30, size))
+			closeSize = min(closeSize, size)
+		}
+		ui.Column().Key("ink-dock").Style(
+			s.Position(s.Absolute), s.Bottom(16), s.Left(0), s.Right(0), s.ZIndex(4),
+			s.Align(s.Center), s.Gap(10), trFloatingBarStatic,
+		).Children(func() {
+			if d.loadErr != nil {
+				inkRetryPill(p, "ink-load-retry", "手写读取异常 · 重试", func() { a.loadDrawing(a.bookID); a.notifyAll() })
+			} else if d.saveFailed {
+				inkRetryPill(p, "ink-save-retry", "有未保存笔迹 · 重试", func() { a.saveDrawing(d.data); a.notify() })
+			}
+			if d.toolPrefs {
+				a.penOptions(p)
+			}
+			ui.Row().Style(
+				s.Height(barH), s.Padding(padV, padH), s.Gap(gap), s.Radius(14), s.Align(s.Center),
+				s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+				s.Shadow(s.BoxShadow{X: 0, Y: 5, Blur: 14, Spread: -3, Color: p.shadow}),
+			).Children(func() {
+				a.inkButton(p, size, btnH, icPointer, "浏览与选择", d.tool == panTool, false, func() {
+					d.tool, d.toolPrefs, d.penBrowseMode = panTool, false, true
+					hapticSelection()
+					a.notify()
+				})
+				toolButton := func(tool inkTool, icon *ui.SVG, label string) {
+					a.inkButton(p, size, btnH, icon, label, d.tool == tool, false, func() {
+						d.penBrowseMode = false
+						hapticSelection()
+						if d.tool == tool {
+							d.toolPrefs = !d.toolPrefs
+							if d.toolPrefs && tool != penTool && tool != markerTool && tool != strokeEraser && tool != partialEraser {
+								d.tool, d.toolPrefs, d.penBrowseMode = panTool, false, true
+							}
+						} else {
+							d.tool, d.toolPrefs = tool, false
+						}
+						a.notify()
+					})
+				}
+				if mode != pdfMode {
+					toolButton(lassoTool, icons[dockLasso], "套索")
+				}
+				toolButton(penTool, icons[dockPen], "钢笔")
+				toolButton(markerTool, icons[dockHighlighter], "荧光笔")
+				a.inkButton(p, size, btnH, icons[dockEraser], "橡皮", d.tool == strokeEraser || d.tool == partialEraser, false, func() {
 					d.penBrowseMode = false
 					hapticSelection()
-					if d.tool == tool {
-						d.toolPrefs = !d.toolPrefs
-						if d.toolPrefs && tool != penTool && tool != markerTool && tool != strokeEraser && tool != partialEraser {
-							d.tool, d.toolPrefs, d.penBrowseMode = panTool, false, true
-						}
+					if d.tool != strokeEraser && d.tool != partialEraser {
+						d.tool, d.toolPrefs = strokeEraser, false
 					} else {
-						d.tool, d.toolPrefs = tool, false
+						d.toolPrefs = !d.toolPrefs
 					}
+					a.notify()
 				})
-			}
-			if mode != pdfMode {
-				toolButton(lassoTool, icons[dockLasso], "套索")
-			}
-			toolButton(penTool, icons[dockPen], "钢笔")
-			toolButton(markerTool, icons[dockHighlighter], "荧光笔")
-			a.inkButton(c, p, size, btnH, icons[dockEraser], "橡皮", d.tool == strokeEraser || d.tool == partialEraser, false, func() {
-				d.penBrowseMode = false
-				hapticSelection()
-				if d.tool != strokeEraser && d.tool != partialEraser {
-					d.tool, d.toolPrefs = strokeEraser, false
-				} else {
-					d.toolPrefs = !d.toolPrefs
+				if mode != canvasMode {
+					toolButton(excerptTool, icons[dockExcerpt], "框选摘录")
 				}
-			})
-			if mode != canvasMode {
-				toolButton(excerptTool, icons[dockExcerpt], "框选摘录")
-			}
-			ui.Box(c).Width(1).Height(18).Background(p.rule)
-			a.inkButton(c, p, size, btnH, icons[dockUndo], "撤销手写", false, len(d.undo) == 0, func() { a.stepDrawing(true) })
-			a.inkButton(c, p, size, btnH, icons[dockRedo], "重做手写", false, len(d.redo) == 0, func() { a.stepDrawing(false) })
-			designToolbarButton(c, p, icClose, "收起笔盒", closeSize, false, false, func() {
-				if mode == canvasMode {
-					d.dockOpen = false
-				} else {
-					d.pdfDockCollapsed = true
-				}
-				d.toolPrefs, d.tool = false, panTool
+				ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
+				a.inkButton(p, size, btnH, icons[dockUndo], "撤销手写", false, len(d.undo) == 0, func() {
+					a.stepDrawing(true)
+					a.notifyAll()
+				})
+				a.inkButton(p, size, btnH, icons[dockRedo], "重做手写", false, len(d.redo) == 0, func() {
+					a.stepDrawing(false)
+					a.notifyAll()
+				})
+				designToolbarButton(p, icClose, "收起笔盒", closeSize, false, false, func() {
+					if mode == canvasMode {
+						d.dockOpen = false
+					} else {
+						d.pdfDockCollapsed = true
+					}
+					d.toolPrefs, d.tool = false, panTool
+					a.notify()
+				})
 			})
 		})
 	})
 }
 
-func inkRetryPill(c *ui.Context, p palette, key, label string, onClick func()) {
-	pill := ui.ButtonBase(c.Key(key)).Height(28).PaddingX(12).Radius(14).Center().
-		Background(p.dangerWash).Border(1, p.danger.Alpha(.35)).Label(label).
-		Transition(trFloatingBarStatic).
-		OnClick(onClick)
-	applyPressPose(pill, pill.Pressed(), false)
-	pill.Children(func() {
-		ui.Text(c, label).FontSize(11.5).FontWeight(550).TextColor(p.danger).SingleLine()
+func inkRetryPill(p palette, key, label string, onClick func()) {
+	ui.ButtonBase().Key(key).Style(
+		s.Height(28), s.Padding(0, 12, 0, 12), s.Radius(14),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Background(p.dangerWash), s.BorderWidth(1), s.BorderColor(p.danger.Alpha(.35)),
+		trFloatingPillPress,
+	).Label(label).OnClick(onClick).Children(func() {
+		ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(550), s.TextColor(p.danger), s.SingleLine(true))
 	})
 }
 
-func (a *workspace) inkButton(c *ui.Context, p palette, size, height float32, icon *ui.SVG, label string, active, disabled bool, action func()) {
-	b := ui.ButtonBase(c.Key(label)).Size(size, height).Center().Shrink(0).Radius(8).Label(label).Tooltip(label).
-		FocusRingColor(p.accent).Selected(active).Disabled(disabled).Transition(trColorMicro).OnClick(action)
+func (a *workspace) inkButton(p palette, size, height float32, icon *ui.SVG, label string, active, disabled bool, action func()) {
 	fg := p.secondary
+	var activeAttr, hoverAttr s.Attr
 	if active {
-		b.Background(p.tint).Border(1, p.tintBorder)
+		activeAttr = s.Of(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder))
 		fg = p.accent
-	} else if b.Hovered() {
-		b.Background(p.hover)
+	} else {
+		hoverAttr = s.Hover(s.Background(p.hover))
 	}
-	applyPressPose(b, b.Pressed(), disabled)
 	icSize := float32(16)
 	if height >= 36 {
 		icSize = 18
 	}
-	b.Children(func() { ui.Icon(c, icon).Size(icSize, icSize).TextColor(fg) })
+	ui.ButtonBase().Key(label).Style(
+		s.Width(size), s.Height(height),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true), s.Radius(8),
+		activeAttr, hoverAttr, pressPoseAttr(disabled),
+	).Label(label).Tooltip(label).FocusRingColor(p.accent).Selected(active).Disabled(disabled).OnClick(action).Children(func() {
+		ui.Icon(icon).Style(s.Width(icSize), s.Height(icSize), s.TextColor(fg))
+	})
 }
 
-func (a *workspace) penOptions(c *ui.Context, p palette) {
+func (a *workspace) penOptions(p palette) {
 	d := &a.drawing
 	touch := a.touchUI()
 	if d.tool == strokeEraser || d.tool == partialEraser {
-		ui.Row(c.Key("pen-options")).Transition(trFloatingBarStatic).Children(func() {
-			segmentsSized(c, p, touch, []segment[inkTool]{{"整笔橡皮", strokeEraser}, {"局部橡皮", partialEraser}}, d.tool, func(value inkTool) { d.tool = value })
+		ui.Row().Key("pen-options").Style(trFloatingBarStatic).Children(func() {
+			segmentsSized(p, touch, []segment[inkTool]{{"整笔橡皮", strokeEraser}, {"局部橡皮", partialEraser}}, d.tool, func(value inkTool) {
+				d.tool = value
+				a.notify()
+			})
 		})
 		return
 	}
@@ -703,61 +776,76 @@ func (a *workspace) penOptions(c *ui.Context, p palette) {
 	if touch {
 		barH, swBtnW, swBtnH, swDot, wBtnW, wBtnH = 40, 30, 32, 18, 32, 32
 	}
-	ui.Row(c.Key("pen-options")).Height(barH).PaddingX(10).Radius(barH / 2).Gap(5).AlignItems(ui.Center).Background(p.elevated).
-		Border(1, p.border).Shadow(0, 4, 12, -2, p.shadow).Transition(trFloatingBarStatic).Children(func() {
+	ui.Row().Key("pen-options").Style(
+		s.Height(barH), s.Padding(0, 10, 0, 10), s.Radius(barH/2), s.Gap(5), s.Align(s.Center),
+		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+		s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
+		trFloatingBarStatic,
+	).Children(func() {
 		for i, label := range labels {
 			color := strokeColor(inkStroke{Color: colors[i]}, p)
 			selected := d.color == i
-			btn := ui.ButtonBase(c.Key(label)).Size(swBtnW, swBtnH).Center().Label(label).Selected(selected).
-				Transition(trColorMicro).OnClick(func() {
+			var swBorder s.Attr
+			if selected {
+				swBorder = s.Of(s.BorderWidth(2), s.BorderColor(p.ink))
+			}
+			ui.ButtonBase().Key(label).Style(
+				s.Width(swBtnW), s.Height(swBtnH),
+				s.Align(s.Center), s.Justify(s.Center),
+				selectScalePoseAttr(func() bool { return selected }),
+			).Label(label).Selected(selected).OnClick(func() {
 				d.color = i
-			})
-			applySelectScalePose(btn, selected, btn.Pressed())
-			btn.Children(func() {
-				sw := ui.Box(c).Size(swDot, swDot).Radius(swDot / 2).Background(color).Transition(trColorMicro)
-				if selected {
-					sw.Border(2, p.ink)
-				}
+				a.notify()
+			}).Children(func() {
+				ui.Box().Style(
+					s.Width(swDot), s.Height(swDot),
+					s.Radius(swDot/2), s.Background(color), swBorder, trColorMicro,
+				)
 			})
 		}
-		ui.Box(c).Width(1).Height(18).Background(p.rule)
+		ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
 		activeW := d.penWidth
 		if activeW == 0 {
 			activeW = 3.5
 		}
 		for i, width := range penWidths {
 			selected := activeW == width
-			btn := ui.ButtonBase(c.Key(width)).Size(wBtnW, wBtnH).Radius(7).Center().Label(penWidthLabels[i]).
-				Selected(selected).Transition(trColorMicro).OnClick(func() { d.penWidth = width })
-			if selected {
-				btn.Background(p.tint).Border(1, p.tintBorder)
-			} else if btn.Hovered() {
-				btn.Background(p.hover)
-			}
-			applySelectScalePose(btn, selected, btn.Pressed())
+			var activeAttr, hoverAttr s.Attr
 			dotColor := p.quiet
 			if selected {
+				activeAttr = s.Of(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder))
 				dotColor = p.accent
+			} else {
+				hoverAttr = s.Hover(s.Background(p.hover))
 			}
 			r := width + 2.5
 			if touch {
 				r += 1.5
 			}
-			btn.Children(func() { ui.Box(c).Size(r, r).Radius(r / 2).Background(dotColor).Transition(trColorMicro) })
+			ui.ButtonBase().Key(width).Style(
+				s.Width(wBtnW), s.Height(wBtnH),
+				s.Radius(7), s.Align(s.Center), s.Justify(s.Center),
+				activeAttr, hoverAttr, selectScalePoseAttr(func() bool { return selected }),
+			).Label(penWidthLabels[i]).Selected(selected).OnClick(func() {
+				d.penWidth = width
+				a.notify()
+			}).Children(func() {
+				ui.Box().Style(s.Width(r), s.Height(r), s.Radius(r/2), s.Background(dotColor), trColorMicro)
+			})
 		}
 		if d.tool == penTool {
 			shapeH := float32(24)
 			if touch {
 				shapeH = 30
 			}
-			shapeBtn := settingButtonWithHeight(c, p, shapeH, "图形吸附", nil, false, false, func() {
-				d.shapeOff = !d.shapeOff
-			})
+			var shapeActive s.Attr
 			if !d.shapeOff {
-				shapeBtn.Background(p.tint).Border(1, p.tintBorder)
+				shapeActive = s.Of(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder))
 			}
-			shapeBtn.Transition(trColorMicro).Tooltip("画完停顿自动规整直线与几何图形")
-			applyPressPose(shapeBtn, shapeBtn.Pressed(), false)
+			settingButtonWithHeight(p, shapeH, "图形吸附", nil, false, false, func() {
+				d.shapeOff = !d.shapeOff
+				a.notify()
+			}).Style(shapeActive, pressPoseAttr(false)).Tooltip("画完停顿自动规整直线与几何图形")
 		}
 	})
 }

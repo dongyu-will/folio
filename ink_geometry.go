@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -144,21 +145,21 @@ func inkPath(points []inkPoint, ox, oy, scale float32) *ui.Path {
 	return path
 }
 
-func strokeColor(stroke inkStroke, p palette) ui.Color {
+func strokeColor(stroke inkStroke, p palette) s.Color {
 	if stroke.Color == "" {
 		return p.ink
 	}
 	if len(stroke.Color) != 7 || stroke.Color[0] != '#' {
 		return p.ink
 	}
-	return ui.Hex(stroke.Color)
+	return s.Hex(stroke.Color)
 }
 
-func paintStroke(paint *ui.Painter, stroke inkStroke, ox, oy, scale float32, color ui.Color) {
+func paintStroke(paint *ui.Painter, stroke inkStroke, ox, oy, scale float32, color s.Color) {
 	paintBoundedStroke(paint, stroke, inkBounds(stroke.Points), ox, oy, scale, color)
 }
 
-func paintBoundedStroke(paint *ui.Painter, stroke inkStroke, b ui.Rect, ox, oy, scale float32, color ui.Color) {
+func paintBoundedStroke(paint *ui.Painter, stroke inkStroke, b ui.Rect, ox, oy, scale float32, color s.Color) {
 	if len(stroke.Points) == 0 {
 		return
 	}
