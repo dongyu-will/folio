@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"runtime"
 	"strings"
@@ -20,7 +21,13 @@ func (a *workspace) saveSettings(next notebook.Settings) bool {
 		}
 	}
 	appearanceChanged := a.settings.Appearance != next.Appearance
+	shortcutsChanged := a.settings.WheelPanMod != next.WheelPanMod ||
+		a.settings.WheelZoomMod != next.WheelZoomMod ||
+		!maps.Equal(a.settings.Shortcuts, next.Shortcuts)
 	a.settings = next
+	if shortcutsChanged {
+		a.shortcutRev++
+	}
 	if appearanceChanged {
 		syncAppTheme(next.Appearance)
 		if win := a.window(); win != nil {
@@ -372,6 +379,8 @@ func (a *workspace) settingsCard(p palette, width, height float32) {
 				a.displaySettings(p, compact)
 				if a.touchUI() {
 					a.stylusSettings(p, compact)
+				} else {
+					a.shortcutSettings(p, compact)
 				}
 				a.storageSettings(p, compact)
 				a.webdavSettings(p, compact)
@@ -412,6 +421,75 @@ func (a *workspace) displaySettings(p palette, compact bool) {
 					a.notifyAll()
 				})
 			})
+		})
+	})
+}
+
+func (a *workspace) shortcutSettings(p palette, compact bool) {
+	touch := a.touchUI()
+	settingGroup(p, "滚轮手势快捷键", func() {
+		settingRow(p, compact, "横向移动画布 / 窗口", "按住修饰键配合鼠标滚轮上下滚动，左右平移画布或放大的 PDF", func() {
+			ui.Dynamic(func() {
+				a.trackUI()
+				segmentsSized(p, touch, []segment[string]{
+					{wheelModLabel(wheelModShift), wheelModShift},
+					{wheelModLabel(wheelModAlt), wheelModAlt},
+					{wheelModLabel(wheelModCtrl), wheelModCtrl},
+					{"关闭", wheelModOff},
+				}, a.wheelPanMod(), func(value string) {
+					a.setWheelPanMod(value)
+				})
+			})
+		})
+		horizontalRule(p)
+		settingRow(p, compact, "缩放画布 / PDF", "按住修饰键配合鼠标滚轮上下滚动，以指针位置为中心缩放", func() {
+			ui.Dynamic(func() {
+				a.trackUI()
+				segmentsSized(p, touch, []segment[string]{
+					{wheelModLabel(wheelModCtrl), wheelModCtrl},
+					{wheelModLabel(wheelModAlt), wheelModAlt},
+					{wheelModLabel(wheelModShift), wheelModShift},
+					{"关闭", wheelModOff},
+				}, a.wheelZoomMod(), func(value string) {
+					a.setWheelZoomMod(value)
+				})
+			})
+		})
+	})
+	ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Gap(7)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(0, 4, 0, 4), style.Align(style.Center)).Children(func() {
+			ui.Text("键盘快捷键").Style(style.Grow(1), style.FontSize(11), style.FontWeight(600), style.TextColor(p.quiet))
+			ui.Dynamic(func() {
+				a.trackUI()
+				settingButtonWithHeight(p, 24, "恢复默认", nil, false, !a.hasCustomShortcuts(), func() {
+					a.resetAllShortcuts()
+				})
+			})
+		})
+		ui.Column().Style(style.Width(style.Fill), style.Radius(12), style.Overflow(style.Clip), style.Background(p.canvas), style.BorderWidth(1), style.BorderColor(p.rule)).Children(func() {
+			btnH := settingButtonHeight(touch)
+			for i, spec := range shortcutCatalog {
+				if i > 0 {
+					horizontalRule(p)
+				}
+				id := spec.ID
+				label := spec.Label
+				settingRow(p, compact, label, spec.Hint, func() {
+					if sig := a.sigShortcuts[id]; sig != nil {
+						ui.ShortcutRecorder(sig).
+							Label(label+" 快捷键").
+							Placeholder("点击录制").
+							Validate(func(ks ui.KeyShortcut) error {
+								if conflict := a.shortcutConflict(id, ks); conflict != "" {
+									return fmt.Errorf("与「%s」冲突", conflict)
+								}
+								return nil
+							}).
+							Key("sc-"+id).
+							Style(style.Width(176), style.Height(btnH), style.NoShrink(true))
+					}
+				})
+			}
 		})
 	})
 }

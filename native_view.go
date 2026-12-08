@@ -113,18 +113,19 @@ func (a *workspace) view() {
 		})
 
 		type shortcutKey struct {
-			preview    bool
-			prefs      bool
-			editing    bool
-			pdfTOC     bool
-			page       screen
-			hasLasso   bool
-			drawActive bool
-			cardMenu   bool
-			hasBook    bool
-			wide       bool
-			mode       workspaceMode
-			layout     string
+			preview     bool
+			prefs       bool
+			editing     bool
+			pdfTOC      bool
+			page        screen
+			hasLasso    bool
+			drawActive  bool
+			cardMenu    bool
+			hasBook     bool
+			wide        bool
+			mode        workspaceMode
+			layout      string
+			shortcutRev uint64
 		}
 		scKey := ui.NewMemo(func() shortcutKey {
 			a.trackUI()
@@ -132,18 +133,19 @@ func (a *workspace) view() {
 			a.trackPDF()
 			_, _, _, _, wide, _ := getMetrics()
 			return shortcutKey{
-				preview:    a.preview != "",
-				prefs:      a.preferencesOpen,
-				editing:    a.editing(),
-				pdfTOC:     a.pdfTOCOpen,
-				page:       a.page,
-				hasLasso:   len(a.drawing.selected) > 0 || len(a.drawing.lasso) > 0,
-				drawActive: a.drawing.tool != panTool,
-				cardMenu:   a.cardMenuOpen,
-				hasBook:    a.bookID != "",
-				wide:       wide,
-				mode:       a.mode,
-				layout:     a.settings.LayoutMode(),
+				preview:     a.preview != "",
+				prefs:       a.preferencesOpen,
+				editing:     a.editing(),
+				pdfTOC:      a.pdfTOCOpen,
+				page:        a.page,
+				hasLasso:    len(a.drawing.selected) > 0 || len(a.drawing.lasso) > 0,
+				drawActive:  a.drawing.tool != panTool,
+				cardMenu:    a.cardMenuOpen,
+				hasBook:     a.bookID != "",
+				wide:        wide,
+				mode:        a.mode,
+				layout:      a.settings.LayoutMode(),
+				shortcutRev: a.shortcutRev,
 			}
 		})
 		ui.Dynamic(func() {
@@ -232,26 +234,26 @@ func (a *workspace) view() {
 			}
 			if k.hasBook && !k.preview && !k.prefs && !k.editing && k.page == browse {
 				if k.mode != canvasMode || k.layout != notebook.LayoutOutline {
-					ui.Shortcut(ui.Cmd, ui.KeyZ, func() { a.stepDrawing(true); a.notify() })
-					ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ, func() { a.stepDrawing(false); a.notify() })
+					bindShortcut(a.shortcutFor(scUndoInk), func() { a.stepDrawing(true); a.notify() })
+					bindShortcut(a.shortcutFor(scRedoInk), func() { a.stepDrawing(false); a.notify() })
 				}
 				if k.mode != canvasMode && !k.pdfTOC {
-					ui.Shortcut(0, ui.KeyPageUp, func() { a.setPDFPage(a.pdf.page - 1) })
-					ui.Shortcut(0, ui.KeyPageDown, func() { a.setPDFPage(a.pdf.page + 1) })
+					bindShortcut(a.shortcutFor(scPrevPage), func() { a.setPDFPage(a.pdf.page - 1) })
+					bindShortcut(a.shortcutFor(scNextPage), func() { a.setPDFPage(a.pdf.page + 1) })
 				}
 				if k.mode == pdfMode {
-					ui.Shortcut(ui.Cmd, ui.KeyEqual, func() { a.zoomPDF(1.18) })
-					ui.Shortcut(ui.Cmd, ui.KeyMinus, func() { a.zoomPDF(1 / 1.18) })
-					ui.Shortcut(ui.Cmd, ui.Key0, func() { a.zoomPDF(0) })
+					bindShortcut(a.shortcutFor(scZoomIn), func() { a.zoomPDF(1.18) })
+					bindShortcut(a.shortcutFor(scZoomOut), func() { a.zoomPDF(1 / 1.18) })
+					bindShortcut(a.shortcutFor(scZoomFit), func() { a.zoomPDF(0) })
 				} else if k.layout != notebook.LayoutOutline {
-					ui.Shortcut(ui.Cmd, ui.KeyEqual, func() {
+					bindShortcut(a.shortcutFor(scZoomIn), func() {
 						a.zoomAt(a.scale*1.18, a.canvasWidth/2, a.canvasHeight/2)
 					})
-					ui.Shortcut(ui.Cmd, ui.KeyMinus, func() {
+					bindShortcut(a.shortcutFor(scZoomOut), func() {
 						a.zoomAt(a.scale/1.18, a.canvasWidth/2, a.canvasHeight/2)
 					})
-					ui.Shortcut(ui.Cmd, ui.Key0, func() { a.zoom(0) })
-					ui.Shortcut(ui.Cmd, ui.Key1, func() {
+					bindShortcut(a.shortcutFor(scZoomFit), func() { a.zoom(0) })
+					bindShortcut(a.shortcutFor(scZoomReset), func() {
 						a.zoomAt(1, a.canvasWidth/2, a.canvasHeight/2)
 					})
 				}

@@ -681,11 +681,11 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 					toolButton(excerptTool, icons[dockExcerpt], "框选摘录")
 				}
 				ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
-				a.inkButtonTip(p, size, btnH, icons[dockUndo], "撤销手写", tooltipWithShortcut(a.uiCtx, "撤销手写", ui.Cmd, ui.KeyZ), false, len(d.undo) == 0, func() {
+				a.inkButtonTip(p, size, btnH, icons[dockUndo], "撤销手写", a.tooltipWithShortcutID("撤销手写", scUndoInk), false, len(d.undo) == 0, func() {
 					a.stepDrawing(true)
 					a.notifyAll()
 				})
-				a.inkButtonTip(p, size, btnH, icons[dockRedo], "重做手写", tooltipWithShortcut(a.uiCtx, "重做手写", ui.Cmd|ui.Shift, ui.KeyZ), false, len(d.redo) == 0, func() {
+				a.inkButtonTip(p, size, btnH, icons[dockRedo], "重做手写", a.tooltipWithShortcutID("重做手写", scRedoInk), false, len(d.redo) == 0, func() {
 					a.stepDrawing(false)
 					a.notifyAll()
 				})

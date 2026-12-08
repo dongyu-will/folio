@@ -2823,7 +2823,7 @@ func TestWave2FriendlyErrorsLayoutScopeAndConditionalSettings(t *testing.T) {
 	if tester.HasText("笔记本管理") {
 		t.Fatal("empty workspace should hide 笔记本管理 settings")
 	}
-	for _, removed := range []string{"视图样式", "画布默认缩放", "画布点阵背景", "PDF 夜间智能反色", "键盘快捷键", "清理缓存", "导入与导出", "重命名当前笔记本"} {
+	for _, removed := range []string{"视图样式", "画布默认缩放", "画布点阵背景", "PDF 夜间智能反色", "清理缓存", "导入与导出", "重命名当前笔记本"} {
 		if tester.HasText(removed) {
 			t.Fatalf("streamlined settings should not render %q", removed)
 		}
@@ -3664,7 +3664,7 @@ func TestBatch3VirtualizationAndReactiveGuards(t *testing.T) {
 	}
 }
 
-func TestBatch4FixedShortcutsAndStreamlinedSettings(t *testing.T) {
+func TestShortcutSettingsDisplayCustomizeAndReset(t *testing.T) {
 	store := notebook.NewStore(t.TempDir())
 	app := &workspace{store: store}
 	book := notebook.Book{
@@ -3678,7 +3678,7 @@ func TestBatch4FixedShortcutsAndStreamlinedSettings(t *testing.T) {
 	tester := ui.NewTester(app.view, 1280, 800)
 	tester.Frame()
 
-	// Default shortcuts work out of the box: Cmd+\ toggles sidebar, Cmd+Shift+R toggles recite, Cmd+, opens Settings, Cmd+F focuses search.
+	// 1. Default shortcuts work out of the box: Cmd+\ toggles sidebar, Cmd+Shift+R toggles recite, Cmd+, opens Settings, Cmd+F focuses search.
 	tester.Key(ui.Cmd, ui.KeyBackslash)
 	if !app.settings.SidebarCollapsed {
 		t.Fatal("expected default Cmd+\\ to collapse sidebar")
@@ -3697,17 +3697,95 @@ func TestBatch4FixedShortcutsAndStreamlinedSettings(t *testing.T) {
 		t.Fatal("expected search field visible after Cmd+F")
 	}
 
+	// 2. Open Settings: desktop displays both wheel modifier shortcuts and customizable keyboard shortcuts.
 	tester.Key(ui.Cmd, ui.KeyComma)
 	if !app.preferencesOpen {
 		t.Fatal("expected default Cmd+, to open Settings")
 	}
-	if tester.HasText("键盘快捷键") || tester.HasText("恢复默认快捷键") {
-		t.Fatalf("settings should not render removed shortcut customization; texts=%v", tester.Texts())
+	for _, wantText := range []string{"滚轮手势快捷键", "横向移动画布 / 窗口", "缩放画布 / PDF", "键盘快捷键", "恢复默认", "搜索笔记"} {
+		if !tester.HasText(wantText) {
+			t.Fatalf("settings missing shortcut UI text %q; texts=%v", wantText, tester.Texts())
+		}
 	}
+
+	// 3. Customize a keyboard shortcut via ShortcutRecorder (Cmd+Shift+B for toggleSidebar), verify live binding & persistence.
+	if err := tester.Click("折叠 / 展开侧边栏 快捷键"); err != nil {
+		t.Fatalf("click shortcut recorder: %v", err)
+	}
+	// Escape while recording cancels recording without closing Settings modal.
+	tester.Key(0, ui.KeyEscape)
+	if !app.preferencesOpen {
+		t.Fatal("Escape while recording shortcut should not close Settings")
+	}
+	if err := tester.Click("折叠 / 展开侧边栏 快捷键"); err != nil {
+		t.Fatalf("re-click shortcut recorder: %v", err)
+	}
+	// Duplicate shortcut is rejected and keeps previous binding.
+	tester.Key(ui.Cmd, ui.KeyF)
+	if got := app.shortcutFor(scToggleSidebar); got != (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash}) {
+		t.Fatalf("expected duplicate Cmd+F to be refused, got %+v", got)
+	}
+	// Valid unused shortcut updates settings and persists.
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyB)
+	if got := app.shortcutFor(scToggleSidebar); got != (ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyB}) {
+		t.Fatalf("expected custom shortcut Cmd+Shift+B, got %+v", got)
+	}
+
+	// 4. Customize wheel pan modifier to Alt (clicking first Alt segment in "横向移动画布 / 窗口"), and close Settings.
+	if err := tester.Click("Alt"); err != nil {
+		t.Fatalf("click Alt wheel pan modifier: %v", err)
+	}
+	if app.wheelPanMod() != wheelModAlt {
+		t.Fatalf("expected wheelPanMod=alt, got %q", app.wheelPanMod())
+	}
+	saved, err := store.ReadSettings()
+	if err != nil {
+		t.Fatalf("read persisted settings: %v", err)
+	}
+	if saved.WheelPanMod != wheelModAlt || saved.Shortcuts[scToggleSidebar] == "" {
+		t.Fatalf("expected persisted custom wheel/key shortcuts, got %+v", saved)
+	}
+
 	tester.Key(0, ui.KeyEscape)
 	if app.preferencesOpen {
 		t.Fatal("expected Escape to close Settings")
 	}
+
+	// Verify old Cmd+\ no longer toggles sidebar while new Cmd+Shift+B does.
+	tester.Key(ui.Cmd, ui.KeyBackslash)
+	if app.settings.SidebarCollapsed {
+		t.Fatal("expected old Cmd+\\ to be unbound after customization")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyB)
+	if !app.settings.SidebarCollapsed {
+		t.Fatal("expected new custom Cmd+Shift+B to collapse sidebar")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyB)
+
+	// Verify Alt + vertical wheel now pans mindmap horizontally.
+	vp, ok := tester.Find("无限画布")
+	if !ok {
+		t.Fatal("mindmap viewport missing")
+	}
+	vpPt := ui.Point{X: vp.X + vp.W*0.75, Y: vp.Y + vp.H*0.75}
+	panX0, panY0 := app.panX, app.panY
+	tester.HoldModifiers(ui.Alt)
+	tester.Scroll(vpPt, 0, 90)
+	tester.HoldModifiers(0)
+	if math.Abs(float64(app.panX-(panX0-90))) > 0.5 || app.panY != panY0 {
+		t.Fatalf("custom Alt+wheel did not pan horizontally: before=(%g,%g) after=(%g,%g)", panX0, panY0, app.panX, app.panY)
+	}
+
+	// 5. Re-open Settings and click 恢复默认; verify keyboard and wheel shortcuts reset.
+	tester.Key(ui.Cmd, ui.KeyComma)
+	tester.Scroll(ui.Point{X: 640, Y: 400}, 0, -200)
+	if err := tester.Click("恢复默认"); err != nil {
+		t.Fatalf("click 恢复默认: %v", err)
+	}
+	if app.wheelPanMod() != wheelModShift || app.shortcutFor(scToggleSidebar) != (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash}) {
+		t.Fatalf("expected reset to defaults, wheelPan=%q sidebar=%+v", app.wheelPanMod(), app.shortcutFor(scToggleSidebar))
+	}
+	tester.Key(0, ui.KeyEscape)
 }
 
 func TestCleanupBatch1NoDuplicateWorkspaceControls(t *testing.T) {
