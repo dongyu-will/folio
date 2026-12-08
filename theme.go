@@ -2,6 +2,7 @@ package main
 
 import (
 	"github.com/dongyu-will/folio/internal/notebook"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -572,6 +573,128 @@ func spanFontScale(s notebook.TextSpan, dominant float32) float32 {
 	return clamp(s.FontSize/dominant, 0.78, 1.32)
 }
 
+func isKeycapBase(r rune) bool {
+	return (r >= '0' && r <= '9') || r == '#' || r == '*'
+}
+
+func needsEmojiPresentationVS(r rune) bool {
+	switch r {
+	case 0x2600, 0x2601, 0x260E, 0x2611, 0x2615,
+		0x26A0, 0x26A1, 0x26D4,
+		0x2702, 0x2708, 0x270F, 0x2728, 0x2733, 0x2734, 0x2744, 0x2747, 0x2763, 0x2764,
+		0x2B50, 0x2B55:
+		return true
+	}
+	return false
+}
+
+// normalizeEmojiText promotes legacy Cocoa/Apple keycaps ([0-9#*]\u20E3) and
+// emoji-intended BMP pictographs (e.g. ⚠, ✳) to explicit UTS #51 emoji presentation
+// sequences by inserting U+FE0F when no variation selector is present.
+func normalizeEmojiText(s string) string {
+	hasNonASCII := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return s
+	}
+	var b strings.Builder
+	lastCopied := 0
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		nextIdx := i + w
+		insertVS := false
+		if isKeycapBase(r) && nextIdx < len(s) {
+			nr, _ := utf8.DecodeRuneInString(s[nextIdx:])
+			if nr == 0x20E3 {
+				insertVS = true
+			}
+		} else if needsEmojiPresentationVS(r) {
+			nr := rune(0)
+			if nextIdx < len(s) {
+				nr, _ = utf8.DecodeRuneInString(s[nextIdx:])
+			}
+			if nr != 0xFE0F && nr != 0xFE0E {
+				insertVS = true
+			}
+		}
+		if insertVS {
+			if b.Len() == 0 {
+				b.Grow(len(s) + 8)
+			}
+			b.WriteString(s[lastCopied:nextIdx])
+			b.WriteRune(0xFE0F)
+			lastCopied = nextIdx
+		}
+		i = nextIdx
+	}
+	if lastCopied == 0 {
+		return s
+	}
+	b.WriteString(s[lastCopied:])
+	return b.String()
+}
+
+type emojiSpanPart struct {
+	text      string
+	emojiFont bool
+}
+
+// splitWindowsEmojiParts isolates keycap and BMP+VS16 clusters into Segoe UI Emoji runs
+// on Windows so DirectWrite does not match base digits/symbols (e.g. '1' in 1️⃣) in the UI font.
+func splitWindowsEmojiParts(s string) []emojiSpanPart {
+	if runtime.GOOS != "windows" || !strings.Contains(s, "\ufe0f") {
+		return nil
+	}
+	var parts []emojiSpanPart
+	plainStart := 0
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		next := i + w
+		matchEnd := -1
+		if isKeycapBase(r) && next < len(s) {
+			vs, vsw := utf8.DecodeRuneInString(s[next:])
+			if vs == 0xFE0F && next+vsw < len(s) {
+				kc, kcw := utf8.DecodeRuneInString(s[next+vsw:])
+				if kc == 0x20E3 {
+					matchEnd = next + vsw + kcw
+				}
+			}
+		} else if r >= 0x80 && next < len(s) {
+			vs, vsw := utf8.DecodeRuneInString(s[next:])
+			if vs == 0xFE0F {
+				// Avoid splitting in the middle of ZWJ sequences.
+				prevZWJ := i > 0 && strings.HasSuffix(s[:i], "\u200d")
+				nextZWJ := next+vsw < len(s) && strings.HasPrefix(s[next+vsw:], "\u200d")
+				if !prevZWJ && !nextZWJ {
+					matchEnd = next + vsw
+				}
+			}
+		}
+		if matchEnd >= 0 {
+			if i > plainStart {
+				parts = append(parts, emojiSpanPart{text: s[plainStart:i]})
+			}
+			parts = append(parts, emojiSpanPart{text: s[i:matchEnd], emojiFont: true})
+			plainStart = matchEnd
+			i = matchEnd
+			continue
+		}
+		i = next
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	if plainStart < len(s) {
+		parts = append(parts, emojiSpanPart{text: s[plainStart:]})
+	}
+	return parts
+}
+
 func buildUISpans(p palette, spans []notebook.TextSpan, baseFontSize float32) []ui.Span {
 	dominant := dominantSpanFontSize(spans)
 	out := make([]ui.Span, 0, len(spans))
@@ -580,24 +703,87 @@ func buildUISpans(p palette, spans []notebook.TextSpan, baseFontSize float32) []
 			continue
 		}
 		sz := baseFontSize * spanFontScale(s, dominant)
-		attrs := []style.Attr{
-			style.FontSize(sz),
-			style.Italic(s.Italic),
-			style.Underline(s.Underline),
-			style.TextColor(richTextColor(p, s.Color)),
+		text := normalizeEmojiText(s.Text)
+		fg := richTextColor(p, s.Color)
+		var bgColor style.Color
+		hasBg := s.Bg != ""
+		if hasBg {
+			bgColor = richBgColor(p, s.Bg)
 		}
-		if s.Bold {
-			attrs = append(attrs, style.FontWeight(650))
+		buildStyle := func(emojiFont bool) style.Attr {
+			attrs := make([]style.Attr, 0, 7)
+			attrs = append(attrs,
+				style.FontSize(sz),
+				style.Underline(s.Underline),
+				style.TextColor(fg),
+			)
+			if emojiFont {
+				attrs = append(attrs, style.Font("Segoe UI Emoji"))
+			} else {
+				attrs = append(attrs, style.Italic(s.Italic))
+				if s.Bold {
+					attrs = append(attrs, style.FontWeight(650))
+				}
+			}
+			if hasBg {
+				attrs = append(attrs, style.Background(bgColor), style.Radius(max(2, sz*0.2)))
+			}
+			return style.Of(attrs...)
 		}
-		if s.Bg != "" {
-			attrs = append(attrs, style.Background(richBgColor(p, s.Bg)), style.Radius(max(2, sz*0.2)))
+		if parts := splitWindowsEmojiParts(text); len(parts) > 0 {
+			var plainStyle, emojiStyle style.Attr
+			var hasPlain, hasEmoji bool
+			for _, part := range parts {
+				if part.emojiFont {
+					if !hasEmoji {
+						emojiStyle = buildStyle(true)
+						hasEmoji = true
+					}
+					out = append(out, ui.Span{Text: part.text, Style: emojiStyle})
+				} else {
+					if !hasPlain {
+						plainStyle = buildStyle(false)
+						hasPlain = true
+					}
+					out = append(out, ui.Span{Text: part.text, Style: plainStyle})
+				}
+			}
+			continue
 		}
 		out = append(out, ui.Span{
-			Text:  s.Text,
-			Style: style.Of(attrs...),
+			Text:  text,
+			Style: buildStyle(false),
 		})
 	}
 	return out
+}
+
+func renderPlainRichText(p palette, text string, fontSize, lineHeight float32, selectable bool) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	txt := normalizeEmojiText(text)
+	if parts := splitWindowsEmojiParts(txt); len(parts) > 0 {
+		uiSpans := make([]ui.Span, 0, len(parts))
+		emojiStyle := style.Of(style.Font("Segoe UI Emoji"), style.FontSize(fontSize), style.TextColor(p.ink))
+		for _, part := range parts {
+			if part.emojiFont {
+				uiSpans = append(uiSpans, ui.Span{Text: part.text, Style: emojiStyle})
+			} else {
+				uiSpans = append(uiSpans, ui.Span{Text: part.text})
+			}
+		}
+		el := ui.Spans(uiSpans).
+			Style(style.Width(style.Fill), style.NoShrink(true), style.FontSize(fontSize), style.LineHeight(lineHeight), style.TextColor(p.ink))
+		if selectable {
+			el.Selectable()
+		}
+		return
+	}
+	el := ui.Text(txt).Style(style.Width(style.Fill), style.NoShrink(true), style.FontSize(fontSize), style.LineHeight(lineHeight), style.TextColor(p.ink))
+	if selectable {
+		el.Selectable()
+	}
 }
 
 func renderRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool) {
@@ -615,11 +801,5 @@ func renderRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, 
 	if txt == "" {
 		txt = blk.Text
 	}
-	if strings.TrimSpace(txt) == "" {
-		return
-	}
-	el := ui.Text(txt).Style(style.Width(style.Fill), style.NoShrink(true), style.FontSize(fontSize), style.LineHeight(lineHeight), style.TextColor(p.ink))
-	if selectable {
-		el.Selectable()
-	}
+	renderPlainRichText(p, txt, fontSize, lineHeight, selectable)
 }

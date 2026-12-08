@@ -1975,6 +1975,7 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 					sy := ui.Untrack(func() float32 { return scroll.Y() })
 					lx := clamp(ev.X+sx-hPad, 0, pw+aw)
 					ly := clamp(ev.Y+sy-pad, 0, ph)
+					a.pdf.lastZoomAt = time.Time{}
 					a.zoomPDFAt(float32(math.Exp(float64(-ev.DY)/300)), lx, ly, w, pad, bf, r, c.Now())
 					return true
 				}
@@ -2022,6 +2023,7 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 				}).OnScroll(func(ev ui.ScrollEvent) bool {
 					if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
 						w, _, r, bf, _, _, _, _ := geom()
+						a.pdf.lastZoomAt = time.Time{}
 						a.zoomPDFAt(float32(math.Exp(float64(-ev.DY)/300)), ev.X, ev.Y, w, pad, bf, r, c.Now())
 						return true
 					}
