@@ -61,6 +61,7 @@ func BenchmarkMindmap200Notes(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		app.panX = float32(i % 20)
+		app.notifyCanvas()
 		tt.Frame()
 	}
 }
@@ -75,6 +76,81 @@ func BenchmarkOutline200Notes(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		app.selected = app.tree.order[i%len(app.tree.order)]
+		app.notify()
+		tt.Frame()
+	}
+}
+
+func BenchmarkMindmap1000NotesPan(b *testing.B) {
+	app := newBenchWorkspace(b, 1000)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	baseX := app.panX
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		app.panX = baseX - float32(i%40)
+		app.notifyCanvas()
+		tt.Frame()
+	}
+}
+
+func BenchmarkMindmap1000NotesZoom(b *testing.B) {
+	app := newBenchWorkspace(b, 1000)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s := float32(0.55) + float32(i%12)*0.02
+		app.zoomAt(s, 640, 400)
+		app.cancelCameraAnim()
+		tt.Frame()
+	}
+}
+
+func BenchmarkMindmap1000NotesSelect(b *testing.B) {
+	app := newBenchWorkspace(b, 1000)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		id := app.tree.order[i%min(20, len(app.tree.order))]
+		app.setNoteAt(id, app.tree.trail(id), false)
+		app.notify()
+		tt.Frame()
+	}
+}
+
+func BenchmarkMindmap1000NotesOverview(b *testing.B) {
+	app := newBenchWorkspace(b, 1000)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	app.zoomAt(0.15, 640, 400)
+	app.cancelCameraAnim()
+	tt.Frame()
+	baseX := app.panX
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		app.panX = baseX - float32(i%40)
+		app.notifyCanvas()
+		tt.Frame()
+	}
+}
+
+func BenchmarkOutline1000NotesSelect(b *testing.B) {
+	app := newBenchWorkspace(b, 1000)
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.setAllExpanded(true)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		app.selected = app.tree.order[i%len(app.tree.order)]
+		app.notify()
 		tt.Frame()
 	}
 }

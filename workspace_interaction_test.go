@@ -3878,3 +3878,147 @@ func TestPDFDaemonRequestEncodesPageZero(t *testing.T) {
 		t.Fatalf("expected search request with nil Page to omit page field, got %s", searchRaw)
 	}
 }
+
+func TestLargeMindmapScaleAndReactiveInvariants(t *testing.T) {
+	const totalNotes = 1000
+	const branches = 20
+	roots := make([]string, 0, branches)
+	notes := make([]notebook.Note, 0, totalNotes)
+	perBranch := totalNotes / branches
+	idx := 0
+	for br := 0; br < branches && idx < totalNotes; br++ {
+		rootID := fmt.Sprintf("br-%d", br)
+		roots = append(roots, rootID)
+		idx++
+		var kids []string
+		for c := 1; c < perBranch && idx < totalNotes; c++ {
+			cid := fmt.Sprintf("card-%d", idx)
+			idx++
+			kids = append(kids, cid)
+			col := idx % 8
+			body := fmt.Sprintf("考点解析内容 %d\n补充要点 %d", idx, idx)
+			notes = append(notes, notebook.Note{
+				ID:    cid,
+				Title: fmt.Sprintf("卡片 %d", idx),
+				Body:  body,
+				Blocks: []notebook.ContentBlock{{
+					Text: body,
+					Spans: []notebook.TextSpan{
+						{Text: fmt.Sprintf("考点解析内容 %d", idx), FontSize: 18},
+						{Text: "\n"},
+						{Text: fmt.Sprintf("补充要点 %d", idx), Color: "#ff0000", Bold: true, FontSize: 18},
+					},
+				}},
+				Color: &col,
+			})
+		}
+		col := br % 8
+		notes = append(notes, notebook.Note{
+			ID:       rootID,
+			Title:    fmt.Sprintf("专题 %d", br),
+			Color:    &col,
+			Children: kids,
+		})
+	}
+
+	book := notebook.Book{
+		ID:    "large-mindmap",
+		Title: "一千张卡片压测笔记本",
+		Roots: roots,
+		Notes: notes,
+	}
+
+	for _, layout := range []string{notebook.LayoutCards, notebook.LayoutBoard} {
+		app := &workspace{store: notebook.NewStore(t.TempDir())}
+		app.settings.GraphLayout = layout
+		app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+		tester := ui.NewTester(app.view, 1280, 800)
+		sInit0 := tester.Stats()
+		tester.Frame()
+		sInit1 := tester.Stats()
+		initMade := sInit1.Made - sInit0.Made
+		// Viewport windowing must avoid mounting all 1000 cards (~15k+ nodes) on initial open.
+		if initMade > 4500 {
+			t.Fatalf("%s initial frame mounted too many nodes: made=%d", layout, initMade)
+		}
+
+		// Local pan keeps mounted widgets intact (0 Made, 0 Shaped).
+		sPan0 := tester.Stats()
+		app.panX -= 16
+		app.panY -= 12
+		app.notifyCanvas()
+		tester.Frame()
+		sPan1 := tester.Stats()
+		if made := sPan1.Made - sPan0.Made; made != 0 {
+			t.Fatalf("%s pan rebuilt widgets: made=%d", layout, made)
+		}
+		if shaped := sPan1.Shaped - sPan0.Shaped; shaped != 0 {
+			t.Fatalf("%s pan reshaped texts: shaped=%d", layout, shaped)
+		}
+
+		// Smooth zoom above LOD threshold keeps mounted cards intact via LivePose (0 Made, 0 Shaped).
+		sZoom0 := tester.Stats()
+		app.zoomAt(app.scale*0.88, 640, 400)
+		app.cancelCameraAnim()
+		tester.Frame()
+		sZoom1 := tester.Stats()
+		if made := sZoom1.Made - sZoom0.Made; made != 0 {
+			t.Fatalf("%s zoom rebuilt widgets: made=%d", layout, made)
+		}
+		if shaped := sZoom1.Shaped - sZoom0.Shaped; shaped > 1 {
+			t.Fatalf("%s zoom reshaped card texts (only zoom readout may reshape): shaped=%d", layout, shaped)
+		}
+
+		// Selection change updates only the 2 affected cards via Selector (0 Shaped, 0 card rebuilds).
+		nodes, _, _ := app.mapLayout()
+		target := nodes[min(2, len(nodes)-1)]
+		sSel0 := tester.Stats()
+		app.setNoteAt(target.id, app.tree.trail(target.id), false)
+		app.notify()
+		tester.Frame()
+		sSel1 := tester.Stats()
+		if made := sSel1.Made - sSel0.Made; made > 4 {
+			t.Fatalf("%s selection rebuilt unexpected widgets: made=%d", layout, made)
+		}
+		if shaped := sSel1.Shaped - sSel0.Shaped; shaped != 0 {
+			t.Fatalf("%s selection reshaped texts: shaped=%d", layout, shaped)
+		}
+
+		// Overview LOD (scale < 0.28) unmounts widget cards and still selects on click.
+		app.zoomAt(0.16, 640, 400)
+		app.cancelCameraAnim()
+		tester.Frame()
+		sOv0 := tester.Stats()
+		app.panX -= 10
+		app.notifyCanvas()
+		tester.Frame()
+		sOv1 := tester.Stats()
+		if made := sOv1.Made - sOv0.Made; made != 0 {
+			t.Fatalf("%s overview pan mounted widgets: made=%d", layout, made)
+		}
+
+		// Click on an overview node still selects it via canvasPointerInput.
+		clickNode := nodes[0]
+		sx := app.panX + (clickNode.x+clickNode.w/2)*app.scale
+		sy := app.panY + clickNode.y*app.scale
+		// Offset by desktop sidebar (240) + main surface padding + toolbar height (~48+8).
+		// Use mindmap-viewport bounds directly.
+		if vp, ok := tester.Find("无限画布"); ok {
+			tester.ClickAt(ui.Point{X: vp.X + sx, Y: vp.Y + sy})
+			if app.selected != clickNode.id {
+				t.Fatalf("%s overview click did not select %q, got %q", layout, clickNode.id, app.selected)
+			}
+		}
+
+		if u := tester.Untracked(); len(u) > 0 {
+			t.Fatalf("%s untracked reads: %v", layout, u)
+		}
+		if ow := tester.OwnedWrites(); len(ow) > 0 {
+			t.Fatalf("%s owned writes: %v", layout, ow)
+		}
+		if se := tester.StaticEffects(); len(se) > 0 {
+			t.Fatalf("%s static effects: %v", layout, se)
+		}
+	}
+}

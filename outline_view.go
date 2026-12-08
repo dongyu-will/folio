@@ -101,11 +101,59 @@ type outlineRowItem struct {
 	animate   bool
 }
 
+type outlineRowCache struct {
+	valid      bool
+	treeID     uint64
+	scope      string
+	expSig     uint64
+	query      string
+	filterSig  string
+	editing    bool
+	recite     bool
+	revSig     uint64
+	hasDocs    bool
+	emptySelID string
+	threshold  int
+	items      []outlineRowItem
+}
+
+func (a *workspace) revealedSignature() uint64 {
+	if !a.reciteMode {
+		return 0
+	}
+	return boolMapSignature(a.revealedNotes)
+}
+
 func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
-	raw := a.outlineItems()
-	animate := len(raw) <= animateThreshold
+	expSig := a.expandedSignature()
+	filterSig := a.filterSignature()
 	editing := a.editing()
 	hasDocs := len(a.tree.book.Documents) > 0
+	revSig := a.revealedSignature()
+	emptySelID := ""
+	if a.selected != "" {
+		if n, ok := a.tree.notes[a.selected]; ok && n.Title == "" && !hasNoteContent(n) && len(a.tree.kids[a.selected]) == 0 {
+			emptySelID = a.selected
+		}
+	}
+	oc := &a.outlineCache
+	if oc.valid &&
+		oc.treeID == a.tree.id &&
+		oc.scope == a.scope &&
+		oc.expSig == expSig &&
+		oc.query == a.query &&
+		oc.filterSig == filterSig &&
+		oc.editing == editing &&
+		oc.recite == a.reciteMode &&
+		oc.revSig == revSig &&
+		oc.hasDocs == hasDocs &&
+		oc.emptySelID == emptySelID &&
+		oc.threshold == animateThreshold {
+		return oc.items
+	}
+
+	raw := a.outlineItems()
+	animate := len(raw) <= animateThreshold
 	out := make([]outlineRowItem, 0, len(raw))
 	for _, it := range raw {
 		n := a.tree.notes[it.id]
@@ -148,6 +196,21 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 			hasDocs:   hasDocs,
 			animate:   animate,
 		})
+	}
+	*oc = outlineRowCache{
+		valid:      true,
+		treeID:     a.tree.id,
+		scope:      a.scope,
+		expSig:     expSig,
+		query:      a.query,
+		filterSig:  filterSig,
+		editing:    editing,
+		recite:     a.reciteMode,
+		revSig:     revSig,
+		hasDocs:    hasDocs,
+		emptySelID: emptySelID,
+		threshold:  animateThreshold,
+		items:      out,
 	}
 	return out
 }

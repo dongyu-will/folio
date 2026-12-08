@@ -18,6 +18,7 @@ import (
 	"github.com/dongyu-will/folio/internal/androidopen"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -78,6 +79,16 @@ type workspace struct {
 	revealedNotes                  map[string]bool
 	media                          mediaViewState
 	mediaDims                      map[string]image.Point
+	mediaDimsRev                   uint64
+	expandedRev                    uint64
+	layoutCache                    mindmapLayoutCache
+	measureCache                   map[cardMeasureKey]cardMeasure
+	measureCacheTreeID             uint64
+	measureCacheMediaRev           uint64
+	measureCacheHasDocs            bool
+	secTitleCache                  map[any]func(*ui.Painter, float32, float32, style.Color)
+	secTitleCacheGen               uint64
+	outlineCache                   outlineRowCache
 	cardMenuOpen                   bool
 
 	cachedQuery      string
@@ -251,7 +262,10 @@ func (st updateUIState) showsBanner() bool {
 	}
 }
 
+var nextTreeID atomic.Uint64
+
 type noteTree struct {
+	id     uint64
 	book   notebook.Book
 	root   string
 	notes  map[string]notebook.Note
@@ -263,6 +277,7 @@ type noteTree struct {
 
 func buildTree(book notebook.Book) noteTree {
 	tree := noteTree{
+		id:     nextTreeID.Add(1),
 		book:   book,
 		notes:  map[string]notebook.Note{},
 		kids:   map[string][]string{},
@@ -495,6 +510,41 @@ func noteCardText(n notebook.Note) string {
 
 // cleanCardBody normalizes line breaks so blank spacer lines never produce orphaned "..." lines on cards.
 func cleanCardBody(s string) string {
+	if s == "" {
+		return ""
+	}
+	if !strings.ContainsRune(s, '\r') {
+		clean := true
+		prevBlank := true
+		start := 0
+		for start <= len(s) {
+			end := strings.IndexByte(s[start:], '\n')
+			var ln string
+			if end < 0 {
+				ln = s[start:]
+				start = len(s) + 1
+			} else {
+				ln = s[start : start+end]
+				start += end + 1
+			}
+			if len(ln) > 0 && (ln[len(ln)-1] == ' ' || ln[len(ln)-1] == '\t') {
+				clean = false
+				break
+			}
+			if strings.TrimSpace(ln) == "" {
+				if prevBlank {
+					clean = false
+					break
+				}
+				prevBlank = true
+			} else {
+				prevBlank = false
+			}
+		}
+		if clean && !prevBlank {
+			return s
+		}
+	}
 	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
 	out := make([]string, 0, len(lines))
 	prevBlank := false
