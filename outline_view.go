@@ -453,7 +453,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 					}
 					useBlocks := n.BlocksCoverBody(bodyText)
 					if !useBlocks && bodyText != "" {
-						ui.Text(bodyText).Style(s.Width(s.Fill), s.FontSize(13.5), s.LineHeight(1.62), s.TextColor(p.ink)).Selectable()
+						renderPlainRichText(p, bodyText, 13.5, 1.62, true)
 					}
 					renderedBlocks := 0
 					addBlockDivider := func(bi int) {

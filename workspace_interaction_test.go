@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -4020,5 +4021,153 @@ func TestLargeMindmapScaleAndReactiveInvariants(t *testing.T) {
 		if se := tester.StaticEffects(); len(se) > 0 {
 			t.Fatalf("%s static effects: %v", layout, se)
 		}
+	}
+}
+
+func TestShiftWheelHorizontalPanAndScroll(t *testing.T) {
+	// 1. Mindmap canvas + card overlay: Shift + vertical wheel pans left/right.
+	store := notebook.NewStore(t.TempDir())
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:    "shift-wheel-book",
+		Title: "横向滚动测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{ID: "n1", Title: "中心节点", Body: "测试 Shift+滚轮横向平移"},
+		},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	vp, ok := tester.Find("无限画布")
+	if !ok {
+		t.Fatal("mindmap viewport missing")
+	}
+	vpPt := ui.Point{X: vp.X + vp.W*0.8, Y: vp.Y + vp.H*0.8}
+
+	panX0, panY0 := app.panX, app.panY
+	tester.Scroll(vpPt, 0, 120)
+	if app.panX != panX0 || math.Abs(float64(app.panY-(panY0-120))) > 0.5 {
+		t.Fatalf("plain wheel should pan vertically: before=(%g,%g) after=(%g,%g)", panX0, panY0, app.panX, app.panY)
+	}
+
+	tester.HoldModifiers(ui.Shift)
+	panX1, panY1 := app.panX, app.panY
+	tester.Scroll(vpPt, 0, 120)
+	if math.Abs(float64(app.panX-(panX1-120))) > 0.5 || app.panY != panY1 {
+		t.Fatalf("Shift+wheel down should pan horizontally left (viewport right): before=(%g,%g) after=(%g,%g)", panX1, panY1, app.panX, app.panY)
+	}
+
+	panX2, panY2 := app.panX, app.panY
+	tester.Scroll(vpPt, 0, -90)
+	if math.Abs(float64(app.panX-(panX2+90))) > 0.5 || app.panY != panY2 {
+		t.Fatalf("Shift+wheel up should pan horizontally right (viewport left): before=(%g,%g) after=(%g,%g)", panX2, panY2, app.panX, app.panY)
+	}
+
+	// Preserve genuine horizontal scroll deltas even when Shift is held.
+	panX3, panY3 := app.panX, app.panY
+	tester.Scroll(vpPt, 45, 0)
+	if math.Abs(float64(app.panX-(panX3-45))) > 0.5 || app.panY != panY3 {
+		t.Fatalf("Shift+horizontal wheel should preserve DX: before=(%g,%g) after=(%g,%g)", panX3, panY3, app.panX, app.panY)
+	}
+
+	// Scrolling over a card must also pan horizontally via attachCardOverlayHandlers.
+	nodes, _, _ := app.mapLayout()
+	if len(nodes) == 0 {
+		t.Fatal("expected mindmap nodes")
+	}
+	cardPt := ui.Point{
+		X: vp.X + app.panX + (nodes[0].x+nodes[0].w/2)*app.scale,
+		Y: vp.Y + app.panY + nodes[0].y*app.scale,
+	}
+	panX4, panY4 := app.panX, app.panY
+	tester.Scroll(cardPt, 0, 80)
+	if math.Abs(float64(app.panX-(panX4-80))) > 0.5 || app.panY != panY4 {
+		t.Fatalf("Shift+wheel over card should pan horizontally: before=(%g,%g) after=(%g,%g)", panX4, panY4, app.panX, app.panY)
+	}
+
+	// Ctrl+wheel still zooms rather than panning, and keeps cursor world point anchored over a panned/scaled card.
+	app.panX, app.panY, app.scale = 180, 260, 0.75
+	app.cancelCameraAnim()
+	app.notifyCanvas()
+	tester.Frame()
+	cardCenter := ui.Point{
+		X: vp.X + app.panX + (nodes[0].x+nodes[0].w/2)*app.scale,
+		Y: vp.Y + app.panY + nodes[0].y*app.scale,
+	}
+	worldBeforeX := (cardCenter.X - vp.X - app.panX) / app.scale
+	worldBeforeY := (cardCenter.Y - vp.Y - app.panY) / app.scale
+	tester.HoldModifiers(ui.Ctrl)
+	scaleBefore := app.scale
+	tester.Scroll(cardCenter, 0, -120)
+	if app.scale <= scaleBefore {
+		t.Fatalf("Ctrl+wheel up should zoom in: before=%g after=%g", scaleBefore, app.scale)
+	}
+	worldAfterX := (cardCenter.X - vp.X - app.panX) / app.scale
+	worldAfterY := (cardCenter.Y - vp.Y - app.panY) / app.scale
+	if math.Abs(float64(worldAfterX-worldBeforeX)) > 0.5 || math.Abs(float64(worldAfterY-worldBeforeY)) > 0.5 {
+		t.Fatalf("Ctrl+wheel over card shifted zoom anchor (overlaid scroll): before=(%g,%g) after=(%g,%g)",
+			worldBeforeX, worldBeforeY, worldAfterX, worldAfterY)
+	}
+	tester.HoldModifiers(0)
+
+	// 2. Zoomed PDF ScrollView: Shift + vertical wheel scrolls horizontally.
+	tmpPDF := filepath.Join(t.TempDir(), "horizontal.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+		t.Fatalf("write sample pdf: %v", err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatalf("import sample pdf: %v", err)
+	}
+	app.setLibrary(res.Library, res.BookID)
+	docID := app.tree.book.Documents[0].ID
+	app.setPDFPage(0)
+	pageImg := image.NewRGBA(image.Rect(0, 0, 450, 600))
+	draw.Draw(pageImg, pageImg.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, draw.Src)
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docID, 0}: {light: bmp, night: bmp, raster: pageImg, count: 1},
+	}
+	app.setMode(pdfMode)
+	app.pdf.zoom = 3.0
+	app.notifyPDF()
+	tester.Frame()
+
+	sheet, ok := tester.Find("PDF 原页与留白")
+	if !ok {
+		t.Fatal("PDF page sheet missing")
+	}
+	scrollX0 := app.pdf.scroll.X()
+	scrollY0 := app.pdf.scroll.Y()
+	tester.HoldModifiers(ui.Shift)
+	tester.Scroll(ui.Point{X: sheet.X + 120, Y: sheet.Y + 120}, 0, 140)
+	tester.HoldModifiers(0)
+	if app.pdf.scroll.X() <= scrollX0 || app.pdf.scroll.Y() != scrollY0 {
+		t.Fatalf("Shift+wheel on zoomed PDF should scroll horizontally: before=(%g,%g) after=(%g,%g) maxX=%g",
+			scrollX0, scrollY0, app.pdf.scroll.X(), app.pdf.scroll.Y(), app.pdf.scroll.MaxX())
+	}
+}
+
+func TestEmojiKeycapNormalizationAndSpans(t *testing.T) {
+	if got := normalizeEmojiText("1\u20e3知识性认识\n2\u20e3评价\n\u26a0提示\n\u2733要点"); got != "1\ufe0f\u20e3知识性认识\n2\ufe0f\u20e3评价\n\u26a0\ufe0f提示\n\u2733\ufe0f要点" {
+		t.Fatalf("unexpected normalized emoji text: %q", got)
+	}
+	// Already normalized or ordinary digits/checks must remain unchanged.
+	unchanged := "1\ufe0f\u20e3第123章 ✓ ①②③"
+	if got := normalizeEmojiText(unchanged); got != unchanged {
+		t.Fatalf("expected unchanged text %q, got %q", unchanged, got)
+	}
+	// Rich span text builds cleanly and splits keycap sequences cleanly on Windows.
+	spans := buildUISpans(dark, []notebook.TextSpan{
+		{Text: "1\u20e3", Bold: true},
+		{Text: "知识性认识", Bold: true, Color: "#ff0000"},
+	}, 12.2)
+	if len(spans) < 2 {
+		t.Fatalf("expected at least 2 UI spans, got %d", len(spans))
+	}
+	if spans[0].Text != "1\ufe0f\u20e3" {
+		t.Fatalf("expected first UI span to normalize keycap to 1\\ufe0f\\u20e3, got %q", spans[0].Text)
 	}
 }

@@ -1609,7 +1609,7 @@ func (a *workspace) noteContent(p palette, n notebook.Note, width float32) {
 
 func copyText(p palette, text string) {
 	if text != "" {
-		ui.Text(text).Style(s.Width(s.Fill), s.NoShrink(true), s.FontSize(14.5), s.LineHeight(1.68), s.TextColor(p.ink)).Selectable()
+		renderPlainRichText(p, text, 14.5, 1.68, true)
 	}
 }
 

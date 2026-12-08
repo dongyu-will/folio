@@ -2328,17 +2328,21 @@ func (a *workspace) canvasScrollInput(ev ui.ScrollEvent, sx, sy float32) bool {
 	if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
 		a.zoomAt(scale*float32(math.Exp(float64(-ev.DY)/260)), sx, sy)
 	} else {
-		a.panX -= ev.DX
-		a.panY -= ev.DY
+		dx, dy := ev.DX, ev.DY
+		if ev.Mods&ui.Shift != 0 && dx == 0 {
+			dx, dy = dy, 0
+		}
+		a.panX -= dx
+		a.panY -= dy
 	}
 	a.cancelCameraAnim()
 	a.notifyCanvas()
 	return true
 }
 
-// attachCardOverlayHandlers handles scroll/pinch zoom, stylus ink, and optional mouse drag-pan
-// on interactive buttons inside the mindmap viewport so ButtonBase clicks work reliably
-// without breaking trackpad scrolling, pinching, or pen drawing over cards.
+// attachCardOverlayHandlers handles stylus ink and optional mouse drag-pan on interactive
+// buttons inside the mindmap viewport so ButtonBase clicks work reliably without breaking
+// dragging or pen drawing over cards (wheel scroll and pinch bubble directly to viewport).
 func (a *workspace) attachCardOverlayHandlers(el, vpEl ui.Element, allowPan bool) {
 	c := ui.Current()
 	toViewport := func(lx, ly float32) (float32, float32) {
@@ -2349,17 +2353,7 @@ func (a *workspace) attachCardOverlayHandlers(el, vpEl ui.Element, allowPan bool
 		}
 		return wx, wy
 	}
-	el.OnPinch(func(ev ui.Pinch) {
-		if a.editing() || a.scale <= 0 || ev.Scale <= 0 {
-			return
-		}
-		sx, sy := toViewport(ev.X, ev.Y)
-		a.pinchZoomCanvas(ev.Scale, sx, sy, c.Now())
-		a.notifyCanvas()
-	}).OnScroll(func(ev ui.ScrollEvent) bool {
-		sx, sy := toViewport(ev.X, ev.Y)
-		return a.canvasScrollInput(ev, sx, sy)
-	}).OnPointer(func(ev ui.PointerEvent) {
+	el.OnPointer(func(ev ui.PointerEvent) {
 		if a.editing() || a.scale <= 0 {
 			return
 		}
