@@ -161,6 +161,12 @@ func (a *workspace) releaseMemoryCaches() {
 	a.pdf.foreground, a.pdf.background, a.pdf.nightWork = nil, nil, false
 	a.pdf.prefetchAt = time.Time{}
 	a.drawing.pdf, a.drawing.canvas = inkLayers{}, inkLayers{}
+	a.layoutCache = mindmapLayoutCache{gen: a.layoutCache.gen}
+	a.measureCache = nil
+	a.measureCacheTreeID = 0
+	a.secTitleCache = nil
+	a.secTitleCacheGen = 0
+	a.outlineCache = outlineRowCache{}
 	a.clearMediaCache()
 }
 

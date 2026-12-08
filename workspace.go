@@ -81,13 +81,12 @@ type workspace struct {
 	media                          mediaViewState
 	mediaDims                      map[string]image.Point
 	mediaDimsRev                   uint64
-	expandedRev                    uint64
 	layoutCache                    mindmapLayoutCache
 	measureCache                   map[cardMeasureKey]cardMeasure
 	measureCacheTreeID             uint64
 	measureCacheMediaRev           uint64
 	measureCacheHasDocs            bool
-	secTitleCache                  map[any]func(*ui.Painter, float32, float32, style.Color)
+	secTitleCache                  map[secTitleKey]func(*ui.Painter, float32, float32, style.Color)
 	secTitleCacheGen               uint64
 	outlineCache                   outlineRowCache
 	cardMenuOpen                   bool

@@ -50,6 +50,12 @@ type cardMeasureKey struct {
 	noHeader   bool
 }
 
+type secTitleKey struct {
+	secID     string
+	fsTenths  int
+	maxTenths int
+}
+
 type mindmapLayoutCache struct {
 	valid        bool
 	gen          uint64
@@ -1469,6 +1475,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 		world          ui.Rect
 		layoutMode     string
 		layoutGen      uint64
+		trailSig       string
 		picked         int
 		scale          float32
 		x, y           float32
@@ -1654,6 +1661,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 			world:          world,
 			layoutMode:     layoutMode,
 			layoutGen:      a.layoutCache.gen,
+			trailSig:       a.layoutCache.trailSig,
 			picked:         picked,
 			scale:          scale,
 			x:              x,
@@ -1752,6 +1760,19 @@ func (a *workspace) graph(p palette, width, height float32) {
 				a.trackUI()
 				recompute()
 				return st.scale >= .45
+			})
+			touchScaleInvMemo := ui.NewMemo(func() float32 {
+				if !a.touchUI() {
+					return 1
+				}
+				a.trackCanvas()
+				a.trackUI()
+				recompute()
+				sc := max(st.scale, 0.45)
+				if sc >= 1 {
+					return 1
+				}
+				return 1 / sc
 			})
 
 			activeTrailKeyMemo := ui.NewMemo(func() string {
@@ -1968,15 +1989,15 @@ func (a *workspace) graph(p palette, width, height float32) {
 						})
 						if secID != "" && secID != a.tree.root {
 							ui.Show(showSecToggleMemo, func() {
-								secToggleH := float32(20)
-								secToggleMinW := float32(34)
+								secToggleHAttr := style.Height(float32(20))
+								secToggleMinWAttr := style.MinWidth(float32(34))
 								if a.touchUI() {
-									secToggleH = 24
-									secToggleMinW = 40
+									secToggleHAttr = style.Height(func() style.Length { return style.Px(24 * touchScaleInvMemo.Get()) })
+									secToggleMinWAttr = style.MinWidth(func() style.Length { return style.Px(40 * touchScaleInvMemo.Get()) })
 								}
 								secExpanded := a.expanded == nil || a.expanded[secID]
 								toggle := ui.ButtonBase().Key("sec-toggle-"+secID).Style(
-									style.Height(secToggleH), style.MinWidth(secToggleMinW),
+									secToggleHAttr, secToggleMinWAttr,
 									style.Padding(0, 7, 0, 7), style.Gap(2.5),
 									style.Radius(99), style.Align(style.Center), style.Justify(style.Center),
 									style.Background(p.elevated.Alpha(.88)),
@@ -2021,7 +2042,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 					box := ui.Rect{X: node.x, Y: node.y - node.h/2, W: node.w, H: node.h}
 					a.richGraphNode(p, it.key, node, box,
 						func() bool { return isNodeSelected.Is(trailKey) },
-						editingMemo, showFoldMemo, showPageMemo, vpEl,
+						editingMemo, showFoldMemo, showPageMemo, touchScaleInvMemo, vpEl,
 						func() { a.selectGraphNode(nodeID, nodePath) },
 					)
 				})
@@ -2113,8 +2134,8 @@ func (a *workspace) graph(p palette, width, height float32) {
 				})
 			}
 		})
-		a.minimap(p, width, height, func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32) {
-			return st.nodes, st.sections, st.world, st.layoutGen, st.x, st.y, st.scale
+		a.minimap(p, width, height, func() ([]mapNode, []boardSection, ui.Rect, uint64, string, float32, float32, float32) {
+			return st.nodes, st.sections, st.world, st.layoutGen, st.trailSig, st.x, st.y, st.scale
 		})
 	})
 }
@@ -2184,11 +2205,6 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 }
 
 func (a *workspace) drawBoardSections(paint *ui.Painter, rect ui.Rect, p palette, sections []boardSection, selectedID string, layoutGen uint64, ox, oy, scale float32) {
-	type secTitleKey struct {
-		secID     string
-		fsTenths  int
-		maxTenths int
-	}
 	// Cache shaped section titles across pan frames in overview zoom.
 	if a.secTitleCacheGen != layoutGen {
 		a.secTitleCache = nil
@@ -2267,7 +2283,7 @@ func (a *workspace) drawBoardSections(paint *ui.Painter, rect ui.Rect, p palette
 			maxW := max(0, box.W-24*scale)
 			key := secTitleKey{secID: sec.id, fsTenths: int(fs*10 + 0.5), maxTenths: int(maxW*2 + 0.5)}
 			if a.secTitleCache == nil {
-				a.secTitleCache = make(map[any]func(*ui.Painter, float32, float32, style.Color), 64)
+				a.secTitleCache = make(map[secTitleKey]func(*ui.Painter, float32, float32, style.Color), 64)
 			}
 			drawFn, ok := a.secTitleCache[key]
 			if !ok {
@@ -2753,6 +2769,7 @@ func (a *workspace) richGraphNode(
 	editingMemo *ui.Memo[bool],
 	showFoldMemo *ui.Memo[bool],
 	showPageMemo *ui.Memo[bool],
+	touchScaleInvMemo *ui.Memo[float32],
 	vpEl ui.Element,
 	click func(),
 ) {
@@ -2808,8 +2825,11 @@ func (a *workspace) richGraphNode(
 	if node.isFrameHead {
 		radius = 8
 	}
-	card := ui.Box().Key(key).Style(
-		style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+	ignoreCardInput := func() bool {
+		a.trackInk()
+		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
+	}
+	cardStyle := style.Of(
 		style.Radius(radius), style.Overflow(style.Clip),
 		style.BorderWidth(borderW),
 		style.Dynamic(func() style.Attr {
@@ -2819,12 +2839,23 @@ func (a *workspace) richGraphNode(
 			return idleAttr
 		}),
 		trColorMicro,
-	).IgnoreInput(func() bool {
-		a.trackInk()
-		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
-	})
+	)
 
-	card.Children(func() {
+	var host, card ui.Element
+	unclippedTouchFold := canFold && a.touchUI()
+	if unclippedTouchFold {
+		host = ui.Box().Key(key).Style(
+			style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+		).IgnoreInput(ignoreCardInput)
+	} else {
+		card = ui.Box().Key(key).Style(
+			style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+			cardStyle,
+		).IgnoreInput(ignoreCardInput)
+		host = card
+	}
+
+	buildCardContent := func() {
 		btn := ui.ButtonBase().Key("card-body").Style(style.Width(style.Fill), style.Height(style.Fill), style.Direction(style.Vertical), style.Align(style.Stretch)).
 			Label(title).Disabled(editingMemo).FocusRingColor(p.accent).
 			OnClick(func() {
@@ -2860,14 +2891,14 @@ func (a *workspace) richGraphNode(
 					badgeBorder = p.tintBorder
 					badgeFg = p.accent
 				}
-				badgeH := float32(17)
-				badgePadX := float32(5.5)
+				badgeHAttr := style.Height(float32(17))
+				badgePadAttr := style.Padding(0, float32(5.5), 0, float32(5.5))
 				if a.touchUI() {
-					badgeH = 22
-					badgePadX = 7
+					badgeHAttr = style.Height(func() style.Length { return style.Px(22 * touchScaleInvMemo.Get()) })
+					badgePadAttr = style.Padding(func() style.Edges { return style.Pad(0, 7*touchScaleInvMemo.Get()) })
 				}
 				pb := ui.ButtonBase().Key("page-badge").Style(
-					style.Height(badgeH), style.Padding(0, badgePadX, 0, badgePadX), style.Radius(99),
+					badgeHAttr, badgePadAttr, style.Radius(99),
 					style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
 					style.Background(badgeBg), style.BorderWidth(1), style.BorderColor(badgeBorder),
 					style.Hover(style.Background(p.hover)),
@@ -3025,52 +3056,71 @@ func (a *workspace) richGraphNode(
 				})
 			}, renderFullBody)
 		})
+	}
 
-		// MarginNote branch expand/collapse toggle pill.
-		if canFold {
-			ui.Show(showFoldMemo, func() {
-				toggleBg := p.tint
-				toggleBorder := p.accent.Alpha(.55)
-				toggleFg := p.accent
-				labelTxt := fmt.Sprintf("+%d", count)
-				if node.expanded {
-					toggleBg = p.elevated.Alpha(.92)
-					toggleBorder = ct.border
-					toggleFg = p.secondary
-					labelTxt = fmt.Sprint(count)
-				}
-				pillH := float32(20)
-				pillPadX := float32(6)
-				if a.touchUI() {
-					pillH = 24
-					pillPadX = 7.5
-				}
-				topOffset := float32(7)
-				if node.isHeading {
-					topOffset = max(2, (box.H-pillH)/2)
-				}
-				toggle := ui.ButtonBase().Key("toggle-"+node.id).Style(
-					style.Position(style.Absolute), style.Right(7), style.Top(topOffset), style.ZIndex(3),
-					style.Height(pillH), style.Padding(0, pillPadX, 0, pillPadX), style.Gap(2.5),
-					style.Radius(99), style.Align(style.Center), style.Justify(style.Center),
-					style.Background(toggleBg), style.BorderWidth(1), style.BorderColor(toggleBorder),
-					style.Hover(style.Background(p.hover)),
-					pressPoseAttr(false),
-				).Label("展开或折叠" + title).Disabled(editingMemo).
-					OnClick(func() { a.toggleBranch(node.id) })
-				a.attachCardOverlayHandlers(toggle, vpEl, false)
-				toggle.Children(func() {
-					ui.Icon(icChevronRight).Style(
-						style.Width(10), style.Height(10),
-						style.TextColor(toggleFg), style.NoShrink(true),
-						chevronPoseAttr(func() bool { return node.expanded }),
-					)
-					ui.Text(labelTxt).Style(style.FontSize(10), style.FontWeight(650), style.FontFeatures("tnum"), style.TextColor(toggleFg), style.SingleLine(true)).
-						ContentTransition(ctNumeric(!node.expanded))
-				})
-			})
+	renderFoldToggle := func() {
+		if !canFold {
+			return
 		}
-	})
+		ui.Show(showFoldMemo, func() {
+			toggleBg := p.tint
+			toggleBorder := p.accent.Alpha(.55)
+			toggleFg := p.accent
+			labelTxt := fmt.Sprintf("+%d", count)
+			if node.expanded {
+				toggleBg = p.elevated.Alpha(.92)
+				toggleBorder = ct.border
+				toggleFg = p.secondary
+				labelTxt = fmt.Sprint(count)
+			}
+			pillHAttr := style.Height(float32(20))
+			pillPadAttr := style.Padding(0, float32(6), 0, float32(6))
+			topOffset := float32(7)
+			if node.isHeading {
+				topOffset = max(2, (box.H-20)/2)
+			}
+			pillTopAttr := style.Top(topOffset)
+			if a.touchUI() {
+				pillHAttr = style.Height(func() style.Length { return style.Px(24 * touchScaleInvMemo.Get()) })
+				pillPadAttr = style.Padding(func() style.Edges { return style.Pad(0, 7.5*touchScaleInvMemo.Get()) })
+				if node.isHeading {
+					pillTopAttr = style.Top(func() style.Length { return style.Px((box.H - 24*touchScaleInvMemo.Get()) / 2) })
+				}
+			}
+			toggle := ui.ButtonBase().Key("toggle-"+node.id).Style(
+				style.Position(style.Absolute), style.Right(7), pillTopAttr, style.ZIndex(3),
+				pillHAttr, pillPadAttr, style.Gap(2.5),
+				style.Radius(99), style.Align(style.Center), style.Justify(style.Center),
+				style.Background(toggleBg), style.BorderWidth(1), style.BorderColor(toggleBorder),
+				style.Hover(style.Background(p.hover)),
+				pressPoseAttr(false),
+			).Label("展开或折叠" + title).Disabled(editingMemo).
+				OnClick(func() { a.toggleBranch(node.id) })
+			a.attachCardOverlayHandlers(toggle, vpEl, false)
+			toggle.Children(func() {
+				ui.Icon(icChevronRight).Style(
+					style.Width(10), style.Height(10),
+					style.TextColor(toggleFg), style.NoShrink(true),
+					chevronPoseAttr(func() bool { return node.expanded }),
+				)
+				ui.Text(labelTxt).Style(style.FontSize(10), style.FontWeight(650), style.FontFeatures("tnum"), style.TextColor(toggleFg), style.SingleLine(true)).
+					ContentTransition(ctNumeric(!node.expanded))
+			})
+		})
+	}
+
+	if unclippedTouchFold {
+		host.Children(func() {
+			card = ui.Box().Key(key+"-clip").Style(style.Width(style.Fill), style.Height(style.Fill), cardStyle)
+			card.Children(buildCardContent)
+			renderFoldToggle()
+		})
+	} else {
+		card.Children(func() {
+			buildCardContent()
+			renderFoldToggle()
+		})
+	}
 }
 
 func (a *workspace) withInkBounds(world ui.Rect) ui.Rect {
@@ -3127,13 +3177,13 @@ func fillRGBARect(dst *image.RGBA, x0, y0, x1, y1 int, col style.Color) {
 	}
 }
 
-func (a *workspace) minimap(p palette, width, height float32, getState func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32)) {
+func (a *workspace) minimap(p palette, width, height float32, getState func() ([]mapNode, []boardSection, ui.Rect, uint64, string, float32, float32, float32)) {
 	miniW, miniH, inset := float32(126), float32(82), float32(9)
 	if width < 700 {
 		miniW, miniH, inset = 104, 66, 7
 	}
-	computeGeom := func() (nodes []mapNode, sections []boardSection, extent, cam ui.Rect, layoutGen uint64, camX, camY, camScale, k, x0, y0 float32) {
-		nodes, sections, extent, layoutGen, camX, camY, camScale = getState()
+	computeGeom := func() (nodes []mapNode, sections []boardSection, extent, cam ui.Rect, layoutGen uint64, trailSig string, camX, camY, camScale, k, x0, y0 float32) {
+		nodes, sections, extent, layoutGen, trailSig, camX, camY, camScale = getState()
 		if camScale <= 0 {
 			camScale = 1
 		}
@@ -3145,7 +3195,7 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 		return
 	}
 	center := func(x, y float32) {
-		_, _, extent, _, _, _, _, _, k, x0, y0 := computeGeom()
+		_, _, extent, _, _, _, _, _, _, k, x0, y0 := computeGeom()
 		if k <= 0 {
 			return
 		}
@@ -3158,7 +3208,8 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 	type miniCacheKey struct {
 		layoutGen uint64
 		dark      bool
-		selected  string
+		trailSig  string
+		inkRev    uint64
 		inkCount  int
 		extent    ui.Rect
 		miniW     float32
@@ -3175,7 +3226,7 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 		if (width < 520 && a.drawing.dockOpen) || (width < 380 && a.mode == splitMode) {
 			return false
 		}
-		_, _, world, _, _, _, camScale := getState()
+		_, _, world, _, _, _, _, camScale := getState()
 		if camScale <= 0 {
 			camScale = 1
 		}
@@ -3228,13 +3279,14 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 		})
 
 		button.Draw(func(paint *ui.Painter, rect ui.Rect) {
-			nodes, sections, extent, cam, layoutGen, _, _, _, k, x0, y0 := computeGeom()
+			nodes, sections, extent, cam, layoutGen, trailSig, _, _, _, k, x0, y0 := computeGeom()
 			ink := &a.drawing.canvas.bounds
 			dpi := max(float32(1), paint.Scale())
 			key := miniCacheKey{
 				layoutGen: layoutGen,
 				dark:      p.dark,
-				selected:  a.selected,
+				trailSig:  trailSig,
+				inkRev:    ink.revision,
 				inkCount:  len(ink.boxes),
 				extent:    extent,
 				miniW:     miniW,

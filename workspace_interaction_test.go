@@ -4171,3 +4171,182 @@ func TestEmojiKeycapNormalizationAndSpans(t *testing.T) {
 		t.Fatalf("expected first UI span to normalize keycap to 1\\ufe0f\\u20e3, got %q", spans[0].Text)
 	}
 }
+
+func TestTouchZoomHitTargetsAndMinimapInvalidation(t *testing.T) {
+	// 1. Touch-UI zoomed out under LivePose must preserve minimum screen hit target sizes
+	// and never clip the enlarged fold button on compact single-line heading cards.
+	page3 := int64(3)
+	touchApp := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	touchBook := notebook.Book{
+		ID:    "touch-zoom",
+		Title: "触控缩放热区",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "总览", Children: []string{"branch"}},
+			{ID: "branch", Title: "分支节点", Page: &page3, Children: []string{"leaf"}},
+			{ID: "leaf", Title: "子卡片", Body: "叶子"},
+		},
+	}
+	touchApp.setLibrary(notebook.Library{Books: []notebook.Book{touchBook}}, touchBook.ID)
+	touchApp.setAllExpanded(true)
+	touchApp.setNote("root")
+	tt := ui.NewTester(touchApp.view, 1280, 800)
+	tt.Frame()
+
+	// At scale=0.48, 24px target expands to 50 world units (> 44px heading card height).
+	touchApp.zoomAt(0.48, 640, 400)
+	touchApp.cancelCameraAnim()
+	touchApp.notifyCanvas()
+	tt.Frame()
+
+	foldRect, ok := tt.Find("展开或折叠分支节点")
+	if !ok {
+		t.Fatalf("expected branch fold toggle to be visible at scale=0.48; texts=%v", tt.Texts())
+	}
+	if foldRect.H < 23.0 {
+		t.Fatalf("expected touch fold toggle screen height >= 23px at scale=0.48, got %.2f", foldRect.H)
+	}
+	// Clicking near the bottom and top edges of the enlarged toggle must toggle the branch (unclipped).
+	wasExpanded := touchApp.expanded["branch"]
+	tt.ClickAt(ui.Point{X: foldRect.X + foldRect.W/2, Y: foldRect.Y + foldRect.H - 2})
+	if touchApp.expanded["branch"] == wasExpanded {
+		t.Fatalf("expected bottom edge tap on enlarged touch fold toggle to toggle branch (expanded=%v)", touchApp.expanded["branch"])
+	}
+	tt.ClickAt(ui.Point{X: foldRect.X + foldRect.W/2, Y: foldRect.Y + 2})
+	if touchApp.expanded["branch"] != wasExpanded {
+		t.Fatalf("expected top edge tap on enlarged touch fold toggle to re-expand branch (expanded=%v)", touchApp.expanded["branch"])
+	}
+
+	// At scale=0.50, page badge is shown with >= 21px touch height.
+	touchApp.zoomAt(0.50, 640, 400)
+	touchApp.cancelCameraAnim()
+	touchApp.notifyCanvas()
+	tt.Frame()
+	pageRect, ok := tt.Find("P.3")
+	if !ok {
+		t.Fatalf("expected page badge P.3 to be visible at scale=0.50; texts=%v", tt.Texts())
+	}
+	if pageRect.H < 21.0 {
+		t.Fatalf("expected touch page badge screen height >= 21px at scale=0.50, got %.2f", pageRect.H)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("touch zoom untracked reads: %v", u)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("touch zoom owned writes: %v", ow)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("touch zoom static effects: %v", se)
+	}
+
+	// 2. Minimap rendered bitmap updates on shared-DAG trail switches and committed ink edits,
+	// while avoiding unnecessary cache invalidation during in-flight pen strokes.
+	dagApp := &workspace{store: notebook.NewStore(t.TempDir())}
+	dagBook := notebook.Book{
+		ID:    "dag-minimap",
+		Title: "共享路径与笔迹缩略图",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "根", Children: []string{"b1", "b2"}},
+			{ID: "b1", Title: "分支一", Children: []string{"shared"}},
+			{ID: "b2", Title: "分支二", Children: []string{"shared"}},
+			{ID: "shared", Title: "共享卡片", Body: "位于两条路径下"},
+		},
+	}
+	dagApp.setLibrary(notebook.Library{Books: []notebook.Book{dagBook}}, dagBook.ID)
+	dagApp.setAllExpanded(true)
+	dagTester := ui.NewTester(dagApp.view, 1280, 800)
+	dagTester.Frame()
+
+	dagApp.zoomAt(2.6, 640, 400)
+	dagApp.cancelCameraAnim()
+	dagApp.notifyCanvas()
+	dagTester.Frame()
+
+	miniRect, ok := dagTester.Find("导航缩略图")
+	if !ok {
+		t.Fatalf("expected minimap to be visible when zoomed to 2.6x; texts=%v", dagTester.Texts())
+	}
+	cropRGBA := func(img *image.RGBA, r ui.Rect) []byte {
+		b := img.Bounds()
+		x0 := max(b.Min.X, int(math.Floor(float64(r.X)))+1)
+		y0 := max(b.Min.Y, int(math.Floor(float64(r.Y)))+1)
+		x1 := min(b.Max.X, int(math.Ceil(float64(r.X+r.W)))-1)
+		y1 := min(b.Max.Y, int(math.Ceil(float64(r.Y+r.H)))-1)
+		var out []byte
+		for y := y0; y < y1; y++ {
+			off := img.PixOffset(x0, y)
+			out = append(out, img.Pix[off:off+(x1-x0)*4]...)
+		}
+		return out
+	}
+
+	// Switch between two trails pointing to the same selected note ID ("shared").
+	dagApp.selectGraphNode("shared", []string{"root", "b1", "shared"})
+	dagTester.Frame()
+	pxTrail1 := cropRGBA(dagTester.Image(), miniRect)
+
+	dagApp.selectGraphNode("shared", []string{"root", "b2", "shared"})
+	dagTester.Frame()
+	pxTrail2 := cropRGBA(dagTester.Image(), miniRect)
+	if bytes.Equal(pxTrail1, pxTrail2) {
+		t.Fatal("expected minimap rendered pixels to update when switching shared-DAG trail with same selected ID")
+	}
+
+	// In-flight pen drawing must not invalidate committed strokeBoundsCache revision;
+	// releasing commits the stroke and updates the minimap bitmap.
+	vp, ok := dagTester.Find("无限画布")
+	if !ok {
+		t.Fatal("mindmap viewport missing")
+	}
+	dagApp.drawing.tool = penTool
+	dagApp.notifyInk()
+	dagTester.Frame()
+	inkRev0 := dagApp.drawing.canvas.bounds.revision
+
+	pStart := ui.Point{X: vp.X + 40, Y: vp.Y + 40}
+	pEnd := ui.Point{X: vp.X + 180, Y: vp.Y + 120}
+	dagTester.PressButton(pStart, 0, 1)
+	dagTester.MoveTo(pEnd)
+	dagTester.Frame()
+	if dagApp.drawing.canvas.bounds.revision != inkRev0 {
+		t.Fatalf("in-flight stroke should not bump committed strokeBoundsCache revision: before=%d after=%d",
+			inkRev0, dagApp.drawing.canvas.bounds.revision)
+	}
+	dagTester.ReleaseButton(pEnd, 0)
+	dagTester.Frame()
+	inkRev1 := dagApp.drawing.canvas.bounds.revision
+	if inkRev1 <= inkRev0 {
+		t.Fatalf("expected committed stroke to advance strokeBoundsCache revision: before=%d after=%d", inkRev0, inkRev1)
+	}
+	pxInk1 := cropRGBA(dagTester.Image(), miniRect)
+	if bytes.Equal(pxTrail2, pxInk1) {
+		t.Fatal("expected minimap rendered pixels to update after committing a canvas stroke")
+	}
+
+	// Replacing committed ink via commitStrokes (same stroke count = 1, moved/resized bounds) updates minimap pixels.
+	dagApp.commitStrokes("", []notebook.Stroke{
+		{Color: "#0a66ff", Width: 2, Points: []notebook.InkPoint{{X: -120, Y: -80}, {X: 380, Y: 280}}},
+	})
+	dagApp.notifyInk()
+	dagTester.Frame()
+	inkRev2 := dagApp.drawing.canvas.bounds.revision
+	if inkRev2 <= inkRev1 {
+		t.Fatalf("expected same-count stroke replacement to advance strokeBoundsCache revision: rev1=%d rev2=%d", inkRev1, inkRev2)
+	}
+	pxInk2 := cropRGBA(dagTester.Image(), miniRect)
+	if bytes.Equal(pxInk1, pxInk2) {
+		t.Fatal("expected minimap rendered pixels to update when same-count stroke bounds change")
+	}
+
+	if u := dagTester.Untracked(); len(u) > 0 {
+		t.Fatalf("minimap untracked reads: %v", u)
+	}
+	if ow := dagTester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("minimap owned writes: %v", ow)
+	}
+	if se := dagTester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("minimap static effects: %v", se)
+	}
+}

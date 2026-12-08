@@ -153,6 +153,7 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	}
 
 	raw := a.outlineItems()
+	expSig = a.expandedSignature()
 	animate := len(raw) <= animateThreshold
 	out := make([]outlineRowItem, 0, len(raw))
 	for _, it := range raw {
