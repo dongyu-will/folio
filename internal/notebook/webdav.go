@@ -225,7 +225,9 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	if data, found, err := cfg.getBytes(ctx, client, base+"/sync-manifest.json"); err != nil {
 		return WebDAVSyncResult{}, err
 	} else if found {
-		_ = json.Unmarshal(data, &remoteManifest)
+		if err := json.Unmarshal(data, &remoteManifest); err != nil {
+			return WebDAVSyncResult{}, fmt.Errorf("无法解析远端同步清单：%w", err)
+		}
 	}
 	if remoteManifest.Books == nil {
 		remoteManifest.Books = map[string]webdavBookMeta{}
@@ -238,7 +240,9 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	if data, found, err := cfg.getBytes(ctx, client, base+"/index.json"); err != nil {
 		return WebDAVSyncResult{}, err
 	} else if found {
-		_ = json.Unmarshal(data, &remoteIdx)
+		if err := json.Unmarshal(data, &remoteIdx); err != nil {
+			return WebDAVSyncResult{}, fmt.Errorf("无法解析远端笔记索引：%w", err)
+		}
 	}
 
 	localByID := make(map[string]Book, len(localLib.Books))

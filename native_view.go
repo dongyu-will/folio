@@ -1626,7 +1626,7 @@ func (a *workspace) addImage(p palette, ref, label string, width float32) bool {
 		imgW = max(8, imgH*float32(w)/float32(h))
 	}
 	ui.ButtonBase().Key(ref).Label("放大"+label).Style(
-		s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(s.Hex("#ffffff")),
+		s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.mediaPaper),
 		s.BorderWidth(1), s.BorderColor(p.rule), s.Padding(10),
 		s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft}),
 		s.Hover(
@@ -1800,10 +1800,7 @@ func (a *workspace) imageView(p palette, width, height float32) {
 			return false
 		})
 
-	paperBg := s.Hex("#ffffff")
-	if p.dark {
-		paperBg = s.Hex("#e8eaef")
-	}
+	paperBg := p.previewPaper
 
 	type previewBitmapKey struct {
 		ref    string

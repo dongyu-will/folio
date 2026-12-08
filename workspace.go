@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -794,7 +795,9 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.setNote(a.firstNote())
 		if a.store != nil && a.settings.LastBookID != book.ID && !slices.ContainsFunc(book.Notes, func(n notebook.Note) bool { return n.PendingMedia }) {
 			a.settings.LastBookID = book.ID
-			_ = a.store.SaveSettings(a.settings)
+			if err := a.store.SaveSettings(a.settings); err != nil {
+				log.Printf("folio warning: save lastBookId %q: %v", book.ID, err)
+			}
 		}
 	}
 }
@@ -2493,7 +2496,9 @@ func (a *workspace) recordUpdateCheckUnix(nowUnix int64) {
 		next.LastUpdateCheckUnix = nowUnix
 		a.settings = next
 		if a.store != nil {
-			_ = a.store.SaveSettings(next)
+			if err := a.store.SaveSettings(next); err != nil {
+				log.Printf("folio warning: save lastUpdateCheckUnix %d: %v", nowUnix, err)
+			}
 		}
 	}
 	if a.hasUI() {

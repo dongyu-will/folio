@@ -64,10 +64,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Vet and run tests
-        run: |
-          go vet ./...
-          go test -count=1 ./...
+      - name: Format, vet, and run tests
+        run: make check
 
   build-macos:
     needs: prepare

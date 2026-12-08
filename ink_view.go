@@ -487,7 +487,6 @@ func (d *drawingState) drawInk(paint *ui.Painter, rect ui.Rect, p palette, key s
 	if drawing && gesture.tool == penTool {
 		paintStroke(paint, active, ox, oy, scale, strokeColor(active, p))
 	}
-	const shapeSnapDur = 240 * time.Millisecond
 	if d.shapeSnapKey == key && !d.shapeSnapAt.IsZero() && len(d.shapeSnapPoints) > 1 {
 		if paint.Preferences().ReduceMotion {
 			d.shapeSnapAt = time.Time{}
@@ -565,7 +564,7 @@ func paintStrokes(paint *ui.Painter, rect ui.Rect, p palette, strokes []inkStrok
 		options := ui.ImageOptions{}
 		if marker {
 			// Composite the opaque marker layer once so overlaps keep their opacity.
-			options.Tint = s.Hex("#ffffff").Alpha(.37)
+			options.Tint = p.mediaPaper.Alpha(.37)
 		}
 		paint.ImageRegion((*layer).Bitmap(), ui.Rect{}, rect, options)
 	}

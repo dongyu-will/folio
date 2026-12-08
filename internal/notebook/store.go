@@ -553,8 +553,10 @@ func (s *Store) editBook(bookID string, edit func(*Book) error, collect bool) (L
 		return Library{}, err
 	}
 	if oldTitle != book.Title {
-		// The shard owns the current title. Refresh the index's cached title when possible.
-		_ = s.writeIndex(makeIndex(library.Books))
+		// The shard owns the current title; keep the index's cached title in sync.
+		if err := s.writeIndex(makeIndex(library.Books)); err != nil {
+			return Library{}, fmt.Errorf("无法更新笔记本索引：%w", err)
+		}
 	}
 	if collect {
 		s.gcMedia(library.Books)

@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"log"
 	"math"
 	"os"
 	"regexp"
@@ -425,7 +426,9 @@ func (a *workspace) flushPendingPDFPageSave() {
 	if a.store == nil || pending.bookID == "" || pending.docID == "" || pending.page < 1 {
 		return
 	}
-	_ = a.store.SaveDocumentPage(pending.bookID, pending.docID, pending.page)
+	if err := a.store.SaveDocumentPage(pending.bookID, pending.docID, pending.page); err != nil {
+		log.Printf("folio warning: save document page %s/%s (%d): %v", pending.bookID, pending.docID, pending.page, err)
+	}
 }
 
 func (a *workspace) setPDFDocument(id string) {
@@ -1876,7 +1879,7 @@ func (a *workspace) pdfThumbRail(p palette, railWFn, railHFn func() float32) {
 					hoverPressSurfaceAttrs(p, active, p.canvas, p.rule, p.selectedBg, p.accent),
 				).Label(fmt.Sprintf("第 %d 页", pageIdx+1)).OnClick(func() { a.setPDFPage(pageIdx) }).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(3)).Children(func() {
-						ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Radius(5), s.Overflow(s.Clip), s.Background(s.Hex("#ffffff")), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Radius(5), s.Overflow(s.Clip), s.Background(p.mediaPaper), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							if ready && thumb.err == nil && thumb.light != nil {
 								img := thumb.light
 								if k.dark && thumb.night != nil {
@@ -1903,10 +1906,10 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 	d := &a.pdf
 	d.now = c.Now()
 	image := page.light
-	paper, marginPaper := s.Hex("#ffffff"), s.Hex("#f6f7fb")
+	paper, marginPaper := p.mediaPaper, p.pdfMargin
 	if p.dark && a.settings.PDFNight && page.night != nil {
 		image = page.night
-		paper, marginPaper = s.Hex("#181818"), p.elevated
+		paper, marginPaper = p.pdfNightPaper, p.elevated
 	}
 	aspect := page.aspectRatio()
 	marginAnim := ui.NewAnimated(d.marginRatio(), animLayout)
@@ -2459,10 +2462,7 @@ func (a *workspace) toggleMaskAt(docID string, pageZeroBased int, original ui.Re
 }
 
 func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect, ref pageRef, key string) {
-	amber := s.Hex("#f59e0b")
-	if p.dark {
-		amber = s.Hex("#b45309")
-	}
+	amber := p.reciteMask
 	if a.reciteMode {
 		pageNo := ref.page + 1
 		for _, n := range a.tree.book.Notes {
@@ -2494,7 +2494,7 @@ func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect
 					paint.StrokePath(rectPath(r), 1.25, amber.Alpha(.9))
 					if r.W >= 54 && r.H >= 18 {
 						l := paint.ShapeText("点击揭晓", s.FontSize(10), max(0, r.W-12))
-						paint.Text(l, r.X+6, r.Y+4, s.Hex("#ffffff"))
+						paint.Text(l, r.X+6, r.Y+4, p.onAccent)
 					}
 				} else {
 					paint.Fill(r, amber.Alpha(fillAlpha), 4)
@@ -2507,7 +2507,7 @@ func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect
 					}
 					if r.W >= 54 && r.H >= 18 && t > 0.05 {
 						l := paint.ShapeText("点击揭晓", s.FontSize(10), max(0, r.W-12))
-						paint.Text(l, r.X+6, r.Y+4, s.Hex("#ffffff").Alpha(t))
+						paint.Text(l, r.X+6, r.Y+4, p.onAccent.Alpha(t))
 					}
 				}
 			}

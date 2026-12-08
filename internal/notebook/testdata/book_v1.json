@@ -1,0 +1,100 @@
+{
+  "id": "book-golden-1",
+  "title": "物理力学笔记",
+  "source": "MarginNote",
+  "roots": [
+    "n-root"
+  ],
+  "mediaVersion": 2,
+  "sourceTitle": "力学导论.marginpkg",
+  "deletedNotes": [
+    "n-deleted-1"
+  ],
+  "pdfsScanned": true,
+  "documents": [
+    {
+      "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "title": "力学导论.pdf",
+      "lastPage": 7,
+      "toc": [
+        {
+          "title": "第一章 牛顿定律",
+          "page": 1,
+          "level": 1
+        }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "id": "n-root",
+      "title": "第一章 框架",
+      "body": "牛顿三大定律总览",
+      "excerpt": "力与运动的关系",
+      "page": 1,
+      "children": [
+        "n-child"
+      ],
+      "review": "legacy-review-field",
+      "color": 12,
+      "style": 1,
+      "collapsed": false,
+      "layoutMode": 2,
+      "bookMD5": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "bookTitle": "力学导论.pdf",
+      "createdAt": 1700000000,
+      "updatedAt": 1700000500,
+      "tags": [
+        "重点",
+        "力学"
+      ],
+      "links": [
+        "n-child"
+      ],
+      "titleEdited": true,
+      "bodyEdited": false,
+      "metaEdited": true,
+      "blocks": [
+        {
+          "text": "牛顿三大定律总览",
+          "spans": [
+            {
+              "text": "牛顿三大定律",
+              "color": "#2000ff",
+              "bold": true,
+              "fontSize": 18
+            },
+            {
+              "text": "总览",
+              "italic": true,
+              "underline": true
+            }
+          ]
+        }
+      ],
+      "highlightRects": [
+        {
+          "page": 1,
+          "x": 0.1,
+          "y": 0.2,
+          "w": 0.6,
+          "h": 0.05
+        }
+      ],
+      "maskRects": [
+        {
+          "page": 1,
+          "x": 0.2,
+          "y": 0.4,
+          "w": 0.3,
+          "h": 0.04
+        }
+      ]
+    },
+    {
+      "id": "n-child",
+      "title": "惯性定律",
+      "body": "合外力为零时保持静止或匀速直线运动"
+    }
+  ]
+}

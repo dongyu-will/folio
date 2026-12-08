@@ -10,134 +10,117 @@ import (
 )
 
 type palette struct {
-	dark        bool
-	shell       style.Color
-	canvas      style.Color
-	dot         style.Color
-	surface     style.Color
-	elevated    style.Color
-	inputBg     style.Color
-	hover       style.Color
-	pressed     style.Color
-	selectedBg  style.Color
-	rule        style.Color
-	border      style.Color
-	edge        style.Color
-	ink         style.Color
-	secondary   style.Color
-	quiet       style.Color
-	accent      style.Color
-	accentTop   style.Color
-	accentBot   style.Color
-	onAccent    style.Color
-	tint        style.Color
-	tintBorder  style.Color
-	badgeBg     style.Color
-	danger      style.Color
-	dangerWash  style.Color
-	shadow      style.Color
-	shadowSoft  style.Color
-	modalShadow style.Color
-	scrim       style.Color
-	specular    style.Color
+	dark          bool
+	shell         style.Color
+	canvas        style.Color
+	dot           style.Color
+	surface       style.Color
+	elevated      style.Color
+	inputBg       style.Color
+	hover         style.Color
+	pressed       style.Color
+	selectedBg    style.Color
+	rule          style.Color
+	border        style.Color
+	edge          style.Color
+	ink           style.Color
+	secondary     style.Color
+	quiet         style.Color
+	accent        style.Color
+	accentTop     style.Color
+	accentBot     style.Color
+	onAccent      style.Color
+	tint          style.Color
+	tintBorder    style.Color
+	badgeBg       style.Color
+	danger        style.Color
+	dangerWash    style.Color
+	shadow        style.Color
+	shadowSoft    style.Color
+	modalShadow   style.Color
+	scrim         style.Color
+	specular      style.Color
+	mediaPaper    style.Color
+	previewPaper  style.Color
+	pdfMargin     style.Color
+	pdfNightPaper style.Color
+	reciteMask    style.Color
 }
 
 var light = palette{
-	dark:        false,
-	shell:       style.Hex("#f5f5f7"),
-	canvas:      style.Hex("#fbfbfc"),
-	dot:         style.Hex("#e3e6ee"),
-	surface:     style.Hex("#ffffff"),
-	elevated:    style.Hex("#ffffff"),
-	inputBg:     style.Hex("#eceef2"),
-	hover:       style.Hex("#e9ecf1"),
-	pressed:     style.Hex("#dfe3ea"),
-	selectedBg:  style.Hex("#ffffff"),
-	rule:        style.Hex("#e6e8ee"),
-	border:      style.Hex("#d8dce5"),
-	edge:        style.Hex("#cdd3df"),
-	ink:         style.Hex("#111216"),
-	secondary:   style.Hex("#474c59"),
-	quiet:       style.Hex("#787f90"),
-	accent:      style.Hex("#0a66ff"),
-	accentTop:   style.Hex("#2b7dff"),
-	accentBot:   style.Hex("#0052e0"),
-	onAccent:    style.Hex("#ffffff"),
-	tint:        style.Hex("#edf4ff"),
-	tintBorder:  style.Hex("#b3d1ff"),
-	badgeBg:     style.Hex("#f0f1f6"),
-	danger:      style.Hex("#d9383a"),
-	dangerWash:  style.Hex("#fdecec"),
-	shadow:      style.Hex("#0f172a").Alpha(.06),
-	shadowSoft:  style.Hex("#0f172a").Alpha(.035),
-	modalShadow: style.Hex("#0f172a").Alpha(.18),
-	scrim:       style.Hex("#0b0d14").Alpha(.20),
-	specular:    style.Hex("#ffffff").Alpha(.9),
+	dark:          false,
+	shell:         style.Hex("#f5f5f7"),
+	canvas:        style.Hex("#fbfbfc"),
+	dot:           style.Hex("#e3e6ee"),
+	surface:       style.Hex("#ffffff"),
+	elevated:      style.Hex("#ffffff"),
+	inputBg:       style.Hex("#eceef2"),
+	hover:         style.Hex("#e9ecf1"),
+	pressed:       style.Hex("#dfe3ea"),
+	selectedBg:    style.Hex("#ffffff"),
+	rule:          style.Hex("#e6e8ee"),
+	border:        style.Hex("#d8dce5"),
+	edge:          style.Hex("#cdd3df"),
+	ink:           style.Hex("#111216"),
+	secondary:     style.Hex("#474c59"),
+	quiet:         style.Hex("#787f90"),
+	accent:        style.Hex("#0a66ff"),
+	accentTop:     style.Hex("#2b7dff"),
+	accentBot:     style.Hex("#0052e0"),
+	onAccent:      style.Hex("#ffffff"),
+	tint:          style.Hex("#edf4ff"),
+	tintBorder:    style.Hex("#b3d1ff"),
+	badgeBg:       style.Hex("#f0f1f6"),
+	danger:        style.Hex("#d9383a"),
+	dangerWash:    style.Hex("#fdecec"),
+	shadow:        style.Hex("#0f172a").Alpha(.06),
+	shadowSoft:    style.Hex("#0f172a").Alpha(.035),
+	modalShadow:   style.Hex("#0f172a").Alpha(.18),
+	scrim:         style.Hex("#0b0d14").Alpha(.20),
+	specular:      style.Hex("#ffffff").Alpha(.9),
+	mediaPaper:    style.Hex("#ffffff"),
+	previewPaper:  style.Hex("#ffffff"),
+	pdfMargin:     style.Hex("#f6f7fb"),
+	pdfNightPaper: style.Hex("#181818"),
+	reciteMask:    style.Hex("#f59e0b"),
 }
 
 var dark = palette{
-	dark:        true,
-	shell:       style.Hex("#0e0f12"),
-	canvas:      style.Hex("#111216"),
-	dot:         style.Hex("#23252f"),
-	surface:     style.Hex("#16171c"),
-	elevated:    style.Hex("#1c1d24"),
-	inputBg:     style.Hex("#17181f"),
-	hover:       style.Hex("#22242d"),
-	pressed:     style.Hex("#2a2d38"),
-	selectedBg:  style.Hex("#22242e"),
-	rule:        style.Hex("#23252f"),
-	border:      style.Hex("#2e313e"),
-	edge:        style.Hex("#353949"),
-	ink:         style.Hex("#f2f3f5"),
-	secondary:   style.Hex("#b4b8c5"),
-	quiet:       style.Hex("#7b8090"),
-	accent:      style.Hex("#3b8bff"),
-	accentTop:   style.Hex("#559bff"),
-	accentBot:   style.Hex("#2473eb"),
-	onAccent:    style.Hex("#ffffff"),
-	tint:        style.Hex("#13233b"),
-	tintBorder:  style.Hex("#244b85"),
-	badgeBg:     style.Hex("#262834"),
-	danger:      style.Hex("#f06466"),
-	dangerWash:  style.Hex("#2e181b"),
-	shadow:      style.Hex("#000000").Alpha(.38),
-	shadowSoft:  style.Hex("#000000").Alpha(.24),
-	modalShadow: style.Hex("#000000").Alpha(.62),
-	scrim:       style.Hex("#000000").Alpha(.56),
-	specular:    style.Hex("#ffffff").Alpha(.06),
-}
-
-var adaptivePalette = palette{
-	shell:       style.LightDark(light.shell, dark.shell),
-	canvas:      style.LightDark(light.canvas, dark.canvas),
-	dot:         style.LightDark(light.dot, dark.dot),
-	surface:     style.LightDark(light.surface, dark.surface),
-	elevated:    style.LightDark(light.elevated, dark.elevated),
-	inputBg:     style.LightDark(light.inputBg, dark.inputBg),
-	hover:       style.LightDark(light.hover, dark.hover),
-	pressed:     style.LightDark(light.pressed, dark.pressed),
-	selectedBg:  style.LightDark(light.selectedBg, dark.selectedBg),
-	rule:        style.LightDark(light.rule, dark.rule),
-	border:      style.LightDark(light.border, dark.border),
-	edge:        style.LightDark(light.edge, dark.edge),
-	ink:         style.LightDark(light.ink, dark.ink),
-	secondary:   style.LightDark(light.secondary, dark.secondary),
-	quiet:       style.LightDark(light.quiet, dark.quiet),
-	accent:      style.LightDark(light.accent, dark.accent),
-	accentTop:   style.LightDark(light.accentTop, dark.accentTop),
-	accentBot:   style.LightDark(light.accentBot, dark.accentBot),
-	onAccent:    style.LightDark(light.onAccent, dark.onAccent),
-	tint:        style.LightDark(light.tint, dark.tint),
-	tintBorder:  style.LightDark(light.tintBorder, dark.tintBorder),
-	badgeBg:     style.LightDark(light.badgeBg, dark.badgeBg),
-	danger:      style.LightDark(light.danger, dark.danger),
-	dangerWash:  style.LightDark(light.dangerWash, dark.dangerWash),
-	shadow:      style.LightDark(light.shadow, dark.shadow),
-	shadowSoft:  style.LightDark(light.shadowSoft, dark.shadowSoft),
-	modalShadow: style.LightDark(light.modalShadow, dark.modalShadow),
-	scrim:       style.LightDark(light.scrim, dark.scrim),
-	specular:    style.LightDark(light.specular, dark.specular),
+	dark:          true,
+	shell:         style.Hex("#0e0f12"),
+	canvas:        style.Hex("#111216"),
+	dot:           style.Hex("#23252f"),
+	surface:       style.Hex("#16171c"),
+	elevated:      style.Hex("#1c1d24"),
+	inputBg:       style.Hex("#17181f"),
+	hover:         style.Hex("#22242d"),
+	pressed:       style.Hex("#2a2d38"),
+	selectedBg:    style.Hex("#22242e"),
+	rule:          style.Hex("#23252f"),
+	border:        style.Hex("#2e313e"),
+	edge:          style.Hex("#353949"),
+	ink:           style.Hex("#f2f3f5"),
+	secondary:     style.Hex("#b4b8c5"),
+	quiet:         style.Hex("#7b8090"),
+	accent:        style.Hex("#3b8bff"),
+	accentTop:     style.Hex("#559bff"),
+	accentBot:     style.Hex("#2473eb"),
+	onAccent:      style.Hex("#ffffff"),
+	tint:          style.Hex("#13233b"),
+	tintBorder:    style.Hex("#244b85"),
+	badgeBg:       style.Hex("#262834"),
+	danger:        style.Hex("#f06466"),
+	dangerWash:    style.Hex("#2e181b"),
+	shadow:        style.Hex("#000000").Alpha(.38),
+	shadowSoft:    style.Hex("#000000").Alpha(.24),
+	modalShadow:   style.Hex("#000000").Alpha(.62),
+	scrim:         style.Hex("#000000").Alpha(.56),
+	specular:      style.Hex("#ffffff").Alpha(.06),
+	mediaPaper:    style.Hex("#ffffff"),
+	previewPaper:  style.Hex("#e8eaef"),
+	pdfMargin:     style.Hex("#f6f7fb"),
+	pdfNightPaper: style.Hex("#181818"),
+	reciteMask:    style.Hex("#b45309"),
 }
 
 func svgIcon(body string) *ui.SVG {

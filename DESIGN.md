@@ -4,7 +4,7 @@
 
 ## 1. Palette Tokens & Neutral Hierarchy (`theme.go`)
 
-- **Single Source of Truth**: Source every UI color from `light`, `dark`, and `adaptivePalette` (`style.LightDark`). Never scatter raw `style.Hex(...)` literals in views outside calibrated imported-content helpers.
+- **Single Source of Truth**: Source every UI color from `light` and `dark` (`theme.go`); keep `style.Hex(...)` color definitions centralized in `theme.go` (outside dynamic persisted-stroke decoding in `ink_geometry.go` and calibrated imported-content helpers).
 - **Surfaces**: Clear shell/surface/canvas hierarchy — `shell` (`#f5f5f7` / `#0e0f12`) → `surface` (`#ffffff` / `#16171c`) → `canvas` (`#fbfbfc` / `#111216`, `dot` grid) → `elevated` (`#ffffff` / `#1c1d24`) → `inputBg`, `hover`, `pressed`, `selectedBg`, `badgeBg`.
 - **Text & Hairlines**: `ink` (primary), `secondary` (body/muted), `quiet` (meta/placeholders); crisp dividers `rule`, `border`, `edge`.
 - **Accent & Semantic Roles**: Signature blue `accent` (`#0a66ff` / `#3b8bff`) with top-to-bottom gradient (`accentTop` → `accentBot`), `onAccent`, `tint` / `tintBorder`; destructive `danger` + `dangerWash`.
@@ -13,12 +13,12 @@
 ## 2. Native Materials, Surfaces & Controls (`theme.go`, `settings_view.go`)
 
 - **Root & Main Surface**: Root window background matches `p.shell` (or `s.Transparent` when `c.Vibrancy()` is active); desktop main surface uses `8px` outer inset (`0` left when sidebar is open), `Radius(12)`, `1px` `p.rule`, and `p.shadow`.
-- **Controls**: `primaryButton` / `accentButton` render `accentTop → accentBot` vertical gradient with `1px` inset top specular bevel and `pressPoseAttr`; `pillButton`, `iconButton`, and `settingButton` use `p.elevated` + `p.border` + `p.specular` inset bevel when elevated (ghost on hover/press otherwise, `dangerWash`/`danger` for destructive); `segments` / `segmentsSized` use `p.inputBg` tracks with shared-geometry sliding `trSegmentPill`.
+- **Controls**: `primaryButton` / `accentButton` render `accentTop → accentBot` vertical gradient with `1px` inset top specular bevel and `pressPoseAttr`; `pillButton`, `iconButton`, and `settingButton` use `p.elevated` + `p.border` + `p.specular` inset bevel when elevated (ghost on hover/press otherwise, `dangerWash`/`danger` for destructive); `segmentsSized` uses `p.inputBg` tracks with shared-geometry sliding `trSegmentPill`.
 - **Modals & Settings Groups**: Compute modal sizing via `modalDimensions(...)` (`Radius(16)`, `p.modalShadow`, `p.scrim`, `trScrim` + `trModalCard`); group Settings rows inside `settingGroup` (`Radius(12)`, `p.canvas`, `p.rule`) separated by `horizontalRule(p)`.
 
 ## 3. Layout Rhythm, Breakpoints & Z-Index Layering (`native_view.go`, `mindmap.go`, `ink_view.go`, `pdf_view.go`)
 
-- **Breakpoints & Touch Targets**: `wide := width >= 700` toggles `240px` desktop sidebar vs `55px` mobile header; respect `c.SafeArea()` insets; desktop buttons `34px` vs touch/mobile `>= 38px` (`isMobilePlatform()` / `settingButtonHeight(a.touchUI())`).
+- **Breakpoints & Touch Targets**: `wide := width >= 700` toggles `240px` desktop sidebar vs `55px` mobile header; respect `c.SafeArea()` insets; `pillButton`/`iconButton` use `34px` desktop / `38px` mobile (`isMobilePlatform()`), while `settingButtonHeight(a.touchUI())` uses `30px` desktop / `36px` touch.
 - **Predictable Z-Index Ladder**: `0–1` base canvas/preview media, `2` desktop sidebar / graph nodes / preview header, `3` PDF loading pill / node badges, `4` ink dock, `5` minimap & bottom-left controls, `6–7` floating card bars; persistent overlay hosts (`IgnoreInput` when closed): `10–11` note modal, `20–21` settings modal, `25` image lightbox, `30` `statusToast` (always above settings/modals).
 
 ## 4. Typography & Radius Ladder (`theme.go`, `settings_view.go`, `native_view.go`)
@@ -28,15 +28,15 @@
 
 ## 5. Motion Language (`motion.go`)
 
-- **Unified Presets**: Use `motion.go` springs/timings (`animMicro`, `animPress`, `animControl`, `animSurface`, `animLayout`, `animCamera`, `animContent`, `animFade`) and helpers (`trColorMicro`, `trScrim`, `trModalCard`, `trPopover`, `trToast`, `trFloatingBar`/`trFloatingBarStatic`, `trPanelSlideV`/`trPanelSlideH`, `trCrossfade`, `trPageSlide`, `trSegmentPill`, `pressPoseAttr`, `chevronPoseAttr`, `selectScalePoseAttr`, `errorShakeAttr`, `ctNumeric`/`ctText`/`ctIcon`) — never hardcode ad-hoc animation durations in views.
+- **Unified Presets**: Define and reuse all animation springs, transitions, and durations (`animMicro`, `animPress`, `animControl`, `animSurface`, `animLayout`, `animCamera`, `animContent`, `animFade`, `shapeSnapDur`) and helpers (`trColorMicro`, `trScrim`, `trModalCard`, `trPopover`, `trToast`, `trFloatingBar`/`trFloatingBarStatic`, `trPanelSlideV`/`trPanelSlideH`, `trCrossfade`, `trPageSlide`, `trSegmentPill`, `pressPoseAttr`, `chevronPoseAttr`, `selectScalePoseAttr`, `errorShakeAttr`, `ctNumeric`/`ctText`/`ctIcon`) centrally in `motion.go` rather than inlining animation durations in views.
 - **Motion Safety**: Keep `trPanelSlideV`/`trPanelSlideH` non-collapsing on `Enter` so controls receive clicks at `t=0` and collapse only on `Exit`; honor `reduceMotion` in `cameraSpring.step`; keep `errorShakeAttr` zero-allocation when idle; disable per-row list transitions above `animateThreshold`.
 
-## 6. Icons, Feedback & Accessibility (`theme.go`, `figma_assets.go`, `errors_ui.go`)
+## 6. Icons, Feedback & Accessibility (`theme.go`, `figma_assets.go`, `ink_view.go`, `errors_ui.go`)
 
-- **Icons**: Author inline 24×24 stroke-`1.75` icons via `svgIcon(...)` (`theme.go`) and custom multi-path/brand icons via `designIcon(...)` (`figma_assets.go`, pairing `*-dark` variants for dark ink tools).
+- **Icons**: Author inline 24×24 stroke-`1.75` icons via `svgIcon(...)` (`theme.go`), custom multi-path/brand icons via `designIcon(...)` (`figma_assets.go`), and light/dark ink-tool pairs (`dockIcons`) in `ink_view.go`.
 - **Feedback & Accessibility**: Route status/errors through `statusToast` (`friendlyError`, persistent errors until dismissed/replaced, `errorShakeAttr`); attach `.Label(...)`, `.Tooltip(...)`, and `.FocusRingColor(p.accent)` on interactive `ButtonBase` elements for keyboard focus and deterministic `ui.Tester` targeting.
 
 ## 7. Automated Enforcement
 
-- **`go vet ./...` & `go test -count=1 ./...`**: Enforce reactive hygiene (`Untracked()`, `OwnedWrites()`, `StaticEffects()`), O(1) `Stats().Made` virtualization, theme/root parity (`TestAppearanceThemeAndRootBackgroundMatchesShell`), motion/reduce-motion settling (`motion_test.go`), modal/toast z-order (`TestWave1ToastAboveSettingsAndPersistentError`), touch targets, and `friendlyError` sanitization.
+- **`make check` (`gofmt -l .`, `go vet ./...`, `go tool mygo vet`, `go test -count=1 ./...`)**: Enforce reactive hygiene (`Untracked()`, `OwnedWrites()`, `StaticEffects()`), AST token/motion/JSON invariants (`invariants_test.go`), O(1) `Stats().Made` virtualization, theme/root parity (`TestAppearanceThemeAndRootBackgroundMatchesShell`), motion/reduce-motion settling (`motion_test.go`), modal/toast z-order (`TestWave1ToastAboveSettingsAndPersistentError`), touch targets, and `friendlyError` sanitization.
 - **`go test -bench=. -benchmem -run=^$ .` (`motion_bench_test.go`)**: Guard 200-note mindmap pan, 200-note outline selection, modal open/close, and idle frame allocations.

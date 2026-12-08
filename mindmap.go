@@ -40,11 +40,6 @@ type boardSection struct {
 	active      bool
 }
 
-type mapNodeKey struct {
-	parent int
-	noteID string
-}
-
 const (
 	mapInset          = 32
 	cardHeadingMinW   = 148
@@ -2386,7 +2381,7 @@ func (a *workspace) richGraphNode(p palette, key string, node mapNode, box ui.Re
 					framePad := 4.5 * scale
 					frameW := max(12, innerW)
 					imgW := max(8, frameW-2*framePad)
-					ui.Box().Key("img-"+ref).Style(style.Width(frameW), style.NoShrink(true), style.Padding(framePad), style.Radius(6*scale), style.Align(style.Center), style.Justify(style.Center), style.Background(style.Hex("#ffffff")), style.BorderWidth(max(.5, 1*scale)), style.BorderColor(ct.border.Alpha(.45))).Children(func() {
+					ui.Box().Key("img-"+ref).Style(style.Width(frameW), style.NoShrink(true), style.Padding(framePad), style.Radius(6*scale), style.Align(style.Center), style.Justify(style.Center), style.Background(p.mediaPaper), style.BorderWidth(max(.5, 1*scale)), style.BorderColor(ct.border.Alpha(.45))).Children(func() {
 						ui.Box().Style(style.Width(imgW), style.Height(max(6, dispH))).Draw(func(p *ui.Painter, rect ui.Rect) {
 							a.paintMediaThumbnail(p, rect, ref)
 						})

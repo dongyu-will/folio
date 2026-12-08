@@ -370,7 +370,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 						}
 						ui.ButtonBase().Key("oimg-"+ref).Style(
 							s.AlignSelf(s.Start), s.Radius(8), s.Padding(8),
-							s.Background(s.Hex("#ffffff")), s.BorderWidth(1), s.BorderColor(ct.border.Alpha(.5)),
+							s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(ct.border.Alpha(.5)),
 							s.Hover(s.BorderColor(p.accent.Alpha(.65))),
 							s.Pressed(s.BorderColor(p.accent)),
 							pressPoseAttr(false),

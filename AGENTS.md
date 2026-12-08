@@ -28,7 +28,7 @@ Folio is built on Go (`1.27.3`) and MyGo (`github.com/egoist/mygo v1.0.0-beta.2`
 | Uncapped `for` rendering over notebook items or hits     | Virtualize with `ui.List` and O(1) `ui.NewSelector`                                              |
 | Conditionally mounting modal hosts / blocking hit-tests  | Persistent `*-modal-host` with reactive `IgnoreInput(func() bool { ... })` + `ui.Show(...)`      |
 | `time.Sleep` or wall-clock assertions in UI tests        | `ui.NewTester` virtual clock (`tt.Frame()`, `tt.Advance(d)`)                                     |
-| Desktop `cgo` (`import "C"`)                              | Keep desktop `CGO_ENABLED=0` (purego / helper binaries in `scripts/`); `CGO_ENABLED=1` mobile only |
+| Desktop `cgo` (`import "C"`)                              | Keep desktop `CGO_ENABLED=0` (`mygo` uses `purego` indirectly + helper binaries in `scripts/`); `CGO_ENABLED=1` mobile only |
 
 Also:
 
@@ -59,13 +59,13 @@ Also:
 ## Project Docs (Read On Demand)
 
 - `PRODUCT.md` — **Read before changing product behavior, IA, copy, terminology, views, workspace modes, shortcuts, import/export, sync, or adding/modifying features.** Covers desktop/tablet/mobile scope, large-notebook & long-PDF scale rules, non-destructive incremental import, canonical layout/mode/tool taxonomy, simplicity constitution, and view contracts.
-- `DESIGN.md` — **Read before creating or styling any UI surface, palette token, icon, control, layout, modal, motion preset, or touch target.** Covers `theme.go` light/dark/adaptive tokens, MarginNote card/HTML calibration, materials & controls, responsive breakpoints, Z-index layering, type/radius ladders, `motion.go` presets, accessibility, and automated UI gates.
+- `DESIGN.md` — **Read before creating or styling any UI surface, palette token, icon, control, layout, modal, motion preset, or touch target.** Covers `theme.go` light/dark tokens, MarginNote card/HTML calibration, materials & controls, responsive breakpoints, Z-index layering, type/radius ladders, `motion.go` presets, accessibility, and automated UI gates.
 
 ## Engineering & Component Discipline
 
-Before building a custom widget or helper, check MyGo `ui` primitives (`ui.List`, `ui.Popover`, `ui.Menu`, `ui.Select`, `ui.TokenField`, `ui.ScrubOptions`) and Folio's shared builders (`theme.go`, `settings_view.go`, `motion.go`) — **always prefer existing primitives over duplicating UI logic**.
+Before building a custom widget or helper, check MyGo `ui` primitives (`ui.List`, `ui.PopoverBase`, `ui.Menu`, `ui.SelectBase`, `PopoverMenuButton`, `ui.TokenField`, `ui.ScrubOptions`) and Folio's shared builders (`theme.go`, `settings_view.go`, `motion.go`) — **always prefer existing primitives over duplicating UI logic**.
 
-- **Codify Mechanical Invariants in Tests**: Encode reactive hygiene (`Untracked()`, `OwnedWrites()`, `StaticEffects()`), virtualization (`Stats().Made`), theme/root parity, motion/reduce-motion settling, shortcuts, and persistence invariants in `workspace_interaction_test.go`, `motion_test.go`, `motion_bench_test.go`, and `internal/notebook/*_test.go` using `ui.NewTester` — never `time.Sleep`.
+- **Codify Mechanical Invariants in Tests**: Encode reactive hygiene (`Untracked()`, `OwnedWrites()`, `StaticEffects()`), virtualization (`Stats().Made`), theme/root parity, motion/reduce-motion settling, shortcuts, AST token/motion/JSON checks (`invariants_test.go`), and persistence invariants in `workspace_interaction_test.go`, `motion_test.go`, `motion_bench_test.go`, and `internal/notebook/*_test.go` using `ui.NewTester`'s deterministic virtual clock (`tt.Frame()`, `tt.Advance(d)`) for UI timing.
 - **Scoped Reactive Channels & Main-Thread Discipline**: Marshal background work through `a.updateUI` / `c.Post` / `win.Update`, wire every new `sig*` in both `ensureReactive` and `syncSignals`, and notify only the narrowest channel (`notify`, `notifyCanvas`, `notifyPDF`, `notifyInk`).
 - **Friendly Errors & Local Data Integrity**: Sanitize all user-facing errors through `friendlyError` (`errors_ui.go`); persist files atomically via `notebook.WriteFile`, ink strokes via `drawingWriter` journal, and WebDAV passwords exclusively in `mygo.Secrets`.
 - **Repo & Comment Hygiene**: Delete dead code, unused `resources/figma/*.svg` assets, and stale comments whenever a feature or layout changes; keep code comments focused on concise "why" invariants.
@@ -75,5 +75,5 @@ Before building a custom widget or helper, check MyGo `ui` primitives (`ui.List`
 
 - **macOS Native Helpers**: Before first `dev` or after editing `scripts/render-*.swift`, run `sh scripts/build-ink.sh` (`go tool mygo build` runs `mygo.json`'s `buildCommand` automatically).
 - **Local Dev & Builds**: `go tool mygo dev` (macOS hot reload), `go tool mygo dev -platform android`, `go tool mygo build` (macOS `.app`/`.dmg`), `go tool mygo build -platform android/arm64` (Android arm64 APK); use `MGNOTE_DATA_DIR` to isolate local data during testing.
-- **Formatting & Static Gate**: Run `gofmt -w .` after Go edits, then run `go vet ./... && go test -count=1 ./...` before handoff.
+- **Formatting & Static Gate**: Run `gofmt -w .` after Go edits, then run `make check` (`gofmt -l .`, `go vet ./...`, `go tool mygo vet`, `go test -count=1 ./...`) before handoff.
 - **Hot-Path Perf Gate**: After mindmap, outline, modal, or motion changes, run `go test -bench=. -benchmem -run=^$ .` (`motion_bench_test.go`) to verify pan, selection, modal, and idle allocations.

@@ -1,0 +1,17 @@
+{
+  "sidebarCollapsed": true,
+  "appearance": "dark",
+  "graphLayout": "board",
+  "pdfNight": true,
+  "penTapToSelect": true,
+  "lastUpdateCheckUnix": 1735689600,
+  "lastBookId": "book-golden-1",
+  "splitRatioH": 0.42,
+  "splitRatioV": 0.55,
+  "pdfMarginOpen": true,
+  "pdfMargin": 0.34,
+  "webdavUrl": "https://dav.example.com/folio",
+  "webdavUsername": "alice",
+  "webdavLastSyncUnix": 1735693200,
+  "legacyUnusedFlag": true
+}

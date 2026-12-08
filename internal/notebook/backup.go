@@ -350,7 +350,11 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	}
 	var settings Settings
 	if data, err := os.ReadFile(filepath.Join(s.dir, "settings.json")); err == nil {
-		_ = json.Unmarshal(data, &settings)
+		if err := json.Unmarshal(data, &settings); err != nil {
+			return Library{}, Settings{}, fmt.Errorf("无法读取备份设置：%w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Library{}, Settings{}, fmt.Errorf("无法读取备份设置：%w", err)
 	}
 	return lib, settings, nil
 }
