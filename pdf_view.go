@@ -923,11 +923,11 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 			})
 		}
 
-		zoomBtn("zoom-out", icMinus, "缩小"+suffix, tooltipWithShortcut(a.uiCtx, "缩小"+suffix, ui.Cmd, ui.KeyMinus), func() { action(1 / 1.18) })
+		zoomBtn("zoom-out", icMinus, "缩小"+suffix, a.tooltipWithShortcutID("缩小"+suffix, scZoomOut), func() { action(1 / 1.18) })
 		resetLabel := "重置为 100%" + suffix
 		resetTip := resetLabel
 		if suffix == "" {
-			resetTip = tooltipWithShortcut(a.uiCtx, resetLabel, ui.Cmd, ui.Key1)
+			resetTip = a.tooltipWithShortcutID(resetLabel, scZoomReset)
 		}
 		resetTip += " · 左右拖动调节"
 		ui.ButtonBase().Key(keyPrefix+"zoom-reset").Style(
@@ -945,9 +945,9 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 				return fmt.Sprintf("%d%%", int(scaleFn()*100+.5))
 			}).Style(s.FontSize(fontSz), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true)).ContentTransition(ctNumeric(false))
 		})
-		zoomBtn("zoom-in", icPlus, "放大"+suffix, tooltipWithShortcut(a.uiCtx, "放大"+suffix, ui.Cmd, ui.KeyEqual), func() { action(1.18) })
+		zoomBtn("zoom-in", icPlus, "放大"+suffix, a.tooltipWithShortcutID("放大"+suffix, scZoomIn), func() { action(1.18) })
 		ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.rule), s.Margin(0, 2))
-		zoomBtn("zoom-fit", icFit, "适应视图"+suffix, tooltipWithShortcut(a.uiCtx, "适应视图"+suffix, ui.Cmd, ui.Key0), func() { action(0) })
+		zoomBtn("zoom-fit", icFit, "适应视图"+suffix, a.tooltipWithShortcutID("适应视图"+suffix, scZoomFit), func() { action(0) })
 	})
 }
 
@@ -1636,7 +1636,7 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		ui.Dynamic(func() {
 			a.trackPDF()
 			designToolbarButton(p, icChevronLeft, "上一页", navBtnSz, false, a.pdf.page == 0, func() { a.setPDFPage(a.pdf.page - 1) }).
-				Tooltip(tooltipWithShortcut(a.uiCtx, "上一页", 0, ui.KeyPageUp))
+				Tooltip(a.tooltipWithShortcutID("上一页", scPrevPage))
 		})
 		if a.pdf.jumpPageText == "" {
 			a.syncPDFJump(strconv.Itoa(a.pdf.page + 1))
@@ -1664,7 +1664,7 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		ui.Dynamic(func() {
 			k := rightKey.Get()
 			designToolbarButton(p, icChevronRight, "下一页", navBtnSz, false, k.count == 0 || k.page+1 >= k.count, func() { a.setPDFPage(a.pdf.page + 1) }).
-				Tooltip(tooltipWithShortcut(a.uiCtx, "下一页", 0, ui.KeyPageDown))
+				Tooltip(a.tooltipWithShortcutID("下一页", scNextPage))
 			ui.Box().Style(s.Grow(1), s.MinWidth(0))
 			if k.widthTier&1 != 0 {
 				designToolbarButton(p, icSidebar, "缩略图", navBtnSz, k.thumbsOpen, k.count == 0, func() {
@@ -1975,7 +1975,7 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 					a.zoomPDFAt(ev.Scale, lx, ly, w, pad, bf, r, c.Now())
 				}
 			}).OnScroll(func(ev ui.ScrollEvent) bool {
-				if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
+				if a.wheelZoomModMatches(ev.Mods) {
 					w, _, r, bf, pw, ph, aw, hPad := geom()
 					sx := ui.Untrack(func() float32 { return scroll.X() })
 					sy := ui.Untrack(func() float32 { return scroll.Y() })
@@ -1984,6 +1984,21 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 					a.pdf.lastZoomAt = time.Time{}
 					a.zoomPDFAt(float32(math.Exp(float64(-ev.DY)/300)), lx, ly, w, pad, bf, r, c.Now())
 					return true
+				}
+				if ev.DX == 0 && ev.DY != 0 {
+					panMod := a.wheelPanMod()
+					if panMod != wheelModShift && a.wheelPanModMatches(ev.Mods) {
+						sx := ui.Untrack(func() float32 { return scroll.X() })
+						sy := ui.Untrack(func() float32 { return scroll.Y() })
+						scroll.ScrollTo(clamp(sx+ev.DY, 0, scroll.MaxX()), sy)
+						return true
+					}
+					if panMod == wheelModOff && ev.Mods&ui.Shift != 0 {
+						sx := ui.Untrack(func() float32 { return scroll.X() })
+						sy := ui.Untrack(func() float32 { return scroll.Y() })
+						scroll.ScrollTo(sx, clamp(sy+ev.DY, 0, scroll.MaxY()))
+						return true
+					}
 				}
 				return false
 			})
@@ -2027,7 +2042,7 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 						a.zoomPDFAt(ev.Scale, ev.X, ev.Y, w, pad, bf, r, c.Now())
 					}
 				}).OnScroll(func(ev ui.ScrollEvent) bool {
-					if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
+					if a.wheelZoomModMatches(ev.Mods) {
 						w, _, r, bf, _, _, _, _ := geom()
 						a.pdf.lastZoomAt = time.Time{}
 						a.zoomPDFAt(float32(math.Exp(float64(-ev.DY)/300)), ev.X, ev.Y, w, pad, bf, r, c.Now())

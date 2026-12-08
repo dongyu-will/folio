@@ -2335,11 +2335,11 @@ func (a *workspace) canvasScrollInput(ev ui.ScrollEvent, sx, sy float32) bool {
 		return false
 	}
 	a.lastZoomAt = time.Time{}
-	if ev.Mods&(ui.Ctrl|ui.Super) != 0 {
+	if a.wheelZoomModMatches(ev.Mods) {
 		a.zoomAt(scale*float32(math.Exp(float64(-ev.DY)/260)), sx, sy)
 	} else {
 		dx, dy := ev.DX, ev.DY
-		if ev.Mods&ui.Shift != 0 && dx == 0 {
+		if a.wheelPanModMatches(ev.Mods) && dx == 0 {
 			dx, dy = dy, 0
 		}
 		a.panX -= dx

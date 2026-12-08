@@ -117,6 +117,8 @@ type workspace struct {
 	sigWebDAVURL                                       *ui.Signal[string]
 	sigWebDAVUser                                      *ui.Signal[string]
 	sigWebDAVPass                                      *ui.Signal[string]
+	sigShortcuts                                       map[string]*ui.Signal[ui.KeyShortcut]
+	shortcutRev                                        uint64
 	expanded                                           map[string]bool
 	scale, panX, panY                                  float32
 	lastZoomX, lastZoomY                               float32
@@ -1129,6 +1131,17 @@ func (a *workspace) ensureReactive() {
 	a.sigWebDAVURL = bindStr(a.webdavURL, func() string { return a.webdavURL }, func(v string) { a.webdavURL = v })
 	a.sigWebDAVUser = bindStr(a.webdavUser, func() string { return a.webdavUser }, func(v string) { a.webdavUser = v })
 	a.sigWebDAVPass = bindStr(a.webdavPassword, func() string { return a.webdavPassword }, func(v string) { a.webdavPassword = v })
+	a.sigShortcuts = make(map[string]*ui.Signal[ui.KeyShortcut], len(shortcutCatalog))
+	for _, spec := range shortcutCatalog {
+		id := spec.ID
+		sig := ui.NewSignal(a.shortcutFor(id))
+		ui.Watch(sig.Get, func(ks, _ ui.KeyShortcut) {
+			if a.shortcutFor(id) != ks {
+				a.setCustomShortcut(id, ks)
+			}
+		})
+		a.sigShortcuts[id] = sig
+	}
 }
 
 func (a *workspace) syncSignals() {
@@ -1162,6 +1175,14 @@ func (a *workspace) syncSignals() {
 	syncStr(a.sigWebDAVURL, a.webdavURL)
 	syncStr(a.sigWebDAVUser, a.webdavUser)
 	syncStr(a.sigWebDAVPass, a.webdavPassword)
+	for _, spec := range shortcutCatalog {
+		if sig := a.sigShortcuts[spec.ID]; sig != nil {
+			want := a.shortcutFor(spec.ID)
+			if sig.Peek() != want {
+				sig.Set(want)
+			}
+		}
+	}
 }
 
 func (a *workspace) bumpRev() {

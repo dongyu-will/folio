@@ -1,25 +1,307 @@
 package main
 
-import "github.com/egoist/mygo/ui"
+import (
+	"fmt"
+	"maps"
+	"runtime"
+
+	"github.com/egoist/mygo/ui"
+)
 
 const (
 	scSearchNotes   = "searchNotes"
 	scToggleSidebar = "toggleSidebar"
 	scToggleRecite  = "toggleRecite"
 	scOpenSettings  = "openSettings"
+	scZoomIn        = "zoomIn"
+	scZoomOut       = "zoomOut"
+	scZoomFit       = "zoomFit"
+	scZoomReset     = "zoomReset"
+	scPrevPage      = "prevPage"
+	scNextPage      = "nextPage"
+	scUndoInk       = "undoInk"
+	scRedoInk       = "redoInk"
 )
 
-func (a *workspace) shortcutFor(id string) ui.KeyShortcut {
-	switch id {
-	case scSearchNotes:
-		return ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyF}
-	case scToggleSidebar:
-		return ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash}
-	case scToggleRecite:
-		return ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyR}
-	case scOpenSettings:
-		return ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyComma}
-	default:
-		return ui.KeyShortcut{}
+const (
+	wheelModCtrl  = "ctrl"
+	wheelModShift = "shift"
+	wheelModAlt   = "alt"
+	wheelModOff   = "off"
+)
+
+type shortcutSpec struct {
+	ID         string
+	Label      string
+	Hint       string
+	DefaultKey ui.KeyShortcut
+}
+
+var shortcutCatalog = []shortcutSpec{
+	{
+		ID:         scSearchNotes,
+		Label:      "搜索笔记",
+		Hint:       "展开侧边栏并聚焦搜索框",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyF},
+	},
+	{
+		ID:         scToggleSidebar,
+		Label:      "折叠 / 展开侧边栏",
+		Hint:       "快速切换左侧目录栏显示",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash},
+	},
+	{
+		ID:         scToggleRecite,
+		Label:      "切换背诵模式",
+		Hint:       "遮罩或显示笔记内容与摘录挖空",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyR},
+	},
+	{
+		ID:         scOpenSettings,
+		Label:      "打开设置",
+		Hint:       "显示外观、快捷键与同步设置",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyComma},
+	},
+	{
+		ID:         scZoomIn,
+		Label:      "放大视图",
+		Hint:       "放大当前画布或 PDF 页面",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyEqual},
+	},
+	{
+		ID:         scZoomOut,
+		Label:      "缩小视图",
+		Hint:       "缩小当前画布或 PDF 页面",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyMinus},
+	},
+	{
+		ID:         scZoomFit,
+		Label:      "适应视图",
+		Hint:       "自适应缩放画布全图或 PDF 页宽",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.Key0},
+	},
+	{
+		ID:         scZoomReset,
+		Label:      "重置 100% 缩放",
+		Hint:       "将画布恢复至 100% 原始比例",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.Key1},
+	},
+	{
+		ID:         scPrevPage,
+		Label:      "PDF 上一页",
+		Hint:       "分屏或 PDF 模式下翻到上一页",
+		DefaultKey: ui.KeyShortcut{Key: ui.KeyPageUp},
+	},
+	{
+		ID:         scNextPage,
+		Label:      "PDF 下一页",
+		Hint:       "分屏或 PDF 模式下翻到下一页",
+		DefaultKey: ui.KeyShortcut{Key: ui.KeyPageDown},
+	},
+	{
+		ID:         scUndoInk,
+		Label:      "撤销手写",
+		Hint:       "撤销上一步画布或 PDF 笔迹操作",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyZ},
+	},
+	{
+		ID:         scRedoInk,
+		Label:      "重做手写",
+		Hint:       "恢复已撤销的画布或 PDF 笔迹",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyZ},
+	},
+}
+
+func shortcutSpecOf(id string) (shortcutSpec, bool) {
+	for _, spec := range shortcutCatalog {
+		if spec.ID == id {
+			return spec, true
+		}
 	}
+	return shortcutSpec{}, false
+}
+
+func (a *workspace) shortcutFor(id string) ui.KeyShortcut {
+	if raw, ok := a.settings.Shortcuts[id]; ok {
+		if raw == "none" {
+			return ui.KeyShortcut{}
+		}
+		if ks, err := ui.ParseKeyShortcut(raw); err == nil && !ks.IsZero() {
+			return ks
+		}
+	}
+	if spec, ok := shortcutSpecOf(id); ok {
+		return spec.DefaultKey
+	}
+	return ui.KeyShortcut{}
+}
+
+func (a *workspace) shortcutConflict(targetID string, ks ui.KeyShortcut) string {
+	if ks.IsZero() {
+		return ""
+	}
+	for _, spec := range shortcutCatalog {
+		if spec.ID == targetID {
+			continue
+		}
+		if a.shortcutFor(spec.ID) == ks {
+			return spec.Label
+		}
+	}
+	return ""
+}
+
+func (a *workspace) setCustomShortcut(id string, ks ui.KeyShortcut) bool {
+	spec, ok := shortcutSpecOf(id)
+	if !ok {
+		return false
+	}
+	if conflict := a.shortcutConflict(id, ks); conflict != "" {
+		a.showMessage(fmt.Sprintf("快捷键 %s 与「%s」冲突", ks.String(), conflict), true)
+		a.syncSignals()
+		return false
+	}
+	next := a.settings
+	if a.settings.Shortcuts != nil {
+		next.Shortcuts = maps.Clone(a.settings.Shortcuts)
+	}
+	if ks == spec.DefaultKey {
+		delete(next.Shortcuts, id)
+		if len(next.Shortcuts) == 0 {
+			next.Shortcuts = nil
+		}
+	} else {
+		if next.Shortcuts == nil {
+			next.Shortcuts = make(map[string]string)
+		}
+		if ks.IsZero() {
+			next.Shortcuts[id] = "none"
+		} else {
+			next.Shortcuts[id] = ks.Accelerator()
+		}
+	}
+	return a.saveSettings(next)
+}
+
+func normalizeWheelMod(raw, def string) string {
+	switch raw {
+	case wheelModCtrl, wheelModShift, wheelModAlt, wheelModOff:
+		return raw
+	default:
+		return def
+	}
+}
+
+func wheelModMatches(mod string, mods ui.Modifiers) bool {
+	switch mod {
+	case wheelModCtrl:
+		return mods&(ui.Ctrl|ui.Super) != 0
+	case wheelModShift:
+		return mods&ui.Shift != 0
+	case wheelModAlt:
+		return mods&ui.Alt != 0
+	default:
+		return false
+	}
+}
+
+func wheelModLabel(mod string) string {
+	switch mod {
+	case wheelModCtrl:
+		if runtime.GOOS == "darwin" {
+			return "⌘/Ctrl"
+		}
+		return "Ctrl"
+	case wheelModShift:
+		return "Shift"
+	case wheelModAlt:
+		if runtime.GOOS == "darwin" {
+			return "⌥"
+		}
+		return "Alt"
+	default:
+		return "关闭"
+	}
+}
+
+func (a *workspace) wheelPanMod() string {
+	return normalizeWheelMod(a.settings.WheelPanMod, wheelModShift)
+}
+
+func (a *workspace) wheelZoomMod() string {
+	return normalizeWheelMod(a.settings.WheelZoomMod, wheelModCtrl)
+}
+
+func (a *workspace) wheelPanModMatches(mods ui.Modifiers) bool {
+	return wheelModMatches(a.wheelPanMod(), mods)
+}
+
+func (a *workspace) wheelZoomModMatches(mods ui.Modifiers) bool {
+	return wheelModMatches(a.wheelZoomMod(), mods)
+}
+
+func (a *workspace) setWheelPanMod(mod string) bool {
+	mod = normalizeWheelMod(mod, wheelModShift)
+	prevPan := a.wheelPanMod()
+	next := a.settings
+	if mod == wheelModShift {
+		next.WheelPanMod = ""
+	} else {
+		next.WheelPanMod = mod
+	}
+	if mod != wheelModOff && mod == a.wheelZoomMod() {
+		if prevPan == wheelModCtrl {
+			next.WheelZoomMod = ""
+		} else {
+			next.WheelZoomMod = prevPan
+		}
+		a.showMessage(fmt.Sprintf("已将滚轮缩放修饰键调换为 %s", wheelModLabel(prevPan)), false)
+	}
+	return a.saveSettings(next)
+}
+
+func (a *workspace) setWheelZoomMod(mod string) bool {
+	mod = normalizeWheelMod(mod, wheelModCtrl)
+	prevZoom := a.wheelZoomMod()
+	next := a.settings
+	if mod == wheelModCtrl {
+		next.WheelZoomMod = ""
+	} else {
+		next.WheelZoomMod = mod
+	}
+	if mod != wheelModOff && mod == a.wheelPanMod() {
+		if prevZoom == wheelModShift {
+			next.WheelPanMod = ""
+		} else {
+			next.WheelPanMod = prevZoom
+		}
+		a.showMessage(fmt.Sprintf("已将横向移动滚轮修饰键调换为 %s", wheelModLabel(prevZoom)), false)
+	}
+	return a.saveSettings(next)
+}
+
+func (a *workspace) hasCustomShortcuts() bool {
+	return len(a.settings.Shortcuts) > 0 ||
+		(a.settings.WheelPanMod != "" && a.settings.WheelPanMod != wheelModShift) ||
+		(a.settings.WheelZoomMod != "" && a.settings.WheelZoomMod != wheelModCtrl)
+}
+
+func (a *workspace) resetAllShortcuts() bool {
+	next := a.settings
+	next.WheelPanMod = ""
+	next.WheelZoomMod = ""
+	next.Shortcuts = nil
+	ok := a.saveSettings(next)
+	if ok {
+		a.showMessage("已恢复默认快捷键", false)
+	}
+	return ok
+}
+
+func (a *workspace) tooltipWithShortcutID(label, id string) string {
+	ks := a.shortcutFor(id)
+	if ks.IsZero() {
+		return label
+	}
+	return tooltipWithShortcut(a.uiCtx, label, ks.Mods, ks.Key)
 }
