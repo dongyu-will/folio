@@ -110,6 +110,7 @@ func (a *workspace) clearMediaCache() {
 	m.pending = nil
 	m.original = mediaOriginal{}
 	a.mediaDims = nil
+	a.mediaDimsRev++
 }
 
 func (a *workspace) imageDims(ref string) (int, int) {
@@ -133,6 +134,7 @@ func (a *workspace) imageDims(ref string) (int, int) {
 		a.mediaDims = make(map[string]image.Point)
 	}
 	a.mediaDims[ref] = dim
+	a.mediaDimsRev++
 	return dim.X, dim.Y
 }
 
@@ -249,6 +251,7 @@ func (a *workspace) updateMediaOrientation(ref string, bitmap *ui.Bitmap) {
 		w, h := bitmap.Size()
 		if (w > h && dim.X < dim.Y) || (w < h && dim.X > dim.Y) {
 			a.mediaDims[ref] = image.Pt(dim.Y, dim.X)
+			a.mediaDimsRev++
 		}
 	}
 }

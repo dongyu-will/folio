@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 	"howett.net/plist"
@@ -56,6 +58,45 @@ type ContentBlock struct {
 
 var mediaName = regexp.MustCompile(`^[a-f0-9]{64}\.(png|jpeg|gif)$`)
 
+func nextFieldToken(s string, i int) (start, end int, ok bool) {
+	n := len(s)
+	for i < n {
+		b := s[i]
+		if b < 0x80 {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+				i++
+				continue
+			}
+			break
+		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		i += w
+	}
+	if i >= n {
+		return 0, 0, false
+	}
+	start = i
+	for i < n {
+		b := s[i]
+		if b < 0x80 {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+				break
+			}
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) {
+			break
+		}
+		i += w
+	}
+	return start, i, true
+}
+
 func (n Note) BlocksCoverBody(body string) bool {
 	if n.BodyEdited || len(n.Blocks) == 0 {
 		return false
@@ -63,12 +104,24 @@ func (n Note) BlocksCoverBody(body string) bool {
 	if strings.TrimSpace(body) == "" {
 		return true
 	}
-	var text strings.Builder
+	bi := 0
 	for _, block := range n.Blocks {
-		text.WriteString(block.Text)
-		text.WriteByte('\n')
+		ti := 0
+		for {
+			ts, te, tok := nextFieldToken(block.Text, ti)
+			if !tok {
+				break
+			}
+			ti = te
+			bs, be, bok := nextFieldToken(body, bi)
+			if !bok || block.Text[ts:te] != body[bs:be] {
+				return false
+			}
+			bi = be
+		}
 	}
-	return strings.Join(strings.Fields(text.String()), " ") == strings.Join(strings.Fields(body), " ")
+	_, _, rest := nextFieldToken(body, bi)
+	return !rest
 }
 
 type mediaSink interface {

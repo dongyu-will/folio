@@ -4,6 +4,7 @@ import (
 	"github.com/dongyu-will/folio/internal/notebook"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -494,29 +495,68 @@ func richBgColor(p palette, hex string) style.Color {
 
 func dominantSpanFontSize(spans []notebook.TextSpan) float32 {
 	const defaultCSSFontSize = float32(18)
-	weights := make(map[float32]int)
+	type sizeWeight struct {
+		sz float32
+		w  int
+	}
+	var stack [8]sizeWeight
+	nStack := 0
+	var weights map[float32]int
 	hasNonZero := false
 	for _, s := range spans {
-		n := len([]rune(strings.TrimSpace(s.Text)))
-		if n == 0 {
+		trimmed := strings.TrimSpace(s.Text)
+		if trimmed == "" {
 			continue
 		}
+		n := utf8.RuneCountInString(trimmed)
 		sz := s.FontSize
 		if sz > 0 {
 			hasNonZero = true
 		} else {
 			sz = defaultCSSFontSize
 		}
-		weights[sz] += n
+		if weights != nil {
+			weights[sz] += n
+			continue
+		}
+		found := false
+		for i := 0; i < nStack; i++ {
+			if stack[i].sz == sz {
+				stack[i].w += n
+				found = true
+				break
+			}
+		}
+		if !found {
+			if nStack < len(stack) {
+				stack[nStack] = sizeWeight{sz: sz, w: n}
+				nStack++
+			} else {
+				weights = make(map[float32]int, len(stack)+4)
+				for i := 0; i < nStack; i++ {
+					weights[stack[i].sz] = stack[i].w
+				}
+				weights[sz] = n
+			}
+		}
 	}
-	if !hasNonZero || len(weights) == 0 {
+	if !hasNonZero || (nStack == 0 && len(weights) == 0) {
 		return defaultCSSFontSize
 	}
 	bestSize := defaultCSSFontSize
 	bestWeight := -1
-	for sz, w := range weights {
+	consider := func(sz float32, w int) {
 		if w > bestWeight || (w == bestWeight && abs(sz-defaultCSSFontSize) < abs(bestSize-defaultCSSFontSize)) {
 			bestSize, bestWeight = sz, w
+		}
+	}
+	if weights != nil {
+		for sz, w := range weights {
+			consider(sz, w)
+		}
+	} else {
+		for i := 0; i < nStack; i++ {
+			consider(stack[i].sz, stack[i].w)
 		}
 	}
 	if bestSize <= 0 {
