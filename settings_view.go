@@ -5,18 +5,21 @@ import (
 	"maps"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
 )
 
 func (a *workspace) saveSettings(next notebook.Settings) bool {
 	if a.store != nil {
 		if err := a.store.SaveSettings(next); err != nil {
 			a.showError(err)
+			a.notify()
 			return false
 		}
 	}
@@ -177,8 +180,23 @@ func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix strin
 	if touch {
 		extraText = style.FontWeight(550)
 	}
-	ui.Row().Style(
-		style.Height(outerH), style.NoShrink(true), style.Padding(3), style.Gap(2), style.Radius(outerR),
+	selIdx := slices.IndexFunc(options, func(o segment[T]) bool { return o.value == selected })
+	if selIdx < 0 {
+		selIdx = 0
+	}
+	selSig := ui.NewSignal(selIdx)
+	ui.Watch(selSig.Get, func(idx, _ int) {
+		if idx >= 0 && idx < len(options) && options[idx].value != selected {
+			change(options[idx].value)
+		}
+	})
+	seg := ui.SegmentedBase(selSig)
+	if labelPrefix != "" {
+		seg.Group.Label(strings.TrimSuffix(strings.TrimSpace(labelPrefix), "："))
+	}
+	seg.Group.Style(
+		style.Direction(style.Horizontal), style.Height(outerH), style.NoShrink(true),
+		style.Padding(3), style.Gap(2), style.Radius(outerR),
 		style.Align(style.Center), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.rule),
 	).Children(func() {
 		for _, opt := range options {
@@ -195,14 +213,13 @@ func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix strin
 			if labelPrefix != "" {
 				a11yLabel = labelPrefix + opt.title
 			}
-			b := ui.ButtonBase().Key(opt.title).Style(
-				style.Height(btnH), style.Padding(0, padX, 0, padX), style.Radius(btnR),
+			seg.Segment().Key(opt.title).Style(
+				style.Direction(style.Horizontal), style.Height(btnH), style.Padding(0, padX, 0, padX), style.Radius(btnR),
 				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
 				style.TextColor(fg), hoverAttr, pressAttr,
 				style.Checked(style.Background(style.Color{}), style.TextColor(p.ink)),
 				pressPoseAttr(false),
-			).Label(a11yLabel).Selected(active).OnClick(func() { change(opt.value) })
-			b.Children(func() {
+			).Label(a11yLabel).FocusRingColor(p.accent).Children(func() {
 				if active {
 					ui.Box().Key("seg-pill-"+groupKey).Style(
 						style.Position(style.Absolute), style.Width(style.Fill), style.Height(style.Fill),
@@ -218,59 +235,21 @@ func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix strin
 }
 
 func settingSwitch(p palette, label string, active func() bool, change func()) {
-	offTrack := p.border.Mix(p.ink, 0.16)
-	if p.dark {
-		offTrack = p.border.Mix(p.ink, 0.12)
-	}
-	pos := ui.AnimateTo(func() float32 {
-		if active() {
-			return 1
+	on := ui.NewSignal(ui.Untrack(active))
+	ui.Watch(active, func(v, _ bool) {
+		if on.Peek() != v {
+			on.Set(v)
 		}
-		return 0
-	}, animControl)
-	trackCol := ui.AnimateColorTo(func() style.Color {
-		if active() {
-			return p.accent
-		}
-		return offTrack
-	}, animMicro)
-	pressed := ui.NewSignal(false)
-	stretch := ui.AnimateTo(func() float32 {
-		if pressed.Get() {
-			return 2
-		}
-		return 0
-	}, animPress)
-	btn := ui.ButtonBase().Style(
-		style.Width(44), style.Height(34),
-		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
-		style.Background(style.Transparent),
-	).Label(label).Role(ui.RoleSwitch).Checked(active).FocusRingColor(p.accent).
-		OnPress(func(down bool) { pressed.Set(down) }).
-		OnClick(change)
-	btn.Draw(func(paint *ui.Painter, rect ui.Rect) {
-		const (
-			trackW = float32(39)
-			trackH = float32(24)
-			inset  = float32(2)
-			knobD  = trackH - 2*inset
-		)
-		tx := rect.X + (rect.W-trackW)/2
-		ty := rect.Y + (rect.H-trackH)/2
-		paint.Fill(ui.Rect{X: tx, Y: ty, W: trackW, H: trackH}, trackCol.Peek(), trackH/2)
-		knobW := knobD + max(0, stretch.Peek())
-		travel := trackW - 2*inset - knobW
-		kx := tx + inset + pos.Peek()*travel
-		knobRect := ui.Rect{X: kx, Y: ty + inset, W: knobW, H: knobD}
-		paint.Shadow(knobRect, knobD/2, 0, 1, 3, 0, style.RGBA(0, 0, 0, 0.22))
-		paint.Fill(knobRect, style.RGB(255, 255, 255), knobD/2)
 	})
-	ui.Effect(func() {
-		pos.Get()
-		trackCol.Get()
-		stretch.Get()
-		btn.Repaint()
+	ui.Watch(on.Get, func(v, _ bool) {
+		if v != ui.Untrack(active) {
+			change()
+			if actual := ui.Untrack(active); on.Peek() != actual {
+				on.Set(actual)
+			}
+		}
 	})
+	mobile.Switch(on, label).FocusRingColor(p.accent)
 }
 
 func settingGroup(p palette, title string, content func()) {

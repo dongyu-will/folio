@@ -13,13 +13,13 @@
 ## 2. Native Materials, Surfaces & Controls (`theme.go`, `settings_view.go`)
 
 - **Root & Main Surface**: Root window background matches `p.shell` (or `s.Transparent` when `c.Vibrancy()` is active); desktop main surface uses `8px` outer inset (`0` left when sidebar is open), `Radius(12)`, `1px` `p.rule`, and `p.shadow`.
-- **Controls**: `primaryButton` / `accentButton` render `accentTop → accentBot` vertical gradient with `1px` inset top specular bevel and `pressPoseAttr`; `pillButton`, `iconButton`, and `settingButton` use `p.elevated` + `p.border` + `p.specular` inset bevel when elevated (ghost on hover/press otherwise, `dangerWash`/`danger` for destructive); `segmentsSized` uses `p.inputBg` tracks with shared-geometry sliding `trSegmentPill`.
+- **Controls**: `primaryButton` / `accentButton` render `accentTop → accentBot` vertical gradient with `1px` inset top specular bevel and `pressPoseAttr`; `pillButton`, `iconButton`, and `settingButton` use `p.elevated` + `p.border` + `p.specular` inset bevel when elevated (ghost on hover/press otherwise, `dangerWash`/`danger` for destructive); `segmentsSized` builds on `ui.SegmentedBase` with `p.inputBg` tracks and shared-geometry sliding `trSegmentPill`; `settingSwitch` wraps `mobile.Switch`.
 - **Modals & Settings Groups**: Compute modal sizing via `modalDimensions(...)` (`Radius(16)`, `p.modalShadow`, `p.scrim`, `trScrim` + `trModalCard`); group Settings rows inside `settingGroup` (`Radius(12)`, `p.canvas`, `p.rule`) separated by `horizontalRule(p)`.
 
-## 3. Layout Rhythm, Breakpoints & Z-Index Layering (`native_view.go`, `mindmap.go`, `ink_view.go`, `pdf_view.go`)
+## 3. Layout Rhythm, Breakpoints & Z-Index Layering (`native_view.go`, `sidebar_view.go`, `reader_view.go`, `mindmap_canvas_view.go`, `mindmap_card_view.go`, `ink_view.go`, `pdf_view.go`)
 
 - **Breakpoints & Touch Targets**: `wide := width >= 700` toggles `240px` desktop sidebar vs `55px` mobile header; respect `c.SafeArea()` insets; `pillButton`/`iconButton` use `34px` desktop / `38px` mobile (`isMobilePlatform()`), while `settingButtonHeight(a.touchUI())` uses `30px` desktop / `36px` touch.
-- **Predictable Z-Index Ladder**: `0–1` base canvas/preview media, `2` desktop sidebar / graph nodes / preview header, `3` PDF loading pill / node badges, `4` ink dock, `5` minimap & bottom-left controls, `6–7` floating card bars; persistent desktop overlay hosts (`IgnoreInput` when closed): `10–11` note modal, `20–21` settings modal; top-layer `ui.Overlay` hosts: narrow `mobile.Drawer` / `mobile.Sheet`, image lightbox (`25`), and `statusToast` (`30`, always above settings/modals/sheets).
+- **Predictable Z-Index Ladder**: `0–1` base canvas/preview media, `2` desktop sidebar / graph nodes / preview header, `3` PDF loading pill / node badges, `4` ink dock, `5` minimap & bottom-left controls, `6–7` floating card bars; persistent desktop overlay hosts (`IgnoreInput` when closed): `10–11` note modal, `20–21` settings modal; top-layer `ui.Overlay` hosts: narrow `mobile.Drawer` / `mobile.Sheet`, image lightbox (`25`), and `statusToast` (`ui.ToastViewportBase` on MyGo's `layerTop` with `.KeepFocus()`, always above settings/modals/sheets/palette).
 
 ## 4. Typography & Radius Ladder (`theme.go`, `settings_view.go`, `native_view.go`)
 

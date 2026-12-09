@@ -1,0 +1,1093 @@
+package main
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/json"
+	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	tmpPDF := filepath.Join(t.TempDir(), "函数.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+		t.Fatalf("write sample pdf: %v", err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatalf("import sample pdf: %v", err)
+	}
+	app := &workspace{store: store}
+	app.setLibrary(res.Library, res.BookID)
+	docID := app.tree.book.Documents[0].ID
+	const index = 2
+	app.setPDFPage(index)
+	pageImage := image.NewRGBA(image.Rect(0, 0, 450, 600))
+	draw.Draw(pageImage, pageImage.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, draw.Src)
+	page := ui.NewBitmap(pageImage)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docID, index}:     {light: page, night: page, raster: pageImage, count: 12},
+		{docID, index + 1}: {light: page, night: page, raster: pageImage, count: 12},
+	}
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	click := func(s string) {
+		t.Helper()
+		if err := tester.Click(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	drag := func(x, y, x2, y2 float32) {
+		tester.Press(ui.Point{X: x, Y: y}, 0)
+		tester.MoveTo(ui.Point{X: x2, Y: y2})
+		tester.Release(ui.Point{X: x2, Y: y2})
+	}
+	click("批注留白")
+	click("折叠侧边栏")
+	sheet, ok := tester.Find("PDF 原页与留白")
+	if !ok {
+		t.Fatal("PDF page sheet missing")
+	}
+	tester.UsePointer(ui.PointerPen, .55)
+	drag(sheet.X+50, sheet.Y+100, sheet.X+135, sheet.Y+150)
+	if len(app.drawing.data.Pages[docID+":2"]) != 1 {
+		t.Fatalf("PDF ink should belong to current page: %+v", app.drawing.data.Pages)
+	}
+	tester.UsePointer(ui.PointerMouse, 0)
+	click("框选摘录")
+	tester.FingerDown(ui.Point{X: sheet.X + 88, Y: sheet.Y + 175})
+	tester.FingerMove(ui.Point{X: sheet.X + 185, Y: sheet.Y + 210})
+	tester.FingerMove(ui.Point{X: sheet.X + 280, Y: sheet.Y + 260})
+	tester.FingerUp(ui.Point{X: sheet.X + 280, Y: sheet.Y + 260})
+	if len(app.tree.book.Notes) != 1 || app.mode != pdfMode {
+		t.Fatalf("excerpt should create a real note while staying in pdfMode: notes=%+v mode=%d", app.tree.book.Notes, app.mode)
+	}
+	excerptNote := app.tree.book.Notes[0]
+	if !strings.HasPrefix(excerptNote.ID, "user-") || excerptNote.Page == nil || *excerptNote.Page != 3 || excerptNote.Clip == "" || len(excerptNote.HighlightRects) != 1 {
+		t.Fatalf("unexpected excerpt note metadata: %+v", excerptNote)
+	}
+	if store.MediaPath(excerptNote.Clip) == "" {
+		t.Fatalf("expected cropped clip PNG in media/, clip=%q", excerptNote.Clip)
+	}
+	if !tester.HasText("已摘录为笔记卡片") || !tester.HasText("分屏查看") {
+		t.Fatalf("expected action toast with 分屏查看, got texts=%v", tester.Texts())
+	}
+	click("分屏查看")
+	if app.mode != splitMode {
+		t.Fatalf("expected 分屏查看 action to enter splitMode, got %d", app.mode)
+	}
+	click("下一页")
+	if app.pdf.page != index+1 || len(app.drawing.data.Pages[docID+":3"]) != 0 {
+		t.Fatal("page navigation did not isolate annotations")
+	}
+	click("P.3 ↗")
+	if app.pdf.page != index || app.pdfHighlightNoteID != excerptNote.ID {
+		t.Fatalf("backlink did not restore source page and highlight note: page=%d hl=%q want=%q", app.pdf.page, app.pdfHighlightNoteID, excerptNote.ID)
+	}
+	grip, ok := tester.Find("Divider")
+	if !ok {
+		t.Fatal("split grip missing")
+	}
+	ratio := app.splitRatio
+	gx, gy := grip.X+grip.W/2, grip.Y+grip.H/2
+	tester.FingerDown(ui.Point{X: gx, Y: gy})
+	tester.FingerMove(ui.Point{X: gx + 30, Y: gy})
+	tester.FingerMove(ui.Point{X: gx + 65, Y: gy})
+	tester.FingerUp(ui.Point{X: gx + 65, Y: gy})
+	if app.splitRatio <= ratio+.04 {
+		t.Fatalf("split ratio did not follow drag: %v -> %v", ratio, app.splitRatio)
+	}
+}
+
+func TestPDFResolutionFollowsViewportAndSettles(t *testing.T) {
+	const width, height, aspect = 420, 600, 1.414
+	app := &workspace{pdfDensity: 2}
+	ref := pageRef{"doc", 0}
+	fit := pdfRasterSide(width, height, aspect, 0, 1, app.pdfDensity)
+	if narrow := pdfRasterSide(210, height, aspect, 0, 1, app.pdfDensity); narrow >= fit {
+		t.Fatalf("narrower viewport requested %d px, full viewport %d px", narrow, fit)
+	}
+	app.pdf.cache = map[pageRef]renderedPDFPage{ref: {
+		side: fit, aspect: aspect, light: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 10, 10))),
+	}}
+	var requested int
+	tester := ui.NewTester(func() {
+		app.ensureReactive()
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			ui.Dynamic(func() {
+				app.trackPDF()
+				_, requested = app.pdfResolution(ref, width, height)
+			})
+		})
+	}, width, height)
+	tester.Frame()
+	app.pdf.zoom = 2
+	app.notifyPDF()
+	tester.Advance(160 * time.Millisecond)
+	if requested != fit {
+		t.Fatalf("requested %d px during the settle period, want %d px", requested, fit)
+	}
+	tester.Advance(20 * time.Millisecond)
+	if sharper := pdfRasterSide(width, height, aspect, 0, 2, app.pdfDensity); requested != sharper || sharper <= fit {
+		t.Fatalf("requested %d px after zoom, want %d px (fit was %d px)", requested, sharper, fit)
+	}
+	app.splitDragging = true
+	app.notifyPDF()
+	tester.Frame()
+	tester.Advance(250 * time.Millisecond)
+	if requested != fit {
+		t.Fatalf("requested %d px during split drag, want %d px", requested, fit)
+	}
+}
+
+func TestPDFFastTurnsKeepPreviousPageWhileLoading(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{ID: "book", Title: "函数", Documents: []notebook.Document{
+		{ID: "doc", Title: "函数"},
+		{ID: "other", Title: "另一个文档"},
+	}}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	oldColor, targetColor := color.RGBA{234, 198, 132, 255}, color.RGBA{106, 143, 198, 255}
+	renderedPage := func(fill color.RGBA) renderedPDFPage {
+		raster := image.NewRGBA(image.Rect(0, 0, 450, 600))
+		draw.Draw(raster, raster.Bounds(), image.NewUniform(fill), image.Point{}, draw.Src)
+		return renderedPDFPage{light: ui.NewBitmap(raster), count: 4}
+	}
+	app.pdf.cache = map[pageRef]renderedPDFPage{{"doc", 0}: renderedPage(oldColor)}
+	app.pdf.counts = map[string]int{"doc": 4}
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	click := func(label string) {
+		t.Helper()
+		if err := tester.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkPage := func(want color.RGBA) ui.Rect {
+		t.Helper()
+		sheet, ok := tester.Find("PDF 原页与留白")
+		if !ok {
+			t.Fatal("PDF page disappeared while turning pages")
+		}
+		if got := tester.Image().RGBAAt(int(sheet.X+50), int(sheet.Y+150)); got != want {
+			t.Fatalf("PDF pixel = %v, want %v", got, want)
+		}
+		if _, ok := tester.Find("钢笔"); !ok {
+			t.Fatal("PDF annotation toolbar disappeared while turning pages")
+		}
+		return sheet
+	}
+	checkPage(oldColor)
+	click("钢笔")
+	click("下一页")
+	click("下一页")
+	app.pdf.cache[pageRef{"doc", 1}] = renderedPage(targetColor)
+	tester.Frame()
+	sheet := checkPage(oldColor)
+	if app.pdf.page != 2 || !tester.HasText("正在加载第 3 页…") {
+		t.Fatal("loading feedback did not follow the newest page request")
+	}
+	tester.UsePointer(ui.PointerPen, .7)
+	tester.Press(ui.Point{X: sheet.X + 50, Y: sheet.Y + 120}, 0)
+	tester.MoveTo(ui.Point{X: sheet.X + 140, Y: sheet.Y + 140})
+	tester.Release(ui.Point{X: sheet.X + 140, Y: sheet.Y + 140})
+	if len(app.drawing.data.Pages) != 0 {
+		t.Fatal("the temporary preview accepted annotations")
+	}
+
+	app.pdf.cache[pageRef{"doc", 2}] = renderedPage(targetColor)
+	tester.Frame()
+	checkPage(targetColor)
+	if tester.HasText("正在加载第 3 页…") {
+		t.Fatal("loading feedback remained after the target page appeared")
+	}
+	app.setPDFDocument("other")
+	tester.Frame()
+	if _, ok := tester.Find("PDF 原页与留白"); ok {
+		t.Fatal("the new document displayed a page from the previous document")
+	}
+}
+
+func TestMarkerOverlapAndPartialEraser(t *testing.T) {
+	first := inkStroke{Color: "#F4C545", Width: 14, Marker: true, Points: []inkPoint{{X: 25, Y: 50}, {X: 160, Y: 50}}}
+	second := inkStroke{Color: first.Color, Width: 14, Marker: true, Points: []inkPoint{{X: 90, Y: 20}, {X: 90, Y: 82}}}
+	data := drawingState{data: notebook.Drawing{Ink: []inkStroke{first, second}}}
+	tester := ui.NewTester(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, b ui.Rect) {
+			data.drawInk(p, b, light, "", b.X, b.Y, 1, &data.canvas)
+		})
+	}, 180, 100)
+	tester.Frame()
+	pixels := tester.Image()
+	single, overlap := pixels.RGBAAt(55, 50), pixels.RGBAAt(90, 50)
+	if single == (color.RGBA{255, 255, 255, 255}) || single != overlap {
+		t.Fatalf("marker opacity changed at overlap: single=%v overlap=%v", single, overlap)
+	}
+	split, changed := eraseStrokes([]inkStroke{first}, []inkPoint{{X: 90, Y: 35}, {X: 90, Y: 65}}, 8, false)
+	if !changed || len(split) != 2 || split[0].Points[len(split[0].Points)-1].X >= 90 || split[1].Points[0].X <= 90 {
+		t.Fatalf("partial eraser did not split a long segment: %+v", split)
+	}
+	whole, changed := eraseStrokes([]inkStroke{first}, []inkPoint{{X: 90, Y: 35}, {X: 90, Y: 65}}, 8, true)
+	if !changed || len(whole) != 0 {
+		t.Fatalf("whole-stroke eraser did not remove the stroke: %+v", whole)
+	}
+}
+
+func TestLassoRecolorAndDeleteInk(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{ID: "book", Title: "数学"}
+	initial := notebook.Drawing{Ink: []inkStroke{{Width: 3, Points: []inkPoint{{X: -20, Y: 50}, {X: 130, Y: 50}}}}}
+	if err := app.store.SaveDrawing(book.ID, initial); err != nil {
+		t.Fatal(err)
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	app.selectInk([]inkPoint{{X: 30, Y: 35}, {X: 70, Y: 35}, {X: 70, Y: 65}, {X: 30, Y: 65}})
+	app.editLasso("color")
+	saved, err := app.store.ReadDrawing(book.ID)
+	if err != nil || len(saved.Ink) != 1 || saved.Ink[0].Color == "" {
+		t.Fatalf("lasso did not recolor selected stroke: %+v, %v", saved, err)
+	}
+
+	app.selectInk([]inkPoint{{X: 30, Y: 35}, {X: 70, Y: 35}, {X: 70, Y: 65}, {X: 30, Y: 65}})
+	app.editLasso("delete")
+	saved, err = app.store.ReadDrawing(book.ID)
+	if err != nil || len(saved.Ink) != 0 {
+		t.Fatalf("lasso did not delete selected stroke: %+v, %v", saved, err)
+	}
+}
+
+func TestClickablePDFPageJumpAndHighlight(t *testing.T) {
+	page3 := int64(3)
+	colorBlue := 2
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.settings.GraphLayout = notebook.LayoutBoard
+	app.settings.SidebarCollapsed = true
+
+	book := notebook.Book{
+		ID:    "pdf-jump-book",
+		Title: "数项级数笔记",
+		Documents: []notebook.Document{{
+			ID:       "doc-1",
+			Title:    "高等数学讲义",
+			LastPage: 1,
+			TOC: []notebook.TOCEntry{
+				{Title: "第一章 函数与极限", Page: 1, Level: 0},
+				{Title: "第三节 常数项级数", Page: 3, Level: 1},
+			},
+		}},
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "常数项级数", Children: []string{"sec"}},
+			{ID: "sec", Title: "核心公式", Children: []string{"n1"}},
+			{
+				ID:        "n1",
+				Title:     "比值判别法",
+				Body:      "若后项比前项极限小于1则收敛",
+				Page:      &page3,
+				BookTitle: "高等数学讲义",
+				Color:     &colorBlue,
+				Tags:      []string{"高频考点"},
+				HighlightRects: []notebook.HighlightRect{
+					{Page: 3, X: 78.47, Y: 180.36, W: 172.95, H: 89.92},
+				},
+			},
+		},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.scale = 1
+	app.canvasReady = true
+	app.recenter = true
+
+	pageImg := image.NewRGBA(image.Rect(0, 0, 595, 842))
+	draw.Draw(pageImg, pageImg.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc-1", 0}: {light: bmp, night: bmp, count: 6},
+		{"doc-1", 2}: {light: bmp, night: bmp, count: 6},
+	}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// Click the P.3 ↗ badge directly on the canvas card.
+	if err := tester.Click("P.3 ↗"); err != nil {
+		t.Fatalf("click canvas P.3 ↗ badge: %v", err)
+	}
+	if app.pdf.page != 2 {
+		t.Fatalf("expected 0-based pdf page=2 (P.3), got %d", app.pdf.page)
+	}
+	if app.pdfHighlightNoteID != "n1" {
+		t.Fatalf("expected pdfHighlightNoteID=n1, got %q", app.pdfHighlightNoteID)
+	}
+	if app.mode != splitMode {
+		t.Fatalf("expected jumpToNotePDF to switch canvasMode -> splitMode, got %v", app.mode)
+	}
+	if app.page != browse {
+		t.Fatalf("expected clicking P.3 ↗ badge not to open detail modal, got page=%v", app.page)
+	}
+	if !tester.HasText("清除高亮定位") && !tester.HasText("比值判别法") {
+		t.Fatal("expected PDF highlight clear pill after jump")
+	}
+
+	// Clicking clear-highlight pill clears pdfHighlightNoteID.
+	if err := tester.Click("清除高亮定位"); err != nil {
+		t.Fatalf("click 清除高亮定位: %v", err)
+	}
+	if app.pdfHighlightNoteID != "" {
+		t.Fatalf("expected pdfHighlightNoteID cleared, got %q", app.pdfHighlightNoteID)
+	}
+
+	// Open PDF TOC popover and jump to page 1.
+	if err := tester.Click("目录"); err != nil {
+		t.Fatalf("click 目录: %v", err)
+	}
+	if !app.pdfTOCOpen || !tester.HasText("文档目录") {
+		t.Fatal("expected PDF TOC popover to open")
+	}
+	if err := tester.Click("第一章 函数与极限"); err != nil {
+		t.Fatalf("click TOC entry: %v", err)
+	}
+	if app.pdf.page != 0 || app.pdfTOCOpen {
+		t.Fatalf("TOC jump failed: page=%d tocOpen=%v", app.pdf.page, app.pdfTOCOpen)
+	}
+
+	// Open Detail focus reader and verify clickable "第 3 页 ↗" closes modal & jumps back to page 3 with highlight.
+	app.openNote("n1")
+	tester.Frame()
+	if app.page != detail {
+		t.Fatalf("expected detail modal open, got %v", app.page)
+	}
+	if !tester.HasText("高等数学讲义") || !tester.HasText("#高频考点") {
+		t.Fatalf("expected BookTitle and #tag pill in detail reader; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("第 3 页 ↗"); err != nil {
+		t.Fatalf("click detail 第 3 页 ↗: %v", err)
+	}
+	if app.page != browse || app.pdf.page != 2 || app.pdfHighlightNoteID != "n1" {
+		t.Fatalf("detail PDF jump failed: pageScreen=%v pdfPage=%d hl=%q", app.page, app.pdf.page, app.pdfHighlightNoteID)
+	}
+
+	// Safe behavior when a notebook has no PDF documents attached.
+	noDocApp := &workspace{store: notebook.NewStore(t.TempDir())}
+	noDocApp.setLibrary(notebook.Library{Books: []notebook.Book{{
+		ID:    "no-pdf",
+		Title: "纯笔记",
+		Roots: []string{"x1"},
+		Notes: []notebook.Note{{ID: "x1", Title: "无原文", Page: &page3}},
+	}}}, "no-pdf")
+	noDocApp.jumpToNotePDF(noDocApp.tree.notes["x1"])
+	if noDocApp.pdfHighlightNoteID != "" || noDocApp.message == "" {
+		t.Fatalf("expected safe toast when no PDF attached: hl=%q msg=%q", noDocApp.pdfHighlightNoteID, noDocApp.message)
+	}
+}
+
+func TestDrawAndEraseDirectlyOverCardsWithPenAndMouse(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.settings.GraphLayout = notebook.LayoutBoard
+	app.settings.SidebarCollapsed = true
+
+	book := notebook.Book{
+		ID:    "ink-over-cards",
+		Title: "手写标注测试",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "手写标注测试", Children: []string{"sec"}},
+			{ID: "sec", Title: "专题框架", Children: []string{"c1"}},
+			{ID: "c1", Title: "可涂写卡片", Body: "卡片正文区域\n支持直接在卡片上方批注与荧光标记"},
+		},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.scale = 1
+	app.canvasReady = true
+	app.recenter = true
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	cardRect, ok := tester.Find("可涂写卡片")
+	if !ok {
+		t.Fatal("could not locate card on canvas")
+	}
+	beforeImg := tester.Image()
+
+	// 1. In browse (panTool) mode, stylus (PointerPen) directly on the card draws immediately ON TOP of the card.
+	cx := cardRect.X + cardRect.W*0.25
+	cy := cardRect.Y + cardRect.H*0.65
+	tester.UsePointer(ui.PointerPen, 0.7)
+	tester.Press(ui.Point{X: cx, Y: cy}, 0)
+	tester.MoveTo(ui.Point{X: cx + 40, Y: cy + 4})
+	tester.MoveTo(ui.Point{X: cx + 90, Y: cy + 8})
+	tester.Release(ui.Point{X: cx + 90, Y: cy + 8})
+	tester.Frame()
+
+	if len(app.drawing.data.Ink) != 1 {
+		t.Fatalf("expected 1 stylus stroke drawn directly over card, got %d", len(app.drawing.data.Ink))
+	}
+	if app.page != browse {
+		t.Fatalf("drawing on card must not open detail view, got page=%v", app.page)
+	}
+
+	// Verify ink pixels actually rendered ON TOP of the opaque card interior (DrawOver, not buried behind card).
+	afterImg := tester.Image()
+	changed := 0
+	for py := int(cy) - 8; py <= int(cy)+16; py++ {
+		for px := int(cx) + 4; px <= int(cx)+86; px++ {
+			if beforeImg.RGBAAt(px, py) != afterImg.RGBAAt(px, py) {
+				changed++
+			}
+		}
+	}
+	if changed < 20 {
+		t.Fatalf("expected visible ink pixels drawn on top of card interior, got only %d changed pixels", changed)
+	}
+
+	// 2. Stylus barrel / tail eraser (PointerPen + Button 1) erases the stroke directly on top of the card.
+	tester.PressButton(ui.Point{X: cx + 20, Y: cy + 2}, 1, 1)
+	tester.MoveTo(ui.Point{X: cx + 60, Y: cy + 6})
+	tester.ReleaseButton(ui.Point{X: cx + 60, Y: cy + 6}, 1)
+	tester.Frame()
+	if len(app.drawing.data.Ink) != 0 {
+		t.Fatalf("expected stylus eraser button to erase stroke over card, got %d remaining", len(app.drawing.data.Ink))
+	}
+
+	// 3. With mouse + penTool selected, drawing across the card also paints directly over the card without clicking it.
+	tester.UsePointer(ui.PointerMouse, 0)
+	app.drawing.dockOpen = true
+	app.drawing.tool = penTool
+	app.notifyInk()
+	tester.Frame()
+	tester.Press(ui.Point{X: cx, Y: cy}, 0)
+	tester.MoveTo(ui.Point{X: cx + 75, Y: cy + 10})
+	tester.Release(ui.Point{X: cx + 75, Y: cy + 10})
+	tester.Frame()
+	if len(app.drawing.data.Ink) != 1 || app.page != browse {
+		t.Fatalf("expected mouse penTool stroke directly over card without opening card: ink=%d page=%v", len(app.drawing.data.Ink), app.page)
+	}
+
+	// 4. Cmd+Z / Cmd+Shift+Z undo & redo ink strokes cleanly.
+	tester.Key(ui.Cmd, ui.KeyZ)
+	if len(app.drawing.data.Ink) != 0 {
+		t.Fatalf("expected Cmd+Z to undo stroke, got %d strokes", len(app.drawing.data.Ink))
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyZ)
+	if len(app.drawing.data.Ink) != 1 {
+		t.Fatalf("expected Cmd+Shift+Z to redo stroke, got %d strokes", len(app.drawing.data.Ink))
+	}
+
+	// 5. Clicking "浏览与选择" in inkDock (or pressing Esc) exits penTool back to panTool cleanly.
+	if err := tester.Click("浏览与选择"); err != nil {
+		t.Fatalf("click 浏览与选择: %v", err)
+	}
+	if app.drawing.tool != panTool {
+		t.Fatalf("expected 浏览与选择 to switch back to panTool, got %v", app.drawing.tool)
+	}
+	app.drawing.tool = markerTool
+	app.notifyInk()
+	tester.Frame()
+	tester.Key(0, ui.KeyEscape)
+	if app.drawing.tool != panTool {
+		t.Fatalf("expected Escape to exit markerTool back to panTool, got %v", app.drawing.tool)
+	}
+
+	// 6. Editing an excerpt-only note prefills draftBody with Excerpt instead of blank.
+	app.tree.notes["ex1"] = notebook.Note{ID: "ex1", Title: "纯摘录卡", Excerpt: "原始PDF摘录文本"}
+	app.selected = "ex1"
+	app.startEditNote()
+	if app.draftBody != "原始PDF摘录文本" {
+		t.Fatalf("expected startEditNote to prefill Excerpt for excerpt-only note, got %q", app.draftBody)
+	}
+}
+
+func TestAndroidTabletStylusBrowseAndMultiTouchGestures(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	book := notebook.Book{
+		ID:    "tablet-book",
+		Title: "平板适配测试",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "总览", Children: []string{"c1", "c2"}},
+			{ID: "c1", Title: "重点卡片一", Body: "用于测试触控笔浏览与手势"},
+			{ID: "c2", Title: "重点卡片二", Body: "用于测试防误触与返回键"},
+		},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.scale = 1
+	app.canvasReady = true
+	app.recenter = true
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. Default state: instant stylus draw is enabled.
+	if !app.stylusDrawsOnCanvas() || !app.stylusDrawsOnPDF() {
+		t.Fatal("expected default stylus auto-draw to be enabled")
+	}
+
+	// Open dock and click "浏览与选择": stylus switches cleanly into pointer/browse mode.
+	if err := tester.Click("打开笔盒"); err != nil {
+		t.Fatalf("open ink dock: %v", err)
+	}
+	if err := tester.Click("浏览与选择"); err != nil {
+		t.Fatalf("click 浏览与选择: %v", err)
+	}
+	if app.stylusDrawsOnCanvas() || app.stylusDrawsOnPDF() {
+		t.Fatal("expected 浏览与选择 in inkDock to put stylus into pointer/browse mode")
+	}
+	// With stylus in browse mode, tapping a card selects it instead of drawing ink.
+	card2, ok := tester.Find("重点卡片二")
+	if !ok {
+		t.Fatal("missing card 重点卡片二")
+	}
+	tester.UsePointer(ui.PointerPen, 0.5)
+	tester.Press(ui.Point{X: card2.X + card2.W/2, Y: card2.Y + card2.H/2}, 0)
+	tester.Release(ui.Point{X: card2.X + card2.W/2, Y: card2.Y + card2.H/2})
+	tester.Frame()
+	if len(app.drawing.data.Ink) != 0 || app.selected != "c2" {
+		t.Fatalf("expected stylus tap in browse mode to select card c2 without drawing ink: ink=%d sel=%q", len(app.drawing.data.Ink), app.selected)
+	}
+
+	// 2. Toggle "触控笔提笔即写" OFF in Settings and verify persistence.
+	tester.UsePointer(ui.PointerMouse, 0)
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("open settings: %v", err)
+	}
+	if err := tester.Click("切换触控笔提笔即写"); err != nil {
+		t.Fatalf("toggle 切换触控笔提笔即写: %v", err)
+	}
+	if saved, err := app.store.ReadSettings(); err != nil || !saved.PenTapToSelect {
+		t.Fatalf("expected PenTapToSelect=true persisted, got %+v err=%v", saved, err)
+	}
+	tester.Key(0, ui.KeyBack)
+	if app.preferencesOpen {
+		t.Fatal("expected Android KeyBack to close settings")
+	}
+	if err := tester.Click("收起笔盒"); err != nil {
+		t.Fatalf("close dock: %v", err)
+	}
+	if app.stylusDrawsOnCanvas() {
+		t.Fatal("with PenTapToSelect enabled and dock closed, stylus must stay in browse mode")
+	}
+
+	// 3. Simultaneous two-finger pinch + midpoint pan on canvas.
+	panXBefore, panYBefore := app.panX, app.panY
+	tester.Pinch(ui.Point{X: 500, Y: 350}, 1.02)
+	tester.Advance(16 * time.Millisecond)
+	tester.Pinch(ui.Point{X: 560, Y: 395}, 1.02)
+	if app.panX < panXBefore+30 || app.panY < panYBefore+20 {
+		t.Fatalf("two-finger midpoint shift did not pan canvas: (%g,%g) -> (%g,%g)", panXBefore, panYBefore, app.panX, app.panY)
+	}
+
+	// 4. Finger pan/tap over a card while penTool is active must NOT select/open the card.
+	app.drawing.dockOpen = true
+	app.drawing.tool = penTool
+	app.selected = "c1"
+	app.page = browse
+	app.notifyAll()
+	tester.Frame()
+	c2Rect, ok := tester.Find("重点卡片二")
+	if !ok {
+		t.Fatal("missing card 重点卡片二 during penTool")
+	}
+	tester.FingerDown(ui.Point{X: c2Rect.X + 20, Y: c2Rect.Y + 20})
+	tester.FingerMove(ui.Point{X: c2Rect.X + 42, Y: c2Rect.Y + 22})
+	tester.FingerUp(ui.Point{X: c2Rect.X + 42, Y: c2Rect.Y + 22})
+	tester.Frame()
+	if app.selected != "c1" || app.page != browse {
+		t.Fatalf("finger pan while penTool active must not select/open card: sel=%q page=%v", app.selected, app.page)
+	}
+
+	// 5. Android KeyBack exits penTool, clears lasso, and cancels editing cleanly.
+	tester.Key(0, ui.KeyBack)
+	if app.drawing.tool != panTool {
+		t.Fatalf("expected Android KeyBack to exit penTool, got %v", app.drawing.tool)
+	}
+	app.drawing.lasso = []inkPoint{{X: 0, Y: 0}, {X: 20, Y: 0}, {X: 20, Y: 20}}
+	app.drawing.selected = []int{0}
+	app.notifyInk()
+	tester.Frame()
+	tester.Key(0, ui.KeyBack)
+	if len(app.drawing.selected) != 0 || len(app.drawing.lasso) != 0 {
+		t.Fatal("expected Android KeyBack to clear lasso selection")
+	}
+	app.startEditNote()
+	tester.Frame()
+	tester.Key(0, ui.KeyBack)
+	if app.editing() {
+		t.Fatal("expected Android KeyBack to cancel note editing")
+	}
+}
+
+func TestAndroidTabletPortraitSplitAndTouchTargets(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	book := notebook.Book{
+		ID:        "tablet-split",
+		Title:     "高等数学",
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "泰勒公式", Body: "拉格朗日余项与佩亚诺余项"}},
+		Documents: []notebook.Document{{ID: "doc1", Title: "教材 PDF"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	pageImage := image.NewRGBA(image.Rect(0, 0, 600, 800))
+	draw.Draw(pageImage, pageImage.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	page := ui.NewBitmap(pageImage)
+	app.pdf.cache = map[pageRef]renderedPDFPage{{"doc1", 0}: {light: page, night: page, count: 10}}
+
+	// 1. Portrait 11" Android tablet (800x1280): entering Split Mode auto-hides sidebar transiently
+	// and uses top/bottom vertical split with a touch-sized draggable horizontal divider.
+	tester := ui.NewTester(app.view, 800, 1280)
+	tester.Frame()
+	if err := tester.Click("分屏"); err != nil {
+		t.Fatalf("enter split mode on portrait tablet: %v", err)
+	}
+	if !app.sidebarHiddenForSplit || app.settings.SidebarCollapsed {
+		t.Fatalf("expected transient sidebar hide on narrow portrait split without persisting SidebarCollapsed: hidden=%v persisted=%v",
+			app.sidebarHiddenForSplit, app.settings.SidebarCollapsed)
+	}
+	vGrip, ok := tester.Find("Divider")
+	if !ok {
+		t.Fatal("expected portrait tablet split mode to render vertical split grip 拖动调整分屏高度")
+	}
+	if vGrip.H < 14 {
+		t.Fatalf("expected touch-friendly vertical split grip height >= 14dp, got %g", vGrip.H)
+	}
+	ratioBefore := app.splitRatio
+	gx, gy := vGrip.X+vGrip.W/2, vGrip.Y+vGrip.H/2
+	tester.FingerDown(ui.Point{X: gx, Y: gy})
+	tester.FingerMove(ui.Point{X: gx, Y: gy + 55})
+	tester.FingerMove(ui.Point{X: gx, Y: gy + 110})
+	tester.FingerUp(ui.Point{X: gx, Y: gy + 110})
+	if app.splitRatio <= ratioBefore+0.05 {
+		t.Fatalf("vertical split ratio did not follow drag: %v -> %v", ratioBefore, app.splitRatio)
+	}
+
+	// Verify touch-friendly PDF navigation & margin grip sizes.
+	nextBtn, ok := tester.Find("下一页")
+	if !ok || nextBtn.W < 34 || nextBtn.H < 34 {
+		t.Fatalf("expected touch-friendly PDF 下一页 button >= 34dp, got ok=%v rect=%+v", ok, nextBtn)
+	}
+	if err := tester.Click("批注留白"); err != nil {
+		t.Fatalf("open margin: %v", err)
+	}
+	mGrip, ok := tester.Find("拖动调整留白宽度")
+	if !ok || mGrip.W < 18 {
+		t.Fatalf("expected touch-friendly PDF margin grip >= 18dp, got ok=%v rect=%+v", ok, mGrip)
+	}
+
+	// Verify focal-point pinch zoom on PDF keeps the pinched lower-right corner in view by advancing scroll.
+	sheet, ok := tester.Find("PDF 原页与留白")
+	if !ok {
+		t.Fatal("PDF sheet missing in portrait split")
+	}
+	tester.Pinch(ui.Point{X: sheet.X + sheet.W*0.8, Y: sheet.Y + sheet.H*0.8}, 2.2)
+	if app.pdf.zoom < 2.0 || app.pdf.scroll.Y() <= 0 {
+		t.Fatalf("expected focal-point PDF pinch zoom to scale and scroll toward pinched point: zoom=%g scroll=%+v", app.pdf.zoom, app.pdf.scroll)
+	}
+
+	// Clicking 展开侧边栏 restores sidebar cleanly without mutating persisted SidebarCollapsed.
+	if err := tester.Click("展开侧边栏"); err != nil {
+		t.Fatalf("expand sidebar: %v", err)
+	}
+	if app.sidebarHiddenForSplit || app.settings.SidebarCollapsed {
+		t.Fatalf("expected 展开侧边栏 to restore sidebar cleanly: hidden=%v persisted=%v", app.sidebarHiddenForSplit, app.settings.SidebarCollapsed)
+	}
+
+	// 2. Soft keyboard open (bottom inset 380dp): note editor modal stays inside safe area so 保存 button is reachable.
+	tester.SetInsets(28, 0, 380, 0)
+	app.page = detail
+	app.startEditNote()
+	tester.Frame()
+	saveBtn, ok := tester.Find("保存")
+	if !ok {
+		t.Fatal("保存 button missing when soft keyboard insets active")
+	}
+	if saveBtn.Y+saveBtn.H > 1280-380 {
+		t.Fatalf("保存 button clipped behind soft keyboard: bottom=%g > safeBottom=%d", saveBtn.Y+saveBtn.H, 1280-380)
+	}
+
+	// 3. Landscape 11" Android tablet (1280x800): uses horizontal side-by-side split with 16dp grip.
+	land := ui.NewTester(app.view, 1280, 800)
+	app.editMode = editNone
+	app.page = browse
+	app.mode = splitMode
+	land.Frame()
+	hGrip, ok := land.Find("Divider")
+	if !ok || hGrip.W < 14 {
+		t.Fatalf("expected landscape tablet horizontal split grip >= 14dp, got ok=%v rect=%+v", ok, hGrip)
+	}
+}
+
+func TestWave1PersistLastBookAndPDFPage(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	b1 := notebook.Book{ID: "b1", Title: "第一本", Roots: []string{"n1"}, Notes: []notebook.Note{{ID: "n1", Title: "A"}}}
+	b2 := notebook.Book{
+		ID:        "b2",
+		Title:     "第二本",
+		Roots:     []string{"n2"},
+		Notes:     []notebook.Note{{ID: "n2", Title: "B"}},
+		Documents: []notebook.Document{{ID: strings.Repeat("a", 64), Title: "Doc", LastPage: 1}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{b1, b2}}, "")
+	if err := store.SaveSettings(app.settings); err != nil {
+		t.Fatal(err)
+	}
+	// Persist book shards so SaveDocumentPage can update b2 on disk.
+	tmpPDF := filepath.Join(t.TempDir(), "doc.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2 = res.Library.Books[0]
+	docID := b2.Documents[0].ID
+
+	app.setLibrary(notebook.Library{Books: []notebook.Book{b1, b2}}, b2.ID)
+	savedSettings, err := store.ReadSettings()
+	if err != nil || savedSettings.LastBookID != b2.ID {
+		t.Fatalf("expected LastBookID=%q persisted, got %+v err=%v", b2.ID, savedSettings, err)
+	}
+	app.setPDFPage(6) // 0-based page 6 -> 1-based LastPage 7
+	reloaded, err := store.Book(b2.ID)
+	if err != nil || len(reloaded.Documents) != 1 || reloaded.Documents[0].ID != docID || reloaded.Documents[0].LastPage != 7 {
+		t.Fatalf("expected LastPage=7 persisted, got %+v err=%v", reloaded.Documents, err)
+	}
+}
+
+func TestWave1OutlineSplitDockAndPenZoneBlocked(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	app.settings.GraphLayout = notebook.LayoutOutline
+	book := notebook.Book{
+		ID:        "outline-split",
+		Title:     "大纲分屏",
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "节点一", Body: "正文"}},
+		Documents: []notebook.Document{{ID: "doc1", Title: "讲义"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.mode = splitMode
+	pageImage := image.NewRGBA(image.Rect(0, 0, 400, 600))
+	page := ui.NewBitmap(pageImage)
+	app.pdf.cache = map[pageRef]renderedPDFPage{{"doc1", 0}: {light: page, night: page, count: 5}}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	if _, ok := tester.Find("钢笔"); !ok {
+		t.Fatal("expected Outline split mode to host inkDock on PDF pane")
+	}
+
+	app.pdfTOCOpen = true
+	if !app.penZonesBlocked() {
+		t.Fatal("expected penZonesBlocked when pdfTOCOpen is true")
+	}
+	app.pdfTOCOpen = false
+	app.cardMenuOpen = true
+	if !app.penZonesBlocked() {
+		t.Fatal("expected penZonesBlocked when cardMenuOpen is true")
+	}
+}
+
+func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
+	storeDir := t.TempDir()
+	store := notebook.NewStore(storeDir)
+	app := &workspace{store: store}
+	encodeSolidPNG := func(w, h int, col color.RGBA) []byte {
+		im := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(im, im.Bounds(), image.NewUniform(col), image.Point{}, draw.Src)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, im); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	img1Bytes := encodeSolidPNG(20, 20, color.RGBA{255, 0, 0, 255})
+	img2Bytes := encodeSolidPNG(24, 24, color.RGBA{0, 128, 255, 255})
+	mediaDir := filepath.Join(storeDir, "media")
+	_ = os.MkdirAll(mediaDir, 0700)
+	_ = os.WriteFile(filepath.Join(mediaDir, "a1.png"), img1Bytes, 0600)
+	_ = os.WriteFile(filepath.Join(mediaDir, "a2.png"), img2Bytes, 0600)
+
+	book := notebook.Book{
+		ID:    "w3-book",
+		Title: "Wave3 测试",
+		Roots: []string{"g1", "c1"},
+		Notes: []notebook.Note{
+			{ID: "g1", Title: "一级分组", Children: []string{"g2"}},
+			{ID: "g2", Title: "二级分组", Children: []string{"g3"}},
+			{ID: "g3", Title: "三级分组", Body: "有正文", Children: []string{"c1"}, Clip: "a1.png", Blocks: []notebook.ContentBlock{
+				{Spans: []notebook.TextSpan{{Text: "富文本量子力学"}}},
+				{Image: "a2.png"},
+			}},
+			{ID: "c1", Title: "目标子节点", Body: "普通文本"},
+		},
+		Documents: []notebook.Document{{ID: "doc1", Title: "讲义全文"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	pageImg := image.NewRGBA(image.Rect(0, 0, 400, 600))
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {light: bmp, night: bmp, count: 8},
+		{"doc1", 7}: {light: bmp, night: bmp, count: 8},
+	}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+
+	// 1. Spans search + "搜索结果 · N" + "清空搜索" + Cmd+F.
+	app.query = "量子力学"
+	app.notifyAll()
+	tester.Frame()
+	if !tester.HasText("搜索结果 · 1") || !tester.HasText("富文本量子力学") {
+		t.Fatalf("expected Spans search hit and snippet, texts=%v", tester.Texts())
+	}
+	app.query = "不存在的词条"
+	app.notifyAll()
+	tester.Frame()
+	if !tester.HasText("清空搜索") {
+		t.Fatal("expected 清空搜索 button on zero results")
+	}
+	if err := tester.Click("清空搜索"); err != nil {
+		t.Fatalf("click 清空搜索: %v", err)
+	}
+	if app.query != "" {
+		t.Fatalf("expected query cleared, got %q", app.query)
+	}
+
+	// Cmd+F expands collapsed sidebar.
+	app.toggleSidebar()
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyF)
+	tester.Frame()
+	if app.settings.SidebarCollapsed {
+		t.Fatal("expected Cmd+F to expand collapsed sidebar")
+	}
+
+	// 2. Detail breadcrumb keeps modal open and shows leading ellipsis when depth > 2.
+	app.openNote("c1")
+	tester.Frame()
+	if !tester.HasText("…") {
+		t.Fatalf("expected leading ellipsis for 3+ ancestor breadcrumbs, texts=%v", tester.Texts())
+	}
+	if err := tester.Click("跳转到二级分组"); err != nil {
+		t.Fatalf("click breadcrumb: %v", err)
+	}
+	if app.page != detail || app.selected != "g2" {
+		t.Fatalf("expected breadcrumb click to stay in detail on g2, page=%v sel=%q", app.page, app.selected)
+	}
+
+	// 3. Multi-image viewer with zoom & 1 / 2 stepping.
+	app.openNote("g3")
+	app.preview = "a1.png"
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("1 / 2") {
+		t.Fatalf("expected multi-image 1 / 2 indicator, texts=%v", tester.Texts())
+	}
+	if err := tester.Click("放大图片"); err != nil {
+		t.Fatalf("click 放大图片: %v", err)
+	}
+	if app.previewZoom <= 1.0 {
+		t.Fatalf("expected previewZoom > 1, got %g", app.previewZoom)
+	}
+	if err := tester.Click("下一张"); err != nil {
+		t.Fatalf("click 下一张: %v", err)
+	}
+	if app.preview != "a2.png" || app.previewZoom != 1 {
+		t.Fatalf("expected second image with reset zoom, preview=%q zoom=%g", app.preview, app.previewZoom)
+	}
+	tester.Key(0, ui.KeyEscape)
+	app.page = browse
+	tester.Frame()
+
+	// 4. 100-step ink undo + Outline Cmd+Z guard + cross-page undo toast.
+	var stack []notebook.Drawing
+	for i := range 105 {
+		stack = pushDrawing(stack, notebook.Drawing{Ink: make([]inkStroke, i)})
+	}
+	if len(stack) != 100 {
+		t.Fatalf("expected 100-step drawing undo stack, got %d", len(stack))
+	}
+
+	app.mode = splitMode
+	app.setPDFPage(0)
+	app.commitStrokes("doc1:0", []inkStroke{{Width: 2, Points: []inkPoint{{X: .1, Y: .1}}}})
+	app.setPDFPage(2)
+	app.stepDrawing(true)
+	if app.pdf.page != 0 || !strings.Contains(app.message, "第 1 页") {
+		t.Fatalf("expected undo on different page to jump back to page 1 with toast, page=%d msg=%q", app.pdf.page, app.message)
+	}
+
+	// Outline Cmd+Z guard does not step drawing undo when canvasMode && LayoutOutline.
+	app.mode = canvasMode
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.commitStrokes("", []inkStroke{{Width: 2, Points: []inkPoint{{X: 10, Y: 10}}}})
+	undoBefore := len(app.drawing.undo)
+	app.notifyAll()
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyZ)
+	if len(app.drawing.undo) != undoBefore {
+		t.Fatal("Cmd+Z should not run drawing undo in Outline canvasMode")
+	}
+
+	// 5. PDF nav zoom in splitMode + clamped page jump + split persistence.
+	app.dismissMessage()
+	app.mode = splitMode
+	app.settings.GraphLayout = notebook.LayoutCards
+	app.notifyAll()
+	tester.Frame()
+	if err := tester.Click("放大 PDF"); err != nil {
+		t.Fatalf("click PDF nav zoom-in in splitMode: %v", err)
+	}
+	if app.pdf.zoom <= 1.0 {
+		t.Fatalf("expected PDF zoom > 1 in splitMode, got %g", app.pdf.zoom)
+	}
+	app.pdf.jumpPageText = "999"
+	app.notify()
+	tester.Frame()
+	field, ok := tester.Find("页码")
+	if !ok {
+		t.Fatal("missing 页码 input")
+	}
+	tester.Click("页码")
+	_ = field
+	tester.Key(0, ui.KeyEnter)
+	if app.pdf.page != 7 {
+		t.Fatalf("expected out-of-range page input clamped to 7 (page 8), got %d", app.pdf.page)
+	}
+}
+
+func TestSearchPDFTextPureGo(t *testing.T) {
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write([]byte("BT /F1 12 Tf 72 720 Td (Newton Second Law F=ma) Tj ET"))
+	_ = zw.Close()
+
+	var pdf bytes.Buffer
+	pdf.WriteString("%PDF-1.4\n")
+	pdf.WriteString("1 0 obj\n<< /Type /Page >>\nendobj\n")
+	pdf.WriteString("2 0 obj\n<< /Filter /FlateDecode >>\nstream\n")
+	pdf.Write(zbuf.Bytes())
+	pdf.WriteString("\nendstream\nendobj\n")
+	pdf.WriteString("3 0 obj\n<< /Type /Page >>\nendobj\n")
+	pdf.WriteString("4 0 obj\nstream\nBT (Gauss Law flux equation) Tj ET\nendstream\nendobj\n")
+
+	pdfPath := filepath.Join(t.TempDir(), "sample.pdf")
+	if err := os.WriteFile(pdfPath, pdf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := searchPDFTextPureGo(pdfPath, "newton second", 50)
+	if err != nil {
+		t.Fatalf("searchPDFTextPureGo failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Page != 0 || !strings.Contains(hits[0].Snippet, "Newton Second Law") {
+		t.Fatalf("unexpected compressed stream hits: %+v", hits)
+	}
+
+	hits2, err := searchPDFTextPureGo(pdfPath, "gauss law", 50)
+	if err != nil {
+		t.Fatalf("searchPDFTextPureGo plain stream failed: %v", err)
+	}
+	if len(hits2) != 1 || hits2[0].Page != 1 || !strings.Contains(hits2[0].Snippet, "Gauss Law") {
+		t.Fatalf("unexpected page 2 hits: %+v", hits2)
+	}
+}
+
+func TestPhase2PDFThumbsAndSearchInteraction(t *testing.T) {
+	docID := "doc-search-1"
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{
+		ID:        "b1",
+		Title:     "PDF 导航测试",
+		Documents: []notebook.Document{{ID: docID, Title: "讲义.pdf", LastPage: 1}},
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "笔记", Body: "正文"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.mode = splitMode
+	app.pdf.counts = map[string]int{docID: 4}
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docID, 0}: {light: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 120, 160))), count: 4, side: 160, aspect: 1.333},
+		{docID, 2}: {light: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 120, 160))), count: 4, side: 160, aspect: 1.333},
+	}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	if err := tester.Click("缩略图"); err != nil {
+		t.Fatalf("toggle thumbsOpen: %v", err)
+	}
+	if !app.pdf.thumbsOpen {
+		t.Fatal("expected pdf.thumbsOpen true")
+	}
+	if err := tester.Click("第 3 页"); err != nil {
+		t.Fatalf("click thumbnail page 3: %v", err)
+	}
+	if app.pdf.page != 2 {
+		t.Fatalf("expected page index 2 after thumbnail click, got %d", app.pdf.page)
+	}
+
+	if err := tester.Click("搜全文"); err != nil {
+		t.Fatalf("toggle searchOpen: %v", err)
+	}
+	if !app.pdf.searchOpen || !tester.HasText("搜索") {
+		t.Fatalf("expected search bar open, open=%v texts=%v", app.pdf.searchOpen, tester.Texts())
+	}
+
+	app.applyPDFSearchResult(app.pdf.searchSeq, docID, []pdfSearchHit{
+		{Page: 0, Snippet: "第 1 页命中摘要"},
+		{Page: 3, Snippet: "第 4 页命中摘要"},
+	}, nil)
+	tester.Frame()
+	if !tester.HasText("1/2") || app.pdf.page != 0 {
+		t.Fatalf("expected first search hit jumped to page 0 and counter 1/2, page=%d", app.pdf.page)
+	}
+	if err := tester.Click("下一处"); err != nil {
+		t.Fatalf("click 下一处: %v", err)
+	}
+	if app.pdf.page != 3 || app.pdf.searchIndex != 1 {
+		t.Fatalf("expected jump to page 3 (hit 1), got page=%d idx=%d", app.pdf.page, app.pdf.searchIndex)
+	}
+}
+
+func TestPDFDaemonRequestEncodesPageZero(t *testing.T) {
+	zero := 0
+	raw, err := json.Marshal(pdfDaemonRequest{
+		Path:    "a.pdf",
+		Page:    &zero,
+		MaxSide: 1000,
+		Output:  "out.png",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"page":0`) {
+		t.Fatalf("expected page 0 to be serialized explicitly, got %s", raw)
+	}
+
+	searchRaw, err := json.Marshal(pdfDaemonRequest{
+		Action:  "search",
+		Path:    "a.pdf",
+		Query:   "note",
+		MaxHits: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(searchRaw), `"page"`) {
+		t.Fatalf("expected search request with nil Page to omit page field, got %s", searchRaw)
+	}
+}

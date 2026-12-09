@@ -1,0 +1,489 @@
+package main
+
+import (
+	"fmt"
+	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"slices"
+	"strings"
+)
+
+func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, height float32) {
+	n := a.tree.notes[node.id]
+	touch := a.touchUI()
+	barH, btnH, btnPadX, fontSize, icSize := float32(34), float32(26), float32(7), float32(11.5), float32(12.5)
+	estW := float32(256)
+	if touch {
+		barH, btnH, btnPadX, fontSize, icSize = 42, 34, 10, 12.5, 14
+		estW = 304
+	}
+	barX := clamp(box.X+(box.W-estW)/2, 12, max(12, width-estW-12))
+	barY := box.Y - (barH + 8)
+	if barY < 10 {
+		barY = clamp(box.Y+box.H+8, 12, max(12, height-barH-12))
+	}
+
+	ui.Row().Key("card-action-bar").Style(
+		style.Position(style.Absolute), style.Left(barX), style.Top(barY), style.ZIndex(7),
+		style.Height(barH), style.Padding(0, 6, 0, 6), style.Gap(2), style.Align(style.Center), style.Radius(10),
+		style.Background(p.elevated), style.BorderWidth(1), style.BorderColor(p.border),
+		style.Shadow(
+			style.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+			style.BoxShadow{X: 0, Y: 8, Blur: 22, Spread: -4, Color: p.modalShadow},
+		),
+		trFloatingBar,
+	).Children(func() {
+		actionBtn := func(key, textLabel, a11yLabel string, icon *ui.SVG, danger, disabled bool, onClick func()) {
+			attr, fg, icFg := actionPillButtonAttrs(p, p.ink, danger, disabled)
+			ui.ButtonBase().Key(key).Style(
+				style.Height(btnH), style.Padding(0, btnPadX, 0, btnPadX), style.Gap(4), style.Radius(6),
+				style.Align(style.Center), style.Justify(style.Center),
+				attr,
+			).Label(a11yLabel).Tooltip(a11yLabel).Disabled(disabled).OnClick(onClick).Children(func() {
+				if icon != nil {
+					ui.Icon(icon).Style(style.Width(icSize), style.Height(icSize), style.TextColor(icFg), style.NoShrink(true))
+				}
+				if textLabel != "" {
+					ui.Text(textLabel).Style(style.FontSize(fontSize), style.FontWeight(550), style.TextColor(fg), style.SingleLine(true))
+				}
+			})
+		}
+
+		actionBtn("act-detail", "详情", "查看笔记详情", icBook, false, false, func() {
+			a.cardMenuOpen = false
+			a.page = detail
+			a.notify()
+		})
+		actionBtn("act-edit", "编辑", "编辑笔记", icEdit, false, a.busy, func() {
+			a.startEditNote()
+			a.notify()
+		})
+		actionBtn("act-child", "子笔记", "新建子笔记", icPlus, false, a.busy, func() {
+			a.startAddChild()
+			a.notify()
+		})
+		if n.ID != "" {
+			ui.Box().Style(style.Width(1), style.Height(14), style.Background(p.rule), style.Margin(0, 2))
+			actionBtn("act-del", "", "删除笔记", icSettingDelete, true, a.busy, func() {
+				a.confirmDeleteNote()
+				a.notify()
+			})
+		}
+	})
+}
+
+func (a *workspace) richGraphNode(
+	p palette,
+	key string,
+	node mapNode,
+	trail []string,
+	box ui.Rect,
+	isSelected func() bool,
+	editingMemo *ui.Memo[bool],
+	showFoldMemo *ui.Memo[bool],
+	showPageMemo *ui.Memo[bool],
+	touchScaleInvMemo *ui.Memo[float32],
+	vpEl ui.Element,
+	click func(),
+) {
+	n := a.tree.notes[node.id]
+	title := noteTitle(n)
+	rawTitle := strings.TrimSpace(n.Title)
+	bodyText := noteCardText(n)
+	ct := cardThemeFor(p, n)
+	count := len(a.visibleKids(node.id))
+	hasPage := n.Page != nil && *n.Page > 0
+	canFold := node.hasKids && node.depth > 0
+	hasMaskContent := !node.isHeading && (bodyText != "" || noteHasImage(n))
+
+	border := ct.border
+	borderW := float32(1.2)
+	if node.depth == 0 {
+		border = p.accent.Alpha(.55)
+		borderW = 1.5
+	}
+	if node.isFrameHead {
+		border = ct.border.Alpha(.28)
+		borderW = 0.9
+	}
+
+	var idleAttr, selAttr style.Attr
+	if node.isFrameHead {
+		bg := p.surface.Alpha(.88)
+		if p.dark {
+			bg = p.surface.Alpha(.65)
+		}
+		idleAttr = style.Of(style.Background(bg), style.BorderColor(border))
+		selAttr = idleAttr
+	} else {
+		idleShadow := style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 7, Spread: -1, Color: p.shadowSoft})
+		selShadow := style.Shadow(
+			style.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: 1, Color: p.accent},
+			style.BoxShadow{X: 0, Y: 6, Blur: 18, Spread: -4, Color: p.accent.Alpha(.28)},
+		)
+		idleBg := ct.bodyBg
+		selBg := ct.bodyBg
+		if node.isHeading {
+			idleBg = ct.headerBg
+			selBg = ct.headerBg
+			if !ct.tinted {
+				selBg = p.tint
+			}
+		}
+		idleAttr = style.Of(style.Background(idleBg), style.BorderColor(border), idleShadow)
+		selAttr = style.Of(style.Background(selBg), style.BorderColor(p.accent), selShadow)
+	}
+
+	radius := float32(11)
+	if node.isFrameHead {
+		radius = 8
+	}
+	ignoreCardInput := func() bool {
+		a.trackInk()
+		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
+	}
+	cardStyle := style.Of(
+		style.Radius(radius), style.Overflow(style.Clip),
+		style.BorderWidth(borderW),
+		style.Dynamic(func() style.Attr {
+			if isSelected() {
+				return selAttr
+			}
+			return idleAttr
+		}),
+		trColorMicro,
+	)
+
+	var host, card ui.Element
+	unclippedTouchFold := canFold && a.touchUI()
+	if unclippedTouchFold {
+		host = ui.Box().Key(key).Style(
+			style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+		).IgnoreInput(ignoreCardInput)
+	} else {
+		card = ui.Box().Key(key).Style(
+			style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+			cardStyle,
+		).IgnoreInput(ignoreCardInput)
+		host = card
+	}
+	nodeID := node.id
+	nodeTrail := slices.Clone(trail)
+	nodeCanFold := canFold
+	nodeExpanded := node.expanded
+	host.PopoverMenu(func(m *ui.Menu) {
+		a.buildNoteContextMenu(m, p, nodeID, nodeTrail, nodeCanFold, nodeExpanded, noteMenuCard)
+	})
+
+	buildCardContent := func() {
+		btn := ui.ButtonBase().Key("card-body").Style(style.Width(style.Fill), style.Height(style.Fill), style.Direction(style.Vertical), style.Align(style.Stretch)).
+			Label(title).Disabled(editingMemo).FocusRingColor(p.accent).
+			OnClick(func() {
+				if a.drawing.strokeConsumed {
+					a.drawing.strokeConsumed = false
+					return
+				}
+				if hasMaskContent && a.reciteMode && !a.revealedNotes[node.id] {
+					a.setNoteRevealed(node.id, true)
+					hapticLight()
+					a.notify()
+					return
+				}
+				click()
+			})
+		a.attachCardOverlayHandlers(btn, vpEl, true)
+
+		renderPageBadge := func() {
+			if !hasPage {
+				return
+			}
+			ui.Show(showPageMemo, func() {
+				hasDocs := len(a.tree.book.Documents) > 0
+				label := fmt.Sprintf("P.%d", *n.Page)
+				if hasDocs {
+					label += " ↗"
+				}
+				badgeBg := p.elevated.Alpha(.85)
+				badgeBorder := ct.border.Alpha(.65)
+				badgeFg := p.quiet
+				if hasDocs {
+					badgeBg = p.tint
+					badgeBorder = p.tintBorder
+					badgeFg = p.accent
+				}
+				badgeHAttr := style.Height(float32(17))
+				badgePadAttr := style.Padding(0, float32(5.5), 0, float32(5.5))
+				if a.touchUI() {
+					badgeHAttr = style.Height(func() style.Length { return style.Px(22 * touchScaleInvMemo.Get()) })
+					badgePadAttr = style.Padding(func() style.Edges { return style.Pad(0, 7*touchScaleInvMemo.Get()) })
+				}
+				pb := ui.ButtonBase().Key("page-badge").Style(
+					badgeHAttr, badgePadAttr, style.Radius(99),
+					style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					style.Background(badgeBg), style.BorderWidth(1), style.BorderColor(badgeBorder),
+					style.Hover(style.Background(p.hover)),
+					pressPoseAttr(false),
+				).Label(label).Disabled(editingMemo).FocusRingColor(p.accent).
+					OnClick(func() { a.jumpToNotePDF(n) })
+				a.attachCardOverlayHandlers(pb, vpEl, false)
+				pb.Children(func() {
+					ui.Text(label).Style(style.FontSize(9.5), style.FontWeight(600), style.FontFeatures("tnum"), style.TextColor(badgeFg), style.SingleLine(true))
+				})
+			})
+		}
+
+		btn.Children(func() {
+			if node.isHeading {
+				ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center)).Children(func() {
+					accentBar := ct.accent
+					if node.depth == 0 {
+						accentBar = p.accent
+					}
+					ui.Box().Style(style.Width(4.5), style.Height(style.Fill), style.Background(accentBar), style.NoShrink(true))
+					padR := float32(12)
+					if canFold {
+						padR = 46
+					}
+					ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.Align(style.Center), style.Padding(8, padR, 8, 10), style.Gap(5)).Children(func() {
+						fontSize := float32(13.5)
+						if node.depth == 0 {
+							fontSize = 14.5
+						}
+						ui.Text(title).Style(
+							style.FontSize(fontSize), style.FontWeight(700), style.LetterSpacing(-0.15), style.LineHeight(1.3),
+							style.TextColor(func() style.Color {
+								if isSelected() {
+									return p.accent
+								}
+								return ct.headerInk
+							}),
+							style.MaxLines(2), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+						)
+						renderPageBadge()
+					})
+				})
+				return
+			}
+
+			// Full MarginNote Content Card: Colored Header + Body + Inline Images (scaled cleanly via cards-layer Pose).
+			if !node.isFrameHead && (rawTitle != "" || hasPage) {
+				padR := float32(11)
+				if canFold {
+					padR = 46
+				}
+				ui.Row().Style(style.Width(style.Fill), style.NoShrink(true), style.Align(style.Center), style.Padding(7, padR, 7, 11), style.Gap(6), style.Background(ct.headerBg)).Children(func() {
+					ui.Text(title).Style(
+						style.FontSize(13), style.FontWeight(650), style.LetterSpacing(-0.1), style.LineHeight(1.32),
+						style.TextColor(func() style.Color {
+							if isSelected() {
+								return p.accent
+							}
+							return ct.headerInk
+						}),
+						style.MaxLines(2), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
+					)
+					renderPageBadge()
+				})
+				ui.Box().Style(style.Width(style.Fill), style.Height(1), style.NoShrink(true), style.Background(ct.border.Alpha(.5)))
+			} else if !node.isFrameHead {
+				ui.Box().Style(style.Width(style.Fill), style.Height(5), style.NoShrink(true), style.Background(ct.accent.Alpha(.8)))
+			}
+
+			padX := float32(11)
+			padY := float32(9)
+			renderFullBody := func() {
+				innerW := max(16, box.W-2*padX)
+				ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Padding(padY, padX), style.Gap(7)).Children(func() {
+					imgIdx := 0
+					renderImg := func(ref string) {
+						if ref == "" {
+							return
+						}
+						dispH := float32(64)
+						if imgIdx < len(node.imageHeight) {
+							dispH = node.imageHeight[imgIdx]
+						}
+						imgIdx++
+						framePad := float32(4.5)
+						frameW := max(12, innerW)
+						imgW := max(8, frameW-2*framePad)
+						ui.Box().Key("img-"+ref).Style(style.Width(frameW), style.NoShrink(true), style.Padding(framePad), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Background(p.mediaPaper), style.BorderWidth(1), style.BorderColor(ct.border.Alpha(.45))).Children(func() {
+							ui.Box().Style(style.Width(imgW), style.Height(max(6, dispH))).Draw(func(p *ui.Painter, rect ui.Rect) {
+								a.paintMediaThumbnail(p, rect, ref)
+							})
+						})
+					}
+
+					renderTextBlock := func(blk notebook.ContentBlock, fallbackTxt string) {
+						cleaned := cleanCardBody(fallbackTxt)
+						if cleaned == "" && len(blk.Spans) > 0 {
+							cleaned = cleanCardBody(blockPlainText(blk))
+						}
+						if cleaned == "" {
+							return
+						}
+						renderRichBlock(p, blk, cleaned, 12.2, 1.48, false)
+					}
+
+					forEachCardBlock(
+						n,
+						bodyText,
+						func(bi int) {
+							ui.Box().Key(fmt.Sprintf("div-%d", bi)).Style(style.Width(style.Fill), style.Height(1), style.NoShrink(true), style.Background(ct.border.Alpha(.38)))
+						},
+						renderImg,
+						renderTextBlock,
+					)
+				})
+			}
+
+			if !hasMaskContent {
+				renderFullBody()
+				return
+			}
+			ui.Show(func() bool {
+				a.trackUI()
+				return a.reciteMode && !a.revealedNotes[node.id]
+			}, func() {
+				ui.Box().Key("crec-"+node.id).Style(
+					style.Width(style.Fill), style.Grow(1), style.MinHeight(0),
+					style.Align(style.Center), style.Justify(style.Center),
+					style.Padding(padY, padX), style.Background(p.tint.Alpha(.7)),
+					trCrossfadePress,
+				).Children(func() {
+					ui.Text("点击揭晓内容").Style(
+						style.FontSize(12), style.FontWeight(600),
+						style.TextColor(p.accent), style.SingleLine(true),
+					)
+				})
+			}, renderFullBody)
+		})
+	}
+
+	renderFoldToggle := func() {
+		if !canFold {
+			return
+		}
+		ui.Show(showFoldMemo, func() {
+			toggleBg := p.tint
+			toggleBorder := p.accent.Alpha(.55)
+			toggleFg := p.accent
+			labelTxt := fmt.Sprintf("+%d", count)
+			if node.expanded {
+				toggleBg = p.elevated.Alpha(.92)
+				toggleBorder = ct.border
+				toggleFg = p.secondary
+				labelTxt = fmt.Sprint(count)
+			}
+			pillHAttr := style.Height(float32(20))
+			pillPadAttr := style.Padding(0, float32(6), 0, float32(6))
+			topOffset := float32(7)
+			if node.isHeading {
+				topOffset = max(2, (box.H-20)/2)
+			}
+			pillTopAttr := style.Top(topOffset)
+			if a.touchUI() {
+				pillHAttr = style.Height(func() style.Length { return style.Px(24 * touchScaleInvMemo.Get()) })
+				pillPadAttr = style.Padding(func() style.Edges { return style.Pad(0, 7.5*touchScaleInvMemo.Get()) })
+				if node.isHeading {
+					pillTopAttr = style.Top(func() style.Length { return style.Px((box.H - 24*touchScaleInvMemo.Get()) / 2) })
+				}
+			}
+			toggle := ui.ButtonBase().Key("toggle-"+node.id).Style(
+				style.Position(style.Absolute), style.Right(7), pillTopAttr, style.ZIndex(3),
+				pillHAttr, pillPadAttr, style.Gap(2.5),
+				style.Radius(99), style.Align(style.Center), style.Justify(style.Center),
+				style.Background(toggleBg), style.BorderWidth(1), style.BorderColor(toggleBorder),
+				style.Hover(style.Background(p.hover)),
+				pressPoseAttr(false),
+			).Label("展开或折叠" + title).Disabled(editingMemo).
+				OnClick(func() { a.toggleBranch(node.id) })
+			a.attachCardOverlayHandlers(toggle, vpEl, false)
+			toggle.Children(func() {
+				ui.Icon(icChevronRight).Style(
+					style.Width(10), style.Height(10),
+					style.TextColor(toggleFg), style.NoShrink(true),
+					chevronPoseAttr(func() bool { return node.expanded }),
+				)
+				ui.Text(labelTxt).Style(style.FontSize(10), style.FontWeight(650), style.FontFeatures("tnum"), style.TextColor(toggleFg), style.SingleLine(true)).
+					ContentTransition(ctNumeric(!node.expanded))
+			})
+		})
+	}
+
+	if unclippedTouchFold {
+		host.Children(func() {
+			card = ui.Box().Key(key+"-clip").Style(style.Width(style.Fill), style.Height(style.Fill), cardStyle)
+			card.Children(buildCardContent)
+			renderFoldToggle()
+		})
+	} else {
+		card.Children(func() {
+			buildCardContent()
+			renderFoldToggle()
+		})
+	}
+}
+
+func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height float32) {
+	b := inkBounds(a.drawing.lasso)
+	touch := a.touchUI()
+	barH, btnH, btnPadX, fontSize, menuW := float32(30), float32(24), float32(6), float32(11.5), float32(116)
+	if touch {
+		barH, btnH, btnPadX, fontSize, menuW = 40, 32, 10, 12.5, 148
+	}
+	x := clamp(camX+(b.X+b.W/2)*camScale-menuW/2, 4, max(4, width-menuW))
+	y := clamp(camY+b.Y*camScale-(barH+6), 4, max(4, height-barH-4))
+	ui.Row().Key("lasso-menu").Style(
+		style.Position(style.Absolute), style.Left(x), style.Top(y), style.ZIndex(6),
+		style.Height(barH), style.Padding(0, 6, 0, 6), style.Gap(3), style.Align(style.Center),
+		style.Background(p.elevated), style.Radius(10), style.BorderWidth(1), style.BorderColor(p.border),
+		style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: -2, Color: p.shadow}),
+		trFloatingBar,
+	).Children(func() {
+		for _, opt := range []segment[string]{{"换色", "color"}, {"删除", "delete"}} {
+			opt := opt
+			if opt.value == "delete" {
+				ui.Box().Style(style.Width(1), style.Height(14), style.Background(p.rule), style.Margin(0, 2))
+			}
+			attr, fg, _ := actionPillButtonAttrs(p, p.secondary, opt.value == "delete", false)
+			ui.ButtonBase().Key(opt.value).Style(
+				style.Height(btnH), style.Padding(0, btnPadX, 0, btnPadX),
+				style.Align(style.Center), style.Justify(style.Center), style.Radius(6),
+				attr,
+			).Label(opt.title).OnClick(func() {
+				a.editLasso(opt.value)
+				if opt.value == "delete" {
+					a.showActionMessage("已删除选中笔迹", "撤销", func() {
+						a.stepDrawing(true)
+						a.notify()
+					})
+				}
+				a.notify()
+			}).Children(func() {
+				ui.Text(opt.title).Style(style.FontSize(fontSize), style.TextColor(fg))
+			})
+		}
+	})
+}
+
+func actionPillButtonAttrs(p palette, normalFg style.Color, danger, disabled bool) (attr style.Attr, fg, icFg style.Color) {
+	fg, icFg = normalFg, p.secondary
+	if danger {
+		fg, icFg = p.danger, p.danger
+	}
+	if disabled {
+		fg, icFg = p.quiet.Alpha(.4), p.quiet.Alpha(.4)
+		return pressPoseAttr(true), fg, icFg
+	}
+	hoverBg, pressBg := p.hover, p.pressed
+	if danger {
+		hoverBg, pressBg = p.dangerWash, p.dangerWash
+	}
+	return style.Of(
+		style.Hover(style.Background(hoverBg)),
+		style.Pressed(style.Background(pressBg)),
+		pressPoseAttr(false),
+	), fg, icFg
+}

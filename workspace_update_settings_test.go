@@ -1,0 +1,1145 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"image"
+	"image/color"
+	"image/draw"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSettingsAboutGitHubAndUpdateFlows(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{
+		ID:    "about-book",
+		Title: "关于测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "节点一", Body: "内容"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	scrollSettingsToBottom := func() {
+		// Settings card is centered inside the wide document pane (right of 240px sidebar).
+		// Scroll down generously so the bottom "关于 Folio" group is always inside the viewport.
+		tester.Scroll(ui.Point{X: 760, Y: 400}, 0, 1200)
+		tester.Frame()
+	}
+
+	waitUpdate := func(want updatePhase) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if app.updateSnapshot().phase == want {
+				tester.Frame()
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for update phase %d (got %+v)", want, app.updateSnapshot())
+	}
+
+	// 1. Open Settings and verify "关于 Folio" group, current version, and buttons.
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("open settings: %v", err)
+	}
+	scrollSettingsToBottom()
+	wantVer := "v" + currentAppVersion()
+	for _, want := range []string{"关于 Folio", "版本与更新", wantVer, "检查更新", "开源仓库", "github.com/dongyu-will/folio", "打开 GitHub"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected %q in Settings About section; texts=%v", want, tester.Texts())
+		}
+	}
+
+	// 2. Click "打开 GitHub" and verify OpenURL("https://github.com/dongyu-will/folio").
+	if err := tester.Click("打开 GitHub"); err != nil {
+		t.Fatalf("click 打开 GitHub: %v", err)
+	}
+	if !slices.Contains(tester.OpenedURLs(), folioRepoURL) {
+		t.Fatalf("expected OpenURL(%q), got %v", folioRepoURL, tester.OpenedURLs())
+	}
+
+	// Verify OpenURL failure sets a friendly Chinese error status message.
+	tester.FailOpenURL(errors.New("no browser"))
+	if err := tester.Click("打开 GitHub"); err != nil {
+		t.Fatalf("click 打开 GitHub (fail case): %v", err)
+	}
+	tester.Frame()
+	if !app.messageError || !strings.Contains(app.message, "无法打开外部链接") {
+		t.Fatalf("expected friendly URL open failure status, got err=%v msg=%q", app.messageError, app.message)
+	}
+	tester.FailOpenURL(nil)
+
+	// 3. Up-to-date check (also verifying in-flight "正在检查更新…" state & duplicate click guard).
+	releaseCheck := make(chan struct{})
+	checkCalls := 0
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		checkCalls++
+		<-releaseCheck
+		return nil, nil
+	}
+	if err := tester.Click("检查更新"); err != nil {
+		t.Fatalf("click 检查更新 (up-to-date): %v", err)
+	}
+	if !tester.HasText("正在检查更新…") {
+		t.Fatalf("expected in-flight checking state, texts=%v", tester.Texts())
+	}
+	// Disabled button should not re-trigger another concurrent check.
+	app.checkForUpdates()
+	close(releaseCheck)
+	waitUpdate(updateUpToDate)
+	if checkCalls != 1 {
+		t.Fatalf("expected exactly 1 check invocation while in flight, got %d", checkCalls)
+	}
+	if !tester.HasText("已是最新版本") {
+		t.Fatalf("expected 已是最新版本, texts=%v", tester.Texts())
+	}
+
+	// 4. No published release yet (errNoPublishedRelease).
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		return nil, errNoPublishedRelease
+	}
+	if err := tester.Click("检查更新"); err != nil {
+		t.Fatalf("click 检查更新 (no release): %v", err)
+	}
+	waitUpdate(updateNoRelease)
+	if !tester.HasText("暂未发现可用更新") {
+		t.Fatalf("expected 暂未发现可用更新, texts=%v", tester.Texts())
+	}
+
+	// 5. Update available with release URL only (showing version, sanitized notes, 前往发布页 + 重新检查).
+	relURL := "https://github.com/dongyu-will/folio/releases/tag/v0.3.0"
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		return &updateInfo{
+			Version:    "0.3.0",
+			Notes:      "## 更新亮点\n- **新增**应用内[更新检查](https://github.com/dongyu-will/folio)\n- 优化手写流畅度",
+			ReleaseURL: relURL,
+		}, nil
+	}
+	if err := tester.Click("检查更新"); err != nil {
+		t.Fatalf("click 检查更新 (available release-only): %v", err)
+	}
+	waitUpdate(updateAvailable)
+	scrollSettingsToBottom()
+	for _, want := range []string{"发现新版本 v0.3.0", "• 新增应用内更新检查", "前往发布页", "重新检查"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected %q in release-only update UI; texts=%v", want, tester.Texts())
+		}
+	}
+	if err := tester.Click("前往发布页"); err != nil {
+		t.Fatalf("click 前往发布页: %v", err)
+	}
+	if !slices.Contains(tester.OpenedURLs(), relURL) {
+		t.Fatalf("expected OpenURL(%q), got %v", relURL, tester.OpenedURLs())
+	}
+
+	// 6. Direct macOS mygo.Updater flow: available -> downloading progress -> relaunch required -> 立即重启.
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		return &updateInfo{
+			Version:    "0.4.0",
+			Notes:      "支持增量签名更新",
+			ReleaseURL: folioReleasesURL,
+			UsingMyGo:  true,
+		}, nil
+	}
+	if err := tester.Click("重新检查"); err != nil {
+		t.Fatalf("click 重新检查 (UsingMyGo): %v", err)
+	}
+	waitUpdate(updateAvailable)
+	scrollSettingsToBottom()
+	if !tester.HasText("发现新版本 v0.4.0") || !tester.HasText("下载更新") {
+		t.Fatalf("expected macOS direct install UI, texts=%v", tester.Texts())
+	}
+
+	progressGate := make(chan struct{})
+	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+		progress(50, 100)
+		<-progressGate
+		return updateInstallResult{RelaunchRequired: true}, nil
+	}
+	relaunchCount := 0
+	app.relaunchFn = func() { relaunchCount++ }
+	if err := tester.Click("下载更新"); err != nil {
+		t.Fatalf("click 下载更新: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := app.updateSnapshot(); st.phase == updateDownloading && st.downloaded == 50 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	tester.Frame()
+	if !tester.HasText("正在下载更新… 50%") || !tester.HasText("下载中…") {
+		t.Fatalf("expected 50%% download progress UI, texts=%v", tester.Texts())
+	}
+	close(progressGate)
+	waitUpdate(updateRelaunchRequired)
+	scrollSettingsToBottom()
+	if !tester.HasText("更新已就绪，重启后生效") || !tester.HasText("立即重启") {
+		t.Fatalf("expected relaunch UI, texts=%v", tester.Texts())
+	}
+	if err := tester.Click("立即重启"); err != nil {
+		t.Fatalf("click 立即重启: %v", err)
+	}
+	if relaunchCount != 1 {
+		t.Fatalf("expected relaunchFn called once, got %d", relaunchCount)
+	}
+
+	// 7. Android permission-required & installer-launched UI states.
+	app.updateMu.Lock()
+	app.update = updateUIState{
+		phase: updateAvailable,
+		info:  &updateInfo{Version: "0.4.0", ReleaseURL: folioReleasesURL, UsingMyGo: true},
+	}
+	app.updateMu.Unlock()
+	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+		return updateInstallResult{PermissionRequired: true}, nil
+	}
+	app.notify()
+	tester.Frame()
+	scrollSettingsToBottom()
+	if err := tester.Click("下载更新"); err != nil {
+		t.Fatalf("click 下载更新 (permission flow): %v", err)
+	}
+	waitUpdate(updatePermissionRequired)
+	scrollSettingsToBottom()
+	if !tester.HasText("请在系统设置中允许 Folio 安装未知来源应用，授权后再次点击「立即安装」") || !tester.HasText("立即安装") {
+		t.Fatalf("expected Android permission guidance UI, texts=%v", tester.Texts())
+	}
+	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+		return updateInstallResult{}, nil
+	}
+	if err := tester.Click("立即安装"); err != nil {
+		t.Fatalf("click 立即安装: %v", err)
+	}
+	waitUpdate(updateInstallerLaunched)
+	scrollSettingsToBottom()
+	if !tester.HasText("已打开系统安装器，请按提示完成更新") {
+		t.Fatalf("expected installer launched text, texts=%v", tester.Texts())
+	}
+
+	// 8. Error state during update check.
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		return nil, errors.New("检查更新失败：网络连接中断")
+	}
+	if err := tester.Click("重新检查"); err != nil {
+		t.Fatalf("click 重新检查 (error state): %v", err)
+	}
+	waitUpdate(updateError)
+	scrollSettingsToBottom()
+	if !tester.HasText("检查更新失败：网络连接中断") || !tester.HasText("检查更新") {
+		t.Fatalf("expected error state and 检查更新 retry button, texts=%v", tester.Texts())
+	}
+}
+
+func TestSettingsAboutCompactAndHelpers(t *testing.T) {
+	if got := formatUpdateProgress(0, 0); got != "正在下载更新…" {
+		t.Fatalf("unexpected zero progress: %q", got)
+	}
+	if got := formatUpdateProgress(512, 0); got != "正在下载更新… 512 B" {
+		t.Fatalf("unexpected byte progress: %q", got)
+	}
+	if got := formatUpdateProgress(128<<10, 0); got != "正在下载更新… 128 KB" {
+		t.Fatalf("unexpected KB progress: %q", got)
+	}
+	if got := formatUpdateProgress(3*(1<<20)+512*(1<<10), 0); got != "正在下载更新… 3.5 MB" {
+		t.Fatalf("unexpected MB progress: %q", got)
+	}
+	if got := formatUpdateProgress(120, 100); got != "正在下载更新… 100%" {
+		t.Fatalf("unexpected clamped percent progress: %q", got)
+	}
+
+	notes := formatReleaseNotesPreview("## v0.3.0\n---\n- **第一项** `说明`\n- [第二项](https://example.com)\n- 第三项\n- 第四项\n- 第五项不应出现")
+	if !strings.Contains(notes, "• 第一项 说明") || !strings.Contains(notes, "• 第二项") || strings.Contains(notes, "第五项") || !strings.HasSuffix(notes, "…") {
+		t.Fatalf("unexpected formatted release notes: %q", notes)
+	}
+	tableNotes := formatReleaseNotesPreview("### 下载安装\n\n| 平台 | 下载 | 说明 |\n| --- | --- | --- |\n| **macOS** | [folio-0.3.1-arm64.dmg](https://example.com/folio.dmg) | 拖拽到 Applications |\n\n- 修复若干已知问题\n- 优化性能")
+	if strings.Contains(tableNotes, "|") || !strings.Contains(tableNotes, "下载安装") || !strings.Contains(tableNotes, "• 修复若干已知问题") || !strings.Contains(tableNotes, "• 优化性能") {
+		t.Fatalf("unexpected formatted release notes with table: %q", tableNotes)
+	}
+
+	// Verify compact Settings modal layout (< 540px card width) renders and handles clicks cleanly.
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	app.openPreferences()
+	tester := ui.NewTester(app.view, 480, 800)
+	tester.Frame()
+	settleMobileOverlay(tester)
+	tester.Scroll(ui.Point{X: 240, Y: 400}, 0, 2000)
+	tester.Frame()
+	if !tester.HasText("关于 Folio") || !tester.HasText("打开 GitHub") {
+		t.Fatalf("compact settings missing About section; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("打开 GitHub"); err != nil {
+		t.Fatalf("compact settings click 打开 GitHub: %v", err)
+	}
+	if !slices.Contains(tester.OpenedURLs(), folioRepoURL) {
+		t.Fatalf("compact settings did not open repo URL: %v", tester.OpenedURLs())
+	}
+}
+
+func TestAppearanceThemeAndRootBackgroundMatchesShell(t *testing.T) {
+	if got := windowBackgroundForAppearance("light"); got != "#f5f5f7" {
+		t.Fatalf("light background = %q, want #f5f5f7", got)
+	}
+	if got := windowBackgroundForAppearance("dark"); got != "#0e0f12" {
+		t.Fatalf("dark background = %q, want #0e0f12", got)
+	}
+	if got := windowBackgroundForAppearance(""); got != "light-dark(#f5f5f7, #0e0f12)" {
+		t.Fatalf("system background = %q, want light-dark(#f5f5f7, #0e0f12)", got)
+	}
+	if got := themeSourceForAppearance("light"); got != mygo.ThemeLight {
+		t.Fatalf("light source = %q, want %q", got, mygo.ThemeLight)
+	}
+	if got := themeSourceForAppearance("dark"); got != mygo.ThemeDark {
+		t.Fatalf("dark source = %q, want %q", got, mygo.ThemeDark)
+	}
+	if got := themeSourceForAppearance(""); got != mygo.ThemeSystem {
+		t.Fatalf("system source = %q, want %q", got, mygo.ThemeSystem)
+	}
+
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	tester := ui.NewTester(app.view, 400, 800)
+	// Safe-area insets expose the root element's background along top and bottom bars.
+	tester.SetInsets(40, 0, 28, 0)
+
+	wantRGBA := func(c style.Color) color.RGBA {
+		return color.RGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+	}
+
+	// System appearance (light in default tester) must still match light.shell, not #ffffff.
+	app.settings.Appearance = ""
+	app.notify()
+	tester.Frame()
+	if got := tester.Image().RGBAAt(16, 12); got != wantRGBA(light.shell) {
+		t.Fatalf("system top safe-area pixel = %v, want light.shell %v", got, wantRGBA(light.shell))
+	}
+
+	// Explicit light mode.
+	app.settings.Appearance = "light"
+	app.notify()
+	tester.Frame()
+	img := tester.Image()
+	if got := img.RGBAAt(16, 12); got != wantRGBA(light.shell) {
+		t.Fatalf("light top safe-area pixel = %v, want %v", got, wantRGBA(light.shell))
+	}
+	if got := img.RGBAAt(16, 788); got != wantRGBA(light.shell) {
+		t.Fatalf("light bottom safe-area pixel = %v, want %v", got, wantRGBA(light.shell))
+	}
+
+	// Explicit dark mode.
+	app.settings.Appearance = "dark"
+	app.notify()
+	tester.Frame()
+	img = tester.Image()
+	if got := img.RGBAAt(16, 12); got != wantRGBA(dark.shell) {
+		t.Fatalf("dark top safe-area pixel = %v, want %v", got, wantRGBA(dark.shell))
+	}
+	if got := img.RGBAAt(16, 788); got != wantRGBA(dark.shell) {
+		t.Fatalf("dark bottom safe-area pixel = %v, want %v", got, wantRGBA(dark.shell))
+	}
+}
+
+func TestAndroidFrameReadySignaledOncePerLaunchAndResume(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	readyCount := 0
+	app.androidFrameReadyFn = func() { readyCount++ }
+	app.androidFramePending.Store(true)
+
+	tester := ui.NewTester(app.view, 400, 800)
+	tester.Frame()
+	tester.Frame()
+	tester.Frame()
+	if readyCount != 1 {
+		t.Fatalf("cold-start frameReady count = %d, want 1", readyCount)
+	}
+
+	app.onAndroidSurfaceResumed(nil)
+	tester.Frame()
+	tester.Frame()
+	if readyCount != 2 {
+		t.Fatalf("post-resume frameReady count = %d, want 2", readyCount)
+	}
+}
+
+func TestAutoCheckUpdatesThrottleSilentAndBanner(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{
+		ID:    "auto-update-book",
+		Title: "自动更新测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "节点一", Body: "内容"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	// Verify sidebar displays dynamic currentAppVersion() and has no update dot/banner initially.
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	wantSidebarVer := "v" + currentAppVersion()
+	if !tester.HasText(wantSidebarVer) {
+		t.Fatalf("expected sidebar version %q, texts=%v", wantSidebarVer, tester.Texts())
+	}
+	if _, ok := tester.Find("有可用更新"); ok {
+		t.Fatal("did not expect update badge dot before any update is found")
+	}
+
+	// 1. Offline skips network check without touching LastUpdateCheckUnix.
+	checkCalls := 0
+	app.isOnlineFn = func() bool { return false }
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		checkCalls++
+		return nil, nil
+	}
+	app.maybeAutoCheckUpdates()
+	if checkCalls != 0 || app.settings.LastUpdateCheckUnix != 0 {
+		t.Fatalf("offline check should skip cleanly: calls=%d lastCheck=%d", checkCalls, app.settings.LastUpdateCheckUnix)
+	}
+
+	// 2. Network error stays completely silent (no updateError phase, no banner, no timestamp bump).
+	app.isOnlineFn = func() bool { return true }
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		checkCalls++
+		return nil, errors.New("dial tcp: network unreachable")
+	}
+	app.maybeAutoCheckUpdates()
+	if checkCalls != 1 {
+		t.Fatalf("expected 1 check attempt, got %d", checkCalls)
+	}
+	if st := app.updateSnapshot(); st.phase != updateIdle || st.errText != "" {
+		t.Fatalf("startup network error must stay silent, got %+v", st)
+	}
+	if app.settings.LastUpdateCheckUnix != 0 {
+		t.Fatalf("failed startup check must not advance LastUpdateCheckUnix, got %d", app.settings.LastUpdateCheckUnix)
+	}
+	tester.Frame()
+	if tester.HasText("network unreachable") || tester.HasText("检查更新失败") {
+		t.Fatalf("startup network error leaked into UI: texts=%v", tester.Texts())
+	}
+
+	// 3. Up-to-date check persists LastUpdateCheckUnix and activates 12h throttle.
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		checkCalls++
+		return nil, nil
+	}
+	app.maybeAutoCheckUpdates()
+	if checkCalls != 2 {
+		t.Fatalf("expected 2 total check calls, got %d", checkCalls)
+	}
+	if app.settings.LastUpdateCheckUnix <= 0 {
+		t.Fatal("expected LastUpdateCheckUnix persisted in workspace settings")
+	}
+	if saved, err := app.store.ReadSettings(); err != nil || saved.LastUpdateCheckUnix != app.settings.LastUpdateCheckUnix {
+		t.Fatalf("expected LastUpdateCheckUnix persisted to disk: saved=%+v err=%v", saved, err)
+	}
+
+	// Within 12h throttle -> skip!
+	app.maybeAutoCheckUpdates()
+	app.settings.LastUpdateCheckUnix = time.Now().Add(-11 * time.Hour).Unix()
+	app.maybeAutoCheckUpdates()
+	if checkCalls != 2 {
+		t.Fatalf("expected checks within 12h throttle to be skipped, got %d calls", checkCalls)
+	}
+
+	// 4. Stale (>12h) check with errNoPublishedRelease persists timestamp & stays silent.
+	app.settings.LastUpdateCheckUnix = time.Now().Add(-13 * time.Hour).Unix()
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		checkCalls++
+		return nil, errNoPublishedRelease
+	}
+	app.maybeAutoCheckUpdates()
+	if checkCalls != 3 {
+		t.Fatalf("expected stale check to run (calls=%d)", checkCalls)
+	}
+	if time.Since(time.Unix(app.settings.LastUpdateCheckUnix, 0)) > time.Minute {
+		t.Fatalf("expected errNoPublishedRelease to refresh LastUpdateCheckUnix, got %d", app.settings.LastUpdateCheckUnix)
+	}
+	if st := app.updateSnapshot(); st.phase != updateIdle {
+		t.Fatalf("expected silent idle state for errNoPublishedRelease on startup, got %+v", st)
+	}
+
+	// 5. Stale check finds a newer version -> surfaces banner + badge dot (resetting dismissal).
+	app.settings.LastUpdateCheckUnix = time.Now().Add(-13 * time.Hour).Unix()
+	app.updateBannerDismissed = true
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		checkCalls++
+		return &updateInfo{
+			Version:    "0.9.0",
+			Notes:      "新增自动更新提示",
+			ReleaseURL: folioReleasesURL,
+			UsingMyGo:  true,
+		}, nil
+	}
+	app.maybeAutoCheckUpdates()
+	if checkCalls != 4 {
+		t.Fatalf("expected stale check to run (calls=%d)", checkCalls)
+	}
+	if st := app.updateSnapshot(); st.phase != updateAvailable || st.info == nil || st.info.Version != "0.9.0" {
+		t.Fatalf("expected updateAvailable v0.9.0, got %+v", st)
+	}
+	if app.updateBannerDismissed {
+		t.Fatal("expected newly discovered update to clear updateBannerDismissed")
+	}
+
+	// Desktop UI shows banner + sidebar badge dot.
+	tester.Frame()
+	for _, want := range []string{"发现新版本 v0.9.0", "查看更新", "稍后"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected %q in desktop update banner; texts=%v", want, tester.Texts())
+		}
+	}
+	if _, ok := tester.Find("有可用更新"); !ok {
+		t.Fatal("expected Settings badge dot in desktop sidebar when updateAvailable")
+	}
+
+	// Clicking "查看更新" opens Settings and hides the top banner while Settings is open.
+	if err := tester.Click("查看更新"); err != nil {
+		t.Fatalf("click 查看更新: %v", err)
+	}
+	if !app.preferencesOpen {
+		t.Fatal("expected 查看更新 to open Settings")
+	}
+	if tester.HasText("稍后") {
+		t.Fatal("expected update banner hidden while Settings is open")
+	}
+	tester.Key(0, ui.KeyEscape)
+	if app.preferencesOpen || !tester.HasText("发现新版本 v0.9.0") {
+		t.Fatalf("expected banner visible again after closing Settings: prefs=%v", app.preferencesOpen)
+	}
+
+	// Clicking "稍后" dismisses banner cleanly while keeping the Settings badge dot.
+	if err := tester.Click("稍后"); err != nil {
+		t.Fatalf("click 稍后: %v", err)
+	}
+	if !app.updateBannerDismissed {
+		t.Fatal("expected 稍后 to set updateBannerDismissed=true")
+	}
+	if tester.HasText("发现新版本 v0.9.0") {
+		t.Fatal("expected banner hidden after clicking 稍后")
+	}
+	if _, ok := tester.Find("有可用更新"); !ok {
+		t.Fatal("expected Settings badge dot to remain visible after dismissing banner")
+	}
+
+	// Narrow mobile layout also renders mobile header badge dot and compact banner cleanly.
+	app.updateMu.Lock()
+	app.updateBannerDismissed = false
+	app.updateMu.Unlock()
+	app.forceTouchUI = true
+	mobile := ui.NewTester(app.view, 400, 800)
+	mobile.Frame()
+	if !mobile.HasText("发现新版本 v0.9.0") || !mobile.HasText("查看更新") || !mobile.HasText("稍后") {
+		t.Fatalf("expected compact update banner on mobile; texts=%v", mobile.Texts())
+	}
+	if _, ok := mobile.Find("有可用更新"); !ok {
+		t.Fatal("expected Settings badge dot in mobile header")
+	}
+}
+
+func TestAutoCheckUpdatesPendingAndroidAPKOneTapInstall(t *testing.T) {
+	// Even when offline and checked seconds ago, a verified pending Android APK surfaces immediately.
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	app.settings.LastUpdateCheckUnix = time.Now().Unix()
+	app.isOnlineFn = func() bool { return false }
+	remoteChecks := 0
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		remoteChecks++
+		return nil, nil
+	}
+	app.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+		return &updateInfo{
+			Version:     "0.9.1",
+			PendingPath: "/cache/updates/folio-0.9.1-arm64.apk",
+			ReleaseURL:  folioReleasesURL,
+		}, true
+	}
+
+	app.maybeAutoCheckUpdates()
+	if remoteChecks != 0 {
+		t.Fatalf("pending Android APK should bypass network check, got %d remote calls", remoteChecks)
+	}
+	if st := app.updateSnapshot(); st.phase != updateAvailable || st.info == nil || st.info.PendingPath == "" {
+		t.Fatalf("expected ready pending APK state, got %+v", st)
+	}
+
+	installCalled := make(chan string, 1)
+	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+		installCalled <- info.PendingPath
+		return updateInstallResult{}, nil
+	}
+	tester := ui.NewTester(app.view, 400, 800)
+	tester.Frame()
+	if !tester.HasText("新版本 v0.9.1 安装包已就绪") || !tester.HasText("立即安装") {
+		t.Fatalf("expected 1-tap pending APK banner; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("立即安装"); err != nil {
+		t.Fatalf("click 立即安装: %v", err)
+	}
+	select {
+	case gotPath := <-installCalled:
+		if gotPath != "/cache/updates/folio-0.9.1-arm64.apk" {
+			t.Fatalf("installUpdateFn received path %q, want pending APK path", gotPath)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 1-tap pending APK install invocation")
+	}
+
+	// When Unknown Sources permission is still missing, pending APK surfaces permission guidance.
+	permApp := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	permApp.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+		return &updateInfo{
+			Version:     "0.9.1",
+			PendingPath: "/cache/updates/folio-0.9.1-arm64.apk",
+			ReleaseURL:  folioReleasesURL,
+		}, false
+	}
+	permApp.maybeAutoCheckUpdates()
+	if st := permApp.updateSnapshot(); st.phase != updatePermissionRequired {
+		t.Fatalf("expected updatePermissionRequired when canInstallNow=false, got %+v", st)
+	}
+	if !permApp.hasUpdateBadge() {
+		t.Fatal("expected badge dot when pending APK awaits install permission")
+	}
+}
+
+func TestUpdateDownloadFailureRetryCancelDeferredAndTouchTargets(t *testing.T) {
+	relURL := "https://github.com/dongyu-will/folio/releases/tag/v0.9.2"
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	app.updateMu.Lock()
+	app.update = updateUIState{
+		phase: updateAvailable,
+		info: &updateInfo{
+			Version:    "0.9.2",
+			Notes:      "修复移动端下载稳定性",
+			ReleaseURL: relURL,
+			UsingMyGo:  true,
+		},
+	}
+	app.updateMu.Unlock()
+	app.openPreferences()
+
+	tester := ui.NewTester(app.view, 480, 800)
+	tester.Frame()
+	settleMobileOverlay(tester)
+	scrollToBottom := func() {
+		tester.Frame()
+		tester.Scroll(ui.Point{X: 240, Y: 400}, 0, 2000)
+		tester.Frame()
+	}
+	waitPhase := func(want updatePhase) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if app.updateSnapshot().phase == want {
+				scrollToBottom()
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for phase %d, got %+v", want, app.updateSnapshot())
+	}
+
+	scrollToBottom()
+	// 1. Verify touchUI bumps settingPrimaryButton & settingButton height to 36.
+	primaryRect, ok := tester.Find("下载更新")
+	if !ok || primaryRect.H != 36 {
+		t.Fatalf("expected touch settingPrimaryButton height=36, got ok=%v rect=%+v", ok, primaryRect)
+	}
+	secRect, ok := tester.Find("前往发布页")
+	if !ok || secRect.H != 36 {
+		t.Fatalf("expected touch settingButton height=36, got ok=%v rect=%+v", ok, secRect)
+	}
+
+	// 2. Download failure retains st.info so user keeps "重试下载" + "前往发布页" right beside the error.
+	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+		return updateInstallResult{}, errDownloadStalled
+	}
+	if err := tester.Click("下载更新"); err != nil {
+		t.Fatalf("click 下载更新: %v", err)
+	}
+	waitPhase(updateError)
+	if st := app.updateSnapshot(); st.info == nil || st.info.Version != "0.9.2" {
+		t.Fatalf("download failure must preserve st.info, got %+v", st)
+	}
+	for _, want := range []string{friendlyError(errDownloadStalled), "重试下载", "前往发布页"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected %q after download failure; texts=%v", want, tester.Texts())
+		}
+	}
+	if err := tester.Click("前往发布页"); err != nil {
+		t.Fatalf("click 前往发布页 after failure: %v", err)
+	}
+	if !slices.Contains(tester.OpenedURLs(), relURL) {
+		t.Fatalf("expected OpenURL(%q), got %v", relURL, tester.OpenedURLs())
+	}
+
+	// 3. Clicking "取消" while downloading cancels the in-flight context and returns cleanly to updateAvailable.
+	started := make(chan struct{})
+	ctxCanceled := make(chan struct{})
+	returned := make(chan struct{})
+	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+		progress(25, 100)
+		close(started)
+		<-ctx.Done()
+		close(ctxCanceled)
+		defer close(returned)
+		return updateInstallResult{}, ctx.Err()
+	}
+	if err := tester.Click("重试下载"); err != nil {
+		t.Fatalf("click 重试下载: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for retry download to start")
+	}
+	scrollToBottom()
+	if !tester.HasText("下载中…") || !tester.HasText("取消") {
+		t.Fatalf("expected 下载中… and 取消 while downloading; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	select {
+	case <-ctxCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelUpdateDownload did not cancel in-flight download context")
+	}
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("download goroutine did not exit after cancel")
+	}
+	scrollToBottom()
+	if st := app.updateSnapshot(); st.phase != updateAvailable || st.info == nil || st.info.Version != "0.9.2" {
+		t.Fatalf("expected clean return to updateAvailable with info preserved after cancel, got %+v", st)
+	}
+	if !tester.HasText("下载更新") {
+		t.Fatalf("expected 下载更新 button restored after cancel; texts=%v", tester.Texts())
+	}
+
+	// 4. DeferredUntilForeground renders the exact Chinese hint cleanly.
+	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+		return updateInstallResult{DeferredUntilForeground: true}, nil
+	}
+	if err := tester.Click("下载更新"); err != nil {
+		t.Fatalf("click 下载更新 (deferred): %v", err)
+	}
+	waitPhase(updateDeferredForeground)
+	if !tester.HasText("下载已完成，返回应用将自动打开安装器") || !tester.HasText("立即安装") {
+		t.Fatalf("expected deferred foreground guidance and 立即安装 button; texts=%v", tester.Texts())
+	}
+}
+
+func TestWave2FriendlyErrorsLayoutScopeAndConditionalSettings(t *testing.T) {
+	// 1. friendlyError translates low-level technical failures cleanly.
+	if got := friendlyError(nil); got != "" {
+		t.Fatalf("friendlyError(nil) = %q, want empty", got)
+	}
+	if got := friendlyError(errors.New("sqlite database is locked")); !strings.Contains(got, "占用") {
+		t.Fatalf("expected friendly SQLite message, got %q", got)
+	}
+	if got := friendlyError(errors.New("unexpected EOF reading zip")); !strings.Contains(got, "不完整") {
+		t.Fatalf("expected friendly archive/EOF message, got %q", got)
+	}
+	if got := friendlyError(errors.New("SHA-256 checksum mismatch")); !strings.Contains(got, "校验") {
+		t.Fatalf("expected friendly SHA-256 message, got %q", got)
+	}
+
+	// 2. Empty desktop workspace hides book management, stylus settings, and removed low-value rows.
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	tester := ui.NewTester(app.view, 1280, 800)
+	app.openPreferences()
+	tester.Frame()
+	if tester.HasText("触控笔与平板") {
+		t.Fatal("desktop workspace should hide 触控笔与平板 settings")
+	}
+	if tester.HasText("笔记本管理") {
+		t.Fatal("empty workspace should hide 笔记本管理 settings")
+	}
+	for _, removed := range []string{"视图样式", "画布默认缩放", "画布点阵背景", "PDF 夜间智能反色", "清理缓存", "导入与导出", "重命名当前笔记本"} {
+		if tester.HasText(removed) {
+			t.Fatalf("streamlined settings should not render %q", removed)
+		}
+	}
+
+	// 3. Toolbar layout switcher + unified scope across all layouts without silent mutation.
+	app.preferencesOpen = false
+	book := notebook.Book{
+		ID:    "scope-book",
+		Title: "数学笔记",
+		Roots: []string{"ch1", "ch2"},
+		Notes: []notebook.Note{
+			{ID: "ch1", Title: "第一章", Children: []string{"s1"}},
+			{ID: "s1", Title: "极限定义", Children: []string{"leaf1"}},
+			{ID: "leaf1", Title: "ε-δ 语言"},
+			{ID: "ch2", Title: "第二章"},
+		},
+		Documents: []notebook.Document{{ID: "doc1", Title: "高等数学"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.settings.GraphLayout = notebook.LayoutCards
+	app.mode = canvasMode
+	tester.Frame()
+
+	// Selecting a chapter in sidebar scopes all layouts cleanly.
+	if err := tester.Click("第一章"); err != nil {
+		t.Fatalf("select chapter scope: %v", err)
+	}
+	if app.scope != "ch1" {
+		t.Fatalf("expected scope=ch1, got %q", app.scope)
+	}
+	if !tester.HasText("返回全部") {
+		t.Fatal("expected 返回全部 button in toolbar when scoped")
+	}
+	// Clicking child node in canvas does not overwrite scope.
+	if err := tester.Click("极限定义"); err != nil {
+		t.Fatalf("click child node: %v", err)
+	}
+	if app.scope != "ch1" {
+		t.Fatalf("selecting graph node must not overwrite scope, got %q", app.scope)
+	}
+
+	// Toolbar layout switcher switches cleanly while preserving scope.
+	tester.Frame()
+	if err := tester.Click("视图样式：卡片树"); err != nil {
+		t.Fatalf("open toolbar layout switcher: %v", err)
+	}
+	if err := tester.Click("大纲流"); err != nil {
+		t.Fatalf("choose 大纲流 from switcher: %v", err)
+	}
+	if app.settings.LayoutMode() != notebook.LayoutOutline {
+		t.Fatalf("expected LayoutOutline after switcher, got %q", app.settings.LayoutMode())
+	}
+	if err := tester.Click("返回全部"); err != nil {
+		t.Fatalf("click 返回全部: %v", err)
+	}
+	if app.scope != "" {
+		t.Fatalf("expected 返回全部 to clear scope, got %q", app.scope)
+	}
+
+	// 4. PDF render error displays friendly retry button "重新加载" and clears cached error.
+	app.mode = splitMode
+	app.pdf.document = "doc1"
+	app.pdf.page = 0
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {err: errors.New("render timeout")},
+	}
+	app.notifyAll()
+	tester.Frame()
+	if !tester.HasText("重新加载") {
+		t.Fatalf("expected 重新加载 button on PDF error, texts=%v", tester.Texts())
+	}
+	if err := tester.Click("重新加载"); err != nil {
+		t.Fatalf("click 重新加载: %v", err)
+	}
+	if _, stillCachedErr := app.pdf.cache[pageRef{"doc1", 0}]; stillCachedErr {
+		t.Fatal("expected 重新加载 to evict failed cache entry")
+	}
+}
+
+func TestShortcutSettingsDisplayCustomizeAndReset(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:    "sc-book",
+		Title: "快捷键设置测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "节点一", Body: "节点正文"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. Default shortcuts work out of the box: Cmd+\ toggles sidebar, Cmd+Shift+R toggles recite, Cmd+, opens Settings, Cmd+F focuses search.
+	tester.Key(ui.Cmd, ui.KeyBackslash)
+	if !app.settings.SidebarCollapsed {
+		t.Fatal("expected default Cmd+\\ to collapse sidebar")
+	}
+	tester.Key(ui.Cmd, ui.KeyBackslash)
+	if app.settings.SidebarCollapsed {
+		t.Fatal("expected second Cmd+\\ to expand sidebar")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyR)
+	if !app.reciteMode {
+		t.Fatal("expected default Cmd+Shift+R to toggle recite mode")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyR)
+	tester.Key(ui.Cmd, ui.KeyF)
+	if !tester.HasText("搜索笔记") {
+		t.Fatal("expected search field visible after Cmd+F")
+	}
+
+	// 2. Open Settings: desktop displays collapsible "快捷键与手势" summary while detailed rows stay collapsed by default.
+	tester.Key(ui.Cmd, ui.KeyComma)
+	if !app.preferencesOpen {
+		t.Fatal("expected default Cmd+, to open Settings")
+	}
+	for _, wantText := range []string{"快捷键与手势", "滚轮手势与键盘快捷键", "恢复默认"} {
+		if !tester.HasText(wantText) {
+			t.Fatalf("settings missing collapsed shortcut UI text %q; texts=%v", wantText, tester.Texts())
+		}
+	}
+	for _, hiddenText := range []string{"缩放画布 / PDF", "PDF 上一页 / 下一页"} {
+		if tester.HasText(hiddenText) {
+			t.Fatalf("expected shortcut details %q to be collapsed by default; texts=%v", hiddenText, tester.Texts())
+		}
+	}
+
+	// Expand shortcut settings and verify wheel gestures, PDF page preset, and KeyBackslash display text.
+	if err := tester.Click("展开或折叠快捷键设置"); err != nil {
+		t.Fatalf("expand shortcut settings: %v", err)
+	}
+	backslashDisp := shortcutDisplayText(ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash})
+	if backslashDisp == "" {
+		t.Fatal("expected non-empty display text for Cmd+\\")
+	}
+	for _, wantText := range []string{"横向移动画布 / 窗口", "缩放画布 / PDF", "PDF 上一页 / 下一页", backslashDisp} {
+		if !tester.HasText(wantText) {
+			t.Fatalf("expanded shortcut settings missing %q; texts=%v", wantText, tester.Texts())
+		}
+	}
+
+	// 3. Customize wheel pan modifier to Alt via distinct accessible label, and switch PDF page-turn preset.
+	if err := tester.Click("横向移动：" + wheelModLabel(wheelModAlt)); err != nil {
+		t.Fatalf("click Alt wheel pan modifier: %v", err)
+	}
+	if app.wheelPanMod() != wheelModAlt {
+		t.Fatalf("expected wheelPanMod=alt, got %q", app.wheelPanMod())
+	}
+	if err := tester.Click("PDF 翻页：" + pdfPagePresetLabel(pdfPagePresetAltArrows)); err != nil {
+		t.Fatalf("click Alt+Arrow PDF page preset: %v", err)
+	}
+	if app.shortcutFor(scPrevPage) != (ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyLeft}) ||
+		app.shortcutFor(scNextPage) != (ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyRight}) {
+		t.Fatalf("expected Alt+Left/Right PDF page shortcuts, got prev=%+v next=%+v",
+			app.shortcutFor(scPrevPage), app.shortcutFor(scNextPage))
+	}
+
+	// 4. Customize a keyboard shortcut via ShortcutRecorder (Cmd+Shift+B for toggleSidebar), verify live binding & persistence.
+	tester.Scroll(ui.Point{X: 640, Y: 400}, 0, 240)
+	if err := tester.Click("折叠 / 展开侧边栏 快捷键"); err != nil {
+		t.Fatalf("click shortcut recorder: %v", err)
+	}
+	// Escape while recording cancels recording without closing Settings modal.
+	tester.Key(0, ui.KeyEscape)
+	if !app.preferencesOpen {
+		t.Fatal("Escape while recording shortcut should not close Settings")
+	}
+	if err := tester.Click("折叠 / 展开侧边栏 快捷键"); err != nil {
+		t.Fatalf("re-click shortcut recorder: %v", err)
+	}
+	// Duplicate shortcut is rejected and keeps previous binding.
+	tester.Key(ui.Cmd, ui.KeyF)
+	if got := app.shortcutFor(scToggleSidebar); got != (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash}) {
+		t.Fatalf("expected duplicate Cmd+F to be refused, got %+v", got)
+	}
+	// Valid unused shortcut updates settings and persists.
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyB)
+	if got := app.shortcutFor(scToggleSidebar); got != (ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyB}) {
+		t.Fatalf("expected custom shortcut Cmd+Shift+B, got %+v", got)
+	}
+
+	// Reactive tooltip function reflects updated shortcut bindings immediately.
+	undoTip := app.tooltipFuncWithShortcutID("撤销手写", scUndoInk)
+	beforeUndoTip := undoTip()
+	if !app.setCustomShortcut(scUndoInk, ui.KeyShortcut{Mods: ui.Cmd | ui.Alt, Key: ui.KeyZ}) {
+		t.Fatal("expected custom undoInk shortcut to save")
+	}
+	afterUndoTip := undoTip()
+	if afterUndoTip == beforeUndoTip || !strings.Contains(afterUndoTip, shortcutDisplayText(ui.KeyShortcut{Mods: ui.Cmd | ui.Alt, Key: ui.KeyZ})) {
+		t.Fatalf("expected reactive tooltip to update from %q to contain Cmd/Ctrl+Alt+Z, got %q", beforeUndoTip, afterUndoTip)
+	}
+
+	saved, err := store.ReadSettings()
+	if err != nil {
+		t.Fatalf("read persisted settings: %v", err)
+	}
+	if saved.WheelPanMod != wheelModAlt || saved.Shortcuts[scToggleSidebar] == "" || saved.Shortcuts[scPrevPage] == "" {
+		t.Fatalf("expected persisted custom wheel/key shortcuts, got %+v", saved)
+	}
+
+	tester.Key(0, ui.KeyEscape)
+	if app.preferencesOpen {
+		t.Fatal("expected Escape to close Settings")
+	}
+
+	// Verify old Cmd+\ no longer toggles sidebar while new Cmd+Shift+B does.
+	tester.Key(ui.Cmd, ui.KeyBackslash)
+	if app.settings.SidebarCollapsed {
+		t.Fatal("expected old Cmd+\\ to be unbound after customization")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyB)
+	if !app.settings.SidebarCollapsed {
+		t.Fatal("expected new custom Cmd+Shift+B to collapse sidebar")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyB)
+
+	// Verify Alt + vertical wheel now pans mindmap horizontally.
+	vp, ok := tester.Find("无限画布")
+	if !ok {
+		t.Fatal("mindmap viewport missing")
+	}
+	vpPt := ui.Point{X: vp.X + vp.W*0.75, Y: vp.Y + vp.H*0.75}
+	panX0, panY0 := app.panX, app.panY
+	tester.HoldModifiers(ui.Alt)
+	tester.Scroll(vpPt, 0, 90)
+	tester.HoldModifiers(0)
+	if math.Abs(float64(app.panX-(panX0-90))) > 0.5 || app.panY != panY0 {
+		t.Fatalf("custom Alt+wheel did not pan horizontally: before=(%g,%g) after=(%g,%g)", panX0, panY0, app.panX, app.panY)
+	}
+
+	// Verify zoomed PDF respects wheelPanMod=alt: Alt+wheel scrolls horizontally and Shift+wheel scrolls vertically (does not leak).
+	tmpPDF := filepath.Join(t.TempDir(), "custom-wheel.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+		t.Fatalf("write sample pdf: %v", err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatalf("import sample pdf: %v", err)
+	}
+	app.setLibrary(res.Library, res.BookID)
+	docID := app.tree.book.Documents[0].ID
+	app.setPDFPage(0)
+	pageImg := image.NewRGBA(image.Rect(0, 0, 450, 600))
+	draw.Draw(pageImg, pageImg.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, draw.Src)
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docID, 0}: {light: bmp, night: bmp, raster: pageImg, count: 1},
+	}
+	app.setMode(pdfMode)
+	app.pdf.zoom = 3.0
+	app.notifyPDF()
+	tester.Frame()
+
+	sheet, ok := tester.Find("PDF 原页与留白")
+	if !ok {
+		t.Fatal("PDF page sheet missing")
+	}
+	sx0, sy0 := app.pdf.scroll.X(), app.pdf.scroll.Y()
+	tester.HoldModifiers(ui.Shift)
+	tester.Scroll(ui.Point{X: sheet.X + 120, Y: sheet.Y + 120}, 0, 140)
+	tester.HoldModifiers(0)
+	if app.pdf.scroll.Y() <= sy0 || app.pdf.scroll.X() != sx0 {
+		t.Fatalf("with wheelPanMod=alt, Shift+wheel on PDF must scroll vertically without horizontal leak: before=(%g,%g) after=(%g,%g)",
+			sx0, sy0, app.pdf.scroll.X(), app.pdf.scroll.Y())
+	}
+	sx1, sy1 := app.pdf.scroll.X(), app.pdf.scroll.Y()
+	tester.HoldModifiers(ui.Alt)
+	tester.Scroll(ui.Point{X: sheet.X + 120, Y: sheet.Y + 120}, 0, 140)
+	tester.HoldModifiers(0)
+	if app.pdf.scroll.X() <= sx1 || app.pdf.scroll.Y() != sy1 {
+		t.Fatalf("with wheelPanMod=alt, Alt+wheel on PDF must scroll horizontally: before=(%g,%g) after=(%g,%g)",
+			sx1, sy1, app.pdf.scroll.X(), app.pdf.scroll.Y())
+	}
+
+	// 5. Verify PDF preset conflict shows toast immediately and legacy individual custom page bindings stay editable.
+	app.setPDFPagePreset(pdfPagePresetDefault)
+	if !app.setCustomShortcut(scZoomIn, ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyLeft}) {
+		t.Fatal("expected Alt+Left assignment on scZoomIn to succeed after preset reset or override")
+	}
+	tester.Key(ui.Cmd, ui.KeyComma)
+	if err := tester.Click("展开或折叠快捷键设置"); err != nil {
+		t.Fatalf("re-expand shortcut settings: %v", err)
+	}
+	if err := tester.Click("PDF 翻页：" + pdfPagePresetLabel(pdfPagePresetAltArrows)); err != nil {
+		t.Fatalf("click conflicting PDF preset: %v", err)
+	}
+	if !tester.HasText("冲突") {
+		t.Fatalf("expected conflict toast immediately on refused PDF preset; texts=%v", tester.Texts())
+	}
+
+	// Simulate legacy individual custom scPrevPage binding (not matching any preset).
+	if !app.setCustomShortcut(scPrevPage, ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyUp}) {
+		t.Fatal("expected legacy custom scPrevPage binding to succeed")
+	}
+	tester.Frame()
+	if !tester.HasText("自定义") || !tester.HasText("PDF 上一页") || !tester.HasText("PDF 下一页") {
+		t.Fatalf("expected legacy custom PDF page binding to show 自定义 preset and individual recorders; texts=%v", tester.Texts())
+	}
+
+	// 6. Click 恢复默认; verify keyboard, PDF preset, and wheel shortcuts reset.
+	if err := tester.Click("恢复默认"); err != nil {
+		t.Fatalf("click 恢复默认: %v", err)
+	}
+	if app.wheelPanMod() != wheelModShift ||
+		app.shortcutFor(scToggleSidebar) != (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash}) ||
+		app.shortcutFor(scPrevPage) != (ui.KeyShortcut{Key: ui.KeyPageUp}) {
+		t.Fatalf("expected reset to defaults, wheelPan=%q sidebar=%+v prevPage=%+v",
+			app.wheelPanMod(), app.shortcutFor(scToggleSidebar), app.shortcutFor(scPrevPage))
+	}
+	tester.Key(0, ui.KeyEscape)
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestStylusSwitchRevertsAndRetriesOnSaveFailure(t *testing.T) {
+	storeDir := t.TempDir()
+	app := &workspace{store: notebook.NewStore(storeDir), forceTouchUI: true}
+	app.openPreferences()
+
+	tester := ui.NewTester(app.view, 1000, 760)
+	tester.Frame()
+
+	// Block WriteFile atomic rename by placing a non-empty directory at settings.json.
+	settingsPath := filepath.Join(storeDir, "settings.json")
+	if err := os.MkdirAll(filepath.Join(settingsPath, "lock"), 0o755); err != nil {
+		t.Fatalf("mkdir blocking settings.json: %v", err)
+	}
+
+	if err := tester.Click("切换触控笔提笔即写"); err != nil {
+		t.Fatalf("click stylus switch under write failure: %v", err)
+	}
+	if app.settings.PenTapToSelect {
+		t.Fatal("expected PenTapToSelect to remain false when SaveSettings fails")
+	}
+	if !app.messageError {
+		t.Fatalf("expected error toast when SaveSettings fails, msg=%q err=%v", app.message, app.messageError)
+	}
+
+	// Unblock persistence; a single retry click must succeed (switch must have reverted to true).
+	if err := os.RemoveAll(settingsPath); err != nil {
+		t.Fatalf("remove blocking dir: %v", err)
+	}
+	if err := tester.Click("切换触控笔提笔即写"); err != nil {
+		t.Fatalf("retry click stylus switch: %v", err)
+	}
+	if !app.settings.PenTapToSelect {
+		t.Fatal("expected single retry click to persist PenTapToSelect=true after revert")
+	}
+	saved, err := app.store.ReadSettings()
+	if err != nil || !saved.PenTapToSelect {
+		t.Fatalf("expected persisted PenTapToSelect=true, got %+v err=%v", saved, err)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}

@@ -5,6 +5,7 @@
 ## 1. Scope & Platform
 
 - **Desktop + Tablet + Phone from One Native Core**: Target **macOS (Apple Silicon)**, **Android (tablet/phone with stylus pressure & palm rejection)**, and **Windows (x64)** from one responsive MyGo UI (`wide := width >= 700` splits desktop/tablet sidebar shell from mobile staged navigation; `isMobilePlatform()` / `touchUI()` enlarges hit targets).
+- **In-App Updates for Mainstream Tablet Users**: Treat in-app auto-updates as a first-class core capability (macOS via signed `mygo.Updater`; Android tablet/phone via static `update-android.json` manifest, in-app APK download with SHA256 verification, and one-tap install) rather than a trimmable module.
 - **Local-First Sharded Architecture**: Persist `settings.json`, `index.json`, hashed per-book shards `books/<sha256>.json`, deduplicated `media/`, and crash-safe drawing journals (`drawingWriter` + `internal/notebook/drawing.go`) via atomic `notebook.WriteFile`, with ZipSlip and disk-space guards on import/restore and optional ZIP backup + WebDAV sync (secrets stored solely in `mygo.Secrets`, never in `settings.json` or backups).
 
 ## 2. Scale & Domain Rules
