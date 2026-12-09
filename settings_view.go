@@ -149,13 +149,18 @@ type segment[T comparable] struct {
 }
 
 func segmentsSized[T comparable](p palette, touch bool, options []segment[T], selected T, change func(T)) {
+	segmentsSizedLabeled(p, touch, "", options, selected, change)
+}
+
+func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix string, options []segment[T], selected T, change func(T)) {
 	outerH, btnH, padX, outerR, btnR, fontSize := float32(31), float32(24), float32(10), float32(8), float32(5), float32(12)
 	if touch {
 		outerH, btnH, padX, outerR, btnR, fontSize = 36, 28, 12, 9, 6, 12.5
 	}
 	var kb strings.Builder
+	kb.WriteString(labelPrefix)
 	for i, opt := range options {
-		if i > 0 {
+		if i > 0 || labelPrefix != "" {
 			kb.WriteByte('|')
 		}
 		kb.WriteString(opt.title)
@@ -180,13 +185,17 @@ func segmentsSized[T comparable](p palette, touch bool, options []segment[T], se
 				hoverAttr = style.Hover(style.Background(p.hover))
 				pressAttr = style.Pressed(style.Background(p.pressed), style.TextColor(p.ink))
 			}
+			a11yLabel := opt.title
+			if labelPrefix != "" {
+				a11yLabel = labelPrefix + opt.title
+			}
 			b := ui.ButtonBase().Key(opt.title).Style(
 				style.Height(btnH), style.Padding(0, padX, 0, padX), style.Radius(btnR),
 				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
 				style.TextColor(fg), hoverAttr, pressAttr,
 				style.Checked(style.Background(style.Color{}), style.TextColor(p.ink)),
 				pressPoseAttr(false),
-			).Label(opt.title).Selected(active).OnClick(func() { change(opt.value) })
+			).Label(a11yLabel).Selected(active).OnClick(func() { change(opt.value) })
 			b.Children(func() {
 				if active {
 					ui.Box().Key("seg-pill-"+groupKey).Style(
@@ -427,38 +436,69 @@ func (a *workspace) displaySettings(p palette, compact bool) {
 
 func (a *workspace) shortcutSettings(p palette, compact bool) {
 	touch := a.touchUI()
-	settingGroup(p, "滚轮手势快捷键", func() {
-		settingRow(p, compact, "横向移动画布 / 窗口", "按住修饰键配合鼠标滚轮上下滚动，左右平移画布或放大的 PDF", func() {
-			ui.Dynamic(func() {
-				a.trackUI()
-				segmentsSized(p, touch, []segment[string]{
-					{wheelModLabel(wheelModShift), wheelModShift},
-					{wheelModLabel(wheelModAlt), wheelModAlt},
-					{wheelModLabel(wheelModCtrl), wheelModCtrl},
-					{"关闭", wheelModOff},
-				}, a.wheelPanMod(), func(value string) {
-					a.setWheelPanMod(value)
-				})
-			})
-		})
+	expanded := ui.NewSignal(false)
+	btnH := settingButtonHeight(touch)
+	renderRecorderRow := func(spec shortcutSpec) {
 		horizontalRule(p)
-		settingRow(p, compact, "缩放画布 / PDF", "按住修饰键配合鼠标滚轮上下滚动，以指针位置为中心缩放", func() {
-			ui.Dynamic(func() {
-				a.trackUI()
-				segmentsSized(p, touch, []segment[string]{
-					{wheelModLabel(wheelModCtrl), wheelModCtrl},
-					{wheelModLabel(wheelModAlt), wheelModAlt},
-					{wheelModLabel(wheelModShift), wheelModShift},
-					{"关闭", wheelModOff},
-				}, a.wheelZoomMod(), func(value string) {
-					a.setWheelZoomMod(value)
+		id := spec.ID
+		label := spec.Label
+		settingRow(p, compact, label, spec.Hint, func() {
+			if sig := a.sigShortcuts[id]; sig != nil {
+				ui.Box().Style(style.Width(176), style.Height(btnH), style.NoShrink(true)).Children(func() {
+					c := ui.Current()
+					rec := ui.ShortcutRecorder(sig).
+						Label(label + " 快捷键").
+						Validate(func(ks ui.KeyShortcut) error {
+							if conflict := a.shortcutConflict(id, ks); conflict != "" {
+								return fmt.Errorf("与「%s」冲突", conflict)
+							}
+							return nil
+						})
+					c.Post(func() {
+						if rec.Valid() {
+							rec.Placeholder("点击录制")
+						}
+					})
+					rec.Key("sc-"+id).Style(style.Width(style.Fill), style.Height(style.Fill))
+					ui.Show(func() bool {
+						ks := sig.Get()
+						return !rec.Recording() && !ks.IsZero() && ks.String() == ""
+					}, func() {
+						ui.Row().Style(
+							style.Position(style.Absolute), style.Left(0), style.Right(0), style.Top(0), style.Bottom(0),
+							style.Padding(0, 26), style.Align(style.Center), style.Justify(style.Center),
+						).IgnoreInput(true).Children(func() {
+							ui.Text(func() string {
+								return shortcutDisplayText(sig.Get())
+							}).Style(style.FontSize(13), style.TextColor(p.ink), style.SingleLine(true))
+						})
+					})
+				})
+			}
+		})
+	}
+	settingGroup(p, "快捷键与手势", func() {
+		ui.Row().Style(style.MinHeight(57), style.Width(style.Fill), style.NoShrink(true), style.Padding(8, 16), style.Gap(10), style.Align(style.Center)).Children(func() {
+			ui.ButtonBase().Key("shortcuts-toggle").Style(
+				style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(8),
+				style.Padding(4, 6), style.Radius(8),
+				style.Hover(style.Background(p.hover)),
+				pressPoseAttr(false),
+			).Label("展开或折叠快捷键设置").Expanded(expanded).FocusRingColor(p.accent).OnClick(func() {
+				expanded.Update(func(v bool) bool { return !v })
+			}).Children(func() {
+				ui.Icon(icChevronRight).Style(
+					style.Width(12), style.Height(12), style.TextColor(p.secondary), style.NoShrink(true),
+					chevronPoseAttr(expanded.Get),
+				)
+				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+					ui.Text("滚轮手势与键盘快捷键").Style(style.FontSize(13), style.FontWeight(550), style.TextColor(p.ink), style.SingleLine(true))
+					ui.Text(func() string {
+						a.trackUI()
+						return a.shortcutSummary()
+					}).Style(style.FontSize(11.5), style.TextColor(p.quiet), style.SingleLine(true), style.Ellipsis("…"))
 				})
 			})
-		})
-	})
-	ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Gap(7)).Children(func() {
-		ui.Row().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(0, 4, 0, 4), style.Align(style.Center)).Children(func() {
-			ui.Text("键盘快捷键").Style(style.Grow(1), style.FontSize(11), style.FontWeight(600), style.TextColor(p.quiet))
 			ui.Dynamic(func() {
 				a.trackUI()
 				settingButtonWithHeight(p, 24, "恢复默认", nil, false, !a.hasCustomShortcuts(), func() {
@@ -466,30 +506,73 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 				})
 			})
 		})
-		ui.Column().Style(style.Width(style.Fill), style.Radius(12), style.Overflow(style.Clip), style.Background(p.canvas), style.BorderWidth(1), style.BorderColor(p.rule)).Children(func() {
-			btnH := settingButtonHeight(touch)
-			for i, spec := range shortcutCatalog {
-				if i > 0 {
-					horizontalRule(p)
-				}
-				id := spec.ID
-				label := spec.Label
-				settingRow(p, compact, label, spec.Hint, func() {
-					if sig := a.sigShortcuts[id]; sig != nil {
-						ui.ShortcutRecorder(sig).
-							Label(label+" 快捷键").
-							Placeholder("点击录制").
-							Validate(func(ks ui.KeyShortcut) error {
-								if conflict := a.shortcutConflict(id, ks); conflict != "" {
-									return fmt.Errorf("与「%s」冲突", conflict)
-								}
-								return nil
-							}).
-							Key("sc-"+id).
-							Style(style.Width(176), style.Height(btnH), style.NoShrink(true))
+		ui.Show(expanded.Get, func() {
+			ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), trPanelSlideV).Children(func() {
+				horizontalRule(p)
+				settingRow(p, compact, "横向移动画布 / 窗口", "按住修饰键配合鼠标滚轮上下滚动，左右平移画布或放大的 PDF", func() {
+					ui.Dynamic(func() {
+						a.trackUI()
+						segmentsSizedLabeled(p, touch, "横向移动：", []segment[string]{
+							{wheelModLabel(wheelModShift), wheelModShift},
+							{wheelModLabel(wheelModAlt), wheelModAlt},
+							{wheelModLabel(wheelModCtrl), wheelModCtrl},
+							{"关闭", wheelModOff},
+						}, a.wheelPanMod(), func(value string) {
+							a.setWheelPanMod(value)
+						})
+					})
+				})
+				horizontalRule(p)
+				settingRow(p, compact, "缩放画布 / PDF", "按住修饰键配合鼠标滚轮上下滚动，以指针位置为中心缩放", func() {
+					ui.Dynamic(func() {
+						a.trackUI()
+						segmentsSizedLabeled(p, touch, "缩放：", []segment[string]{
+							{wheelModLabel(wheelModCtrl), wheelModCtrl},
+							{wheelModLabel(wheelModAlt), wheelModAlt},
+							{wheelModLabel(wheelModShift), wheelModShift},
+							{"关闭", wheelModOff},
+						}, a.wheelZoomMod(), func(value string) {
+							a.setWheelZoomMod(value)
+						})
+					})
+				})
+				horizontalRule(p)
+				settingRow(p, compact, "PDF 上一页 / 下一页", "分屏或 PDF 模式下翻页（PageUp / PageDown 无需修饰键）", func() {
+					ui.Dynamic(func() {
+						a.trackUI()
+						cur := a.pdfPagePreset()
+						opts := []segment[string]{
+							{pdfPagePresetLabel(pdfPagePresetDefault), pdfPagePresetDefault},
+							{pdfPagePresetLabel(pdfPagePresetAltArrows), pdfPagePresetAltArrows},
+							{pdfPagePresetLabel(pdfPagePresetOff), pdfPagePresetOff},
+						}
+						if cur == "" {
+							opts = append(opts, segment[string]{"自定义", ""})
+						}
+						segmentsSizedLabeled(p, touch, "PDF 翻页：", opts, cur, func(value string) {
+							if value != "" {
+								a.setPDFPagePreset(value)
+							}
+						})
+					})
+				})
+				ui.Show(func() bool {
+					a.trackUI()
+					return a.pdfPagePreset() == ""
+				}, func() {
+					for _, id := range []string{scPrevPage, scNextPage} {
+						if spec, ok := shortcutSpecOf(id); ok {
+							renderRecorderRow(spec)
+						}
 					}
 				})
-			}
+				for _, spec := range shortcutCatalog {
+					if spec.ID == scPrevPage || spec.ID == scNextPage {
+						continue
+					}
+					renderRecorderRow(spec)
+				}
+			})
 		})
 	})
 }

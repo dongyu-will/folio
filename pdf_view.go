@@ -128,6 +128,8 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 		if documents[0].LastPage > 0 {
 			a.pdf.page = documents[0].LastPage - 1
 			a.pdf.jumpPageText = strconv.Itoa(documents[0].LastPage)
+		} else {
+			a.pdf.jumpPageText = "1"
 		}
 		if len(a.tree.book.Notes) == 0 {
 			a.mode = pdfMode
@@ -914,7 +916,7 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
 		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true}, s.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: p.shadowSoft}),
 	).Children(func() {
-		zoomBtn := func(key string, icon *ui.SVG, label, tip string, onClick func()) {
+		zoomBtn := func(key string, icon *ui.SVG, label string, tip func() string, onClick func()) {
 			ui.ButtonBase().Key(keyPrefix+key).Style(
 				s.Width(btnSz), s.Height(btnSz), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
 				hoverPressBgAttrs(p, false, p.secondary, p.ink),
@@ -923,13 +925,14 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 			})
 		}
 
-		zoomBtn("zoom-out", icMinus, "缩小"+suffix, a.tooltipWithShortcutID("缩小"+suffix, scZoomOut), func() { action(1 / 1.18) })
+		zoomBtn("zoom-out", icMinus, "缩小"+suffix, a.tooltipFuncWithShortcutID("缩小"+suffix, scZoomOut), func() { action(1 / 1.18) })
 		resetLabel := "重置为 100%" + suffix
-		resetTip := resetLabel
-		if suffix == "" {
-			resetTip = a.tooltipWithShortcutID(resetLabel, scZoomReset)
+		resetTip := func() string {
+			if suffix == "" {
+				return a.tooltipFuncWithShortcutID(resetLabel, scZoomReset)() + " · 左右拖动调节"
+			}
+			return resetLabel + " · 左右拖动调节"
 		}
-		resetTip += " · 左右拖动调节"
 		ui.ButtonBase().Key(keyPrefix+"zoom-reset").Style(
 			s.Height(btnSz), s.MinWidth(pctW), s.Padding(0, 5, 0, 5), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
 			hoverPressBgAttrs(p, false, p.secondary, p.ink),
@@ -945,9 +948,9 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 				return fmt.Sprintf("%d%%", int(scaleFn()*100+.5))
 			}).Style(s.FontSize(fontSz), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true)).ContentTransition(ctNumeric(false))
 		})
-		zoomBtn("zoom-in", icPlus, "放大"+suffix, a.tooltipWithShortcutID("放大"+suffix, scZoomIn), func() { action(1.18) })
+		zoomBtn("zoom-in", icPlus, "放大"+suffix, a.tooltipFuncWithShortcutID("放大"+suffix, scZoomIn), func() { action(1.18) })
 		ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.rule), s.Margin(0, 2))
-		zoomBtn("zoom-fit", icFit, "适应视图"+suffix, a.tooltipWithShortcutID("适应视图"+suffix, scZoomFit), func() { action(0) })
+		zoomBtn("zoom-fit", icFit, "适应视图"+suffix, a.tooltipFuncWithShortcutID("适应视图"+suffix, scZoomFit), func() { action(0) })
 	})
 }
 
@@ -1636,10 +1639,12 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		ui.Dynamic(func() {
 			a.trackPDF()
 			designToolbarButton(p, icChevronLeft, "上一页", navBtnSz, false, a.pdf.page == 0, func() { a.setPDFPage(a.pdf.page - 1) }).
-				Tooltip(a.tooltipWithShortcutID("上一页", scPrevPage))
+				Tooltip(a.tooltipFuncWithShortcutID("上一页", scPrevPage))
 		})
 		if a.pdf.jumpPageText == "" {
-			a.syncPDFJump(strconv.Itoa(a.pdf.page + 1))
+			jump := strconv.Itoa(a.pdf.page + 1)
+			a.pdf.jumpPageText = jump
+			ui.Current().Post(func() { a.syncPDFJump(jump) })
 		}
 		ui.TextInput(a.sigPDFJump).OnSubmit(func() {
 			raw := a.sigPDFJump.Get()
@@ -1664,7 +1669,7 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		ui.Dynamic(func() {
 			k := rightKey.Get()
 			designToolbarButton(p, icChevronRight, "下一页", navBtnSz, false, k.count == 0 || k.page+1 >= k.count, func() { a.setPDFPage(a.pdf.page + 1) }).
-				Tooltip(a.tooltipWithShortcutID("下一页", scNextPage))
+				Tooltip(a.tooltipFuncWithShortcutID("下一页", scNextPage))
 			ui.Box().Style(s.Grow(1), s.MinWidth(0))
 			if k.widthTier&1 != 0 {
 				designToolbarButton(p, icSidebar, "缩略图", navBtnSz, k.thumbsOpen, k.count == 0, func() {
@@ -1993,7 +1998,7 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 						scroll.ScrollTo(clamp(sx+ev.DY, 0, scroll.MaxX()), sy)
 						return true
 					}
-					if panMod == wheelModOff && ev.Mods&ui.Shift != 0 {
+					if panMod != wheelModShift && ev.Mods&ui.Shift != 0 {
 						sx := ui.Untrack(func() float32 { return scroll.X() })
 						sy := ui.Untrack(func() float32 { return scroll.Y() })
 						scroll.ScrollTo(sx, clamp(sy+ev.DY, 0, scroll.MaxY()))

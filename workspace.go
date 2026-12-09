@@ -2351,6 +2351,7 @@ func (a *workspace) restoreBackup() {
 			}
 			a.releaseMemoryCaches()
 			a.settings = restoredSettings
+			a.shortcutRev++
 			syncAppTheme(restoredSettings.Appearance)
 			a.webdavURL = restoredSettings.WebDAVURL
 			a.webdavUser = restoredSettings.WebDAVUsername

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"runtime"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -28,6 +29,12 @@ const (
 	wheelModShift = "shift"
 	wheelModAlt   = "alt"
 	wheelModOff   = "off"
+)
+
+const (
+	pdfPagePresetDefault   = "pagekeys"
+	pdfPagePresetAltArrows = "altarrows"
+	pdfPagePresetOff       = "off"
 )
 
 type shortcutSpec struct {
@@ -151,14 +158,55 @@ func (a *workspace) shortcutConflict(targetID string, ks ui.KeyShortcut) string 
 	return ""
 }
 
+func shortcutDisplayText(ks ui.KeyShortcut) string {
+	if ks.IsZero() {
+		return ""
+	}
+	if s := ks.String(); s != "" {
+		return s
+	}
+	if ks.Key == ui.KeyBackslash {
+		var b strings.Builder
+		if runtime.GOOS == "darwin" {
+			for _, m := range []struct {
+				mod  ui.Modifiers
+				name string
+			}{{ui.Ctrl, "⌃"}, {ui.Alt, "⌥"}, {ui.Shift, "⇧"}, {ui.Cmd, "⌘"}} {
+				if ks.Mods&m.mod != 0 {
+					b.WriteString(m.name)
+				}
+			}
+			b.WriteByte('\\')
+			return b.String()
+		}
+		super := "Super"
+		if runtime.GOOS == "windows" {
+			super = "Win"
+		}
+		for _, m := range []struct {
+			mod  ui.Modifiers
+			name string
+		}{{ui.Super, super}, {ui.Ctrl, "Ctrl"}, {ui.Alt, "Alt"}, {ui.Shift, "Shift"}} {
+			if ks.Mods&m.mod != 0 {
+				b.WriteString(m.name)
+				b.WriteByte('+')
+			}
+		}
+		b.WriteByte('\\')
+		return b.String()
+	}
+	return ""
+}
+
 func (a *workspace) setCustomShortcut(id string, ks ui.KeyShortcut) bool {
 	spec, ok := shortcutSpecOf(id)
 	if !ok {
 		return false
 	}
 	if conflict := a.shortcutConflict(id, ks); conflict != "" {
-		a.showMessage(fmt.Sprintf("快捷键 %s 与「%s」冲突", ks.String(), conflict), true)
+		a.showMessage(fmt.Sprintf("快捷键 %s 与「%s」冲突", shortcutDisplayText(ks), conflict), true)
 		a.syncSignals()
+		a.notify()
 		return false
 	}
 	next := a.settings
@@ -294,14 +342,122 @@ func (a *workspace) resetAllShortcuts() bool {
 	ok := a.saveSettings(next)
 	if ok {
 		a.showMessage("已恢复默认快捷键", false)
+		a.notify()
 	}
 	return ok
 }
 
+func pdfPagePresetLabel(preset string) string {
+	switch preset {
+	case pdfPagePresetDefault:
+		return "PageUp / PageDown"
+	case pdfPagePresetAltArrows:
+		if runtime.GOOS == "darwin" {
+			return "⌥← / ⌥→"
+		}
+		return "Alt+← / Alt+→"
+	default:
+		return "关闭"
+	}
+}
+
+func (a *workspace) pdfPagePreset() string {
+	prev := a.shortcutFor(scPrevPage)
+	next := a.shortcutFor(scNextPage)
+	if prev == (ui.KeyShortcut{Key: ui.KeyPageUp}) && next == (ui.KeyShortcut{Key: ui.KeyPageDown}) {
+		return pdfPagePresetDefault
+	}
+	if prev == (ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyLeft}) && next == (ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyRight}) {
+		return pdfPagePresetAltArrows
+	}
+	if prev.IsZero() && next.IsZero() {
+		return pdfPagePresetOff
+	}
+	return ""
+}
+
+func (a *workspace) setPDFPagePreset(preset string) bool {
+	var prev, nextKey ui.KeyShortcut
+	switch preset {
+	case pdfPagePresetDefault:
+		prev = ui.KeyShortcut{Key: ui.KeyPageUp}
+		nextKey = ui.KeyShortcut{Key: ui.KeyPageDown}
+	case pdfPagePresetAltArrows:
+		prev = ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyLeft}
+		nextKey = ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyRight}
+		if c := a.shortcutConflict(scPrevPage, prev); c != "" && c != "PDF 下一页" {
+			a.showMessage(fmt.Sprintf("快捷键 %s 与「%s」冲突", shortcutDisplayText(prev), c), true)
+			a.notify()
+			return false
+		}
+		if c := a.shortcutConflict(scNextPage, nextKey); c != "" && c != "PDF 上一页" {
+			a.showMessage(fmt.Sprintf("快捷键 %s 与「%s」冲突", shortcutDisplayText(nextKey), c), true)
+			a.notify()
+			return false
+		}
+	case pdfPagePresetOff:
+		// zero shortcuts
+	default:
+		return false
+	}
+	next := a.settings
+	if a.settings.Shortcuts != nil {
+		next.Shortcuts = maps.Clone(a.settings.Shortcuts)
+	}
+	setEntry := func(id string, ks, def ui.KeyShortcut) {
+		if ks == def {
+			delete(next.Shortcuts, id)
+			return
+		}
+		if next.Shortcuts == nil {
+			next.Shortcuts = make(map[string]string)
+		}
+		if ks.IsZero() {
+			next.Shortcuts[id] = "none"
+		} else {
+			next.Shortcuts[id] = ks.Accelerator()
+		}
+	}
+	setEntry(scPrevPage, prev, ui.KeyShortcut{Key: ui.KeyPageUp})
+	setEntry(scNextPage, nextKey, ui.KeyShortcut{Key: ui.KeyPageDown})
+	if len(next.Shortcuts) == 0 {
+		next.Shortcuts = nil
+	}
+	return a.saveSettings(next)
+}
+
+func (a *workspace) shortcutSummary() string {
+	summary := fmt.Sprintf("滚轮横移 %s · 缩放 %s", wheelModLabel(a.wheelPanMod()), wheelModLabel(a.wheelZoomMod()))
+	customCount := 0
+	for _, spec := range shortcutCatalog {
+		if a.shortcutFor(spec.ID) != spec.DefaultKey {
+			customCount++
+		}
+	}
+	if customCount > 0 {
+		summary += fmt.Sprintf(" · 已自定义 %d 项快捷键", customCount)
+	}
+	return summary
+}
+
 func (a *workspace) tooltipWithShortcutID(label, id string) string {
-	ks := a.shortcutFor(id)
-	if ks.IsZero() {
+	if sc := shortcutDisplayText(a.shortcutFor(id)); sc != "" {
+		return label + " (" + sc + ")"
+	}
+	return label
+}
+
+func (a *workspace) tooltipFuncWithShortcutID(label, id string) func() string {
+	return func() string {
+		var ks ui.KeyShortcut
+		if sig := a.sigShortcuts[id]; sig != nil {
+			ks = sig.Get()
+		} else {
+			ks = a.shortcutFor(id)
+		}
+		if sc := shortcutDisplayText(ks); sc != "" {
+			return label + " (" + sc + ")"
+		}
 		return label
 	}
-	return tooltipWithShortcut(a.uiCtx, label, ks.Mods, ks.Key)
 }

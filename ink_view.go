@@ -680,11 +680,11 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 					toolButton(excerptTool, icons[dockExcerpt], "框选摘录")
 				}
 				ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
-				a.inkButtonTip(p, size, btnH, icons[dockUndo], "撤销手写", a.tooltipWithShortcutID("撤销手写", scUndoInk), false, len(d.undo) == 0, func() {
+				a.inkButtonTip(p, size, btnH, icons[dockUndo], "撤销手写", a.tooltipFuncWithShortcutID("撤销手写", scUndoInk), false, len(d.undo) == 0, func() {
 					a.stepDrawing(true)
 					a.notifyAll()
 				})
-				a.inkButtonTip(p, size, btnH, icons[dockRedo], "重做手写", a.tooltipWithShortcutID("重做手写", scRedoInk), false, len(d.redo) == 0, func() {
+				a.inkButtonTip(p, size, btnH, icons[dockRedo], "重做手写", a.tooltipFuncWithShortcutID("重做手写", scRedoInk), false, len(d.redo) == 0, func() {
 					a.stepDrawing(false)
 					a.notifyAll()
 				})
@@ -714,10 +714,10 @@ func inkRetryPill(p palette, key, label string, onClick func()) {
 }
 
 func (a *workspace) inkButton(p palette, size, height float32, icon *ui.SVG, label string, active, disabled bool, action func()) {
-	a.inkButtonTip(p, size, height, icon, label, label, active, disabled, action)
+	a.inkButtonTip(p, size, height, icon, label, func() string { return label }, active, disabled, action)
 }
 
-func (a *workspace) inkButtonTip(p palette, size, height float32, icon *ui.SVG, label, tip string, active, disabled bool, action func()) {
+func (a *workspace) inkButtonTip(p palette, size, height float32, icon *ui.SVG, label string, tip func() string, active, disabled bool, action func()) {
 	fg := p.secondary
 	var activeAttr, hoverAttr s.Attr
 	if active {

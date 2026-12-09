@@ -3697,18 +3697,54 @@ func TestShortcutSettingsDisplayCustomizeAndReset(t *testing.T) {
 		t.Fatal("expected search field visible after Cmd+F")
 	}
 
-	// 2. Open Settings: desktop displays both wheel modifier shortcuts and customizable keyboard shortcuts.
+	// 2. Open Settings: desktop displays collapsible "快捷键与手势" summary while detailed rows stay collapsed by default.
 	tester.Key(ui.Cmd, ui.KeyComma)
 	if !app.preferencesOpen {
 		t.Fatal("expected default Cmd+, to open Settings")
 	}
-	for _, wantText := range []string{"滚轮手势快捷键", "横向移动画布 / 窗口", "缩放画布 / PDF", "键盘快捷键", "恢复默认", "搜索笔记"} {
+	for _, wantText := range []string{"快捷键与手势", "滚轮手势与键盘快捷键", "恢复默认"} {
 		if !tester.HasText(wantText) {
-			t.Fatalf("settings missing shortcut UI text %q; texts=%v", wantText, tester.Texts())
+			t.Fatalf("settings missing collapsed shortcut UI text %q; texts=%v", wantText, tester.Texts())
+		}
+	}
+	for _, hiddenText := range []string{"缩放画布 / PDF", "PDF 上一页 / 下一页"} {
+		if tester.HasText(hiddenText) {
+			t.Fatalf("expected shortcut details %q to be collapsed by default; texts=%v", hiddenText, tester.Texts())
 		}
 	}
 
-	// 3. Customize a keyboard shortcut via ShortcutRecorder (Cmd+Shift+B for toggleSidebar), verify live binding & persistence.
+	// Expand shortcut settings and verify wheel gestures, PDF page preset, and KeyBackslash display text.
+	if err := tester.Click("展开或折叠快捷键设置"); err != nil {
+		t.Fatalf("expand shortcut settings: %v", err)
+	}
+	backslashDisp := shortcutDisplayText(ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash})
+	if backslashDisp == "" {
+		t.Fatal("expected non-empty display text for Cmd+\\")
+	}
+	for _, wantText := range []string{"横向移动画布 / 窗口", "缩放画布 / PDF", "PDF 上一页 / 下一页", backslashDisp} {
+		if !tester.HasText(wantText) {
+			t.Fatalf("expanded shortcut settings missing %q; texts=%v", wantText, tester.Texts())
+		}
+	}
+
+	// 3. Customize wheel pan modifier to Alt via distinct accessible label, and switch PDF page-turn preset.
+	if err := tester.Click("横向移动：" + wheelModLabel(wheelModAlt)); err != nil {
+		t.Fatalf("click Alt wheel pan modifier: %v", err)
+	}
+	if app.wheelPanMod() != wheelModAlt {
+		t.Fatalf("expected wheelPanMod=alt, got %q", app.wheelPanMod())
+	}
+	if err := tester.Click("PDF 翻页：" + pdfPagePresetLabel(pdfPagePresetAltArrows)); err != nil {
+		t.Fatalf("click Alt+Arrow PDF page preset: %v", err)
+	}
+	if app.shortcutFor(scPrevPage) != (ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyLeft}) ||
+		app.shortcutFor(scNextPage) != (ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyRight}) {
+		t.Fatalf("expected Alt+Left/Right PDF page shortcuts, got prev=%+v next=%+v",
+			app.shortcutFor(scPrevPage), app.shortcutFor(scNextPage))
+	}
+
+	// 4. Customize a keyboard shortcut via ShortcutRecorder (Cmd+Shift+B for toggleSidebar), verify live binding & persistence.
+	tester.Scroll(ui.Point{X: 640, Y: 400}, 0, 240)
 	if err := tester.Click("折叠 / 展开侧边栏 快捷键"); err != nil {
 		t.Fatalf("click shortcut recorder: %v", err)
 	}
@@ -3731,18 +3767,22 @@ func TestShortcutSettingsDisplayCustomizeAndReset(t *testing.T) {
 		t.Fatalf("expected custom shortcut Cmd+Shift+B, got %+v", got)
 	}
 
-	// 4. Customize wheel pan modifier to Alt (clicking first Alt segment in "横向移动画布 / 窗口"), and close Settings.
-	if err := tester.Click("Alt"); err != nil {
-		t.Fatalf("click Alt wheel pan modifier: %v", err)
+	// Reactive tooltip function reflects updated shortcut bindings immediately.
+	undoTip := app.tooltipFuncWithShortcutID("撤销手写", scUndoInk)
+	beforeUndoTip := undoTip()
+	if !app.setCustomShortcut(scUndoInk, ui.KeyShortcut{Mods: ui.Cmd | ui.Alt, Key: ui.KeyZ}) {
+		t.Fatal("expected custom undoInk shortcut to save")
 	}
-	if app.wheelPanMod() != wheelModAlt {
-		t.Fatalf("expected wheelPanMod=alt, got %q", app.wheelPanMod())
+	afterUndoTip := undoTip()
+	if afterUndoTip == beforeUndoTip || !strings.Contains(afterUndoTip, shortcutDisplayText(ui.KeyShortcut{Mods: ui.Cmd | ui.Alt, Key: ui.KeyZ})) {
+		t.Fatalf("expected reactive tooltip to update from %q to contain Cmd/Ctrl+Alt+Z, got %q", beforeUndoTip, afterUndoTip)
 	}
+
 	saved, err := store.ReadSettings()
 	if err != nil {
 		t.Fatalf("read persisted settings: %v", err)
 	}
-	if saved.WheelPanMod != wheelModAlt || saved.Shortcuts[scToggleSidebar] == "" {
+	if saved.WheelPanMod != wheelModAlt || saved.Shortcuts[scToggleSidebar] == "" || saved.Shortcuts[scPrevPage] == "" {
 		t.Fatalf("expected persisted custom wheel/key shortcuts, got %+v", saved)
 	}
 
@@ -3776,16 +3816,96 @@ func TestShortcutSettingsDisplayCustomizeAndReset(t *testing.T) {
 		t.Fatalf("custom Alt+wheel did not pan horizontally: before=(%g,%g) after=(%g,%g)", panX0, panY0, app.panX, app.panY)
 	}
 
-	// 5. Re-open Settings and click 恢复默认; verify keyboard and wheel shortcuts reset.
+	// Verify zoomed PDF respects wheelPanMod=alt: Alt+wheel scrolls horizontally and Shift+wheel scrolls vertically (does not leak).
+	tmpPDF := filepath.Join(t.TempDir(), "custom-wheel.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+		t.Fatalf("write sample pdf: %v", err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatalf("import sample pdf: %v", err)
+	}
+	app.setLibrary(res.Library, res.BookID)
+	docID := app.tree.book.Documents[0].ID
+	app.setPDFPage(0)
+	pageImg := image.NewRGBA(image.Rect(0, 0, 450, 600))
+	draw.Draw(pageImg, pageImg.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, draw.Src)
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docID, 0}: {light: bmp, night: bmp, raster: pageImg, count: 1},
+	}
+	app.setMode(pdfMode)
+	app.pdf.zoom = 3.0
+	app.notifyPDF()
+	tester.Frame()
+
+	sheet, ok := tester.Find("PDF 原页与留白")
+	if !ok {
+		t.Fatal("PDF page sheet missing")
+	}
+	sx0, sy0 := app.pdf.scroll.X(), app.pdf.scroll.Y()
+	tester.HoldModifiers(ui.Shift)
+	tester.Scroll(ui.Point{X: sheet.X + 120, Y: sheet.Y + 120}, 0, 140)
+	tester.HoldModifiers(0)
+	if app.pdf.scroll.Y() <= sy0 || app.pdf.scroll.X() != sx0 {
+		t.Fatalf("with wheelPanMod=alt, Shift+wheel on PDF must scroll vertically without horizontal leak: before=(%g,%g) after=(%g,%g)",
+			sx0, sy0, app.pdf.scroll.X(), app.pdf.scroll.Y())
+	}
+	sx1, sy1 := app.pdf.scroll.X(), app.pdf.scroll.Y()
+	tester.HoldModifiers(ui.Alt)
+	tester.Scroll(ui.Point{X: sheet.X + 120, Y: sheet.Y + 120}, 0, 140)
+	tester.HoldModifiers(0)
+	if app.pdf.scroll.X() <= sx1 || app.pdf.scroll.Y() != sy1 {
+		t.Fatalf("with wheelPanMod=alt, Alt+wheel on PDF must scroll horizontally: before=(%g,%g) after=(%g,%g)",
+			sx1, sy1, app.pdf.scroll.X(), app.pdf.scroll.Y())
+	}
+
+	// 5. Verify PDF preset conflict shows toast immediately and legacy individual custom page bindings stay editable.
+	app.setPDFPagePreset(pdfPagePresetDefault)
+	if !app.setCustomShortcut(scZoomIn, ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyLeft}) {
+		t.Fatal("expected Alt+Left assignment on scZoomIn to succeed after preset reset or override")
+	}
 	tester.Key(ui.Cmd, ui.KeyComma)
-	tester.Scroll(ui.Point{X: 640, Y: 400}, 0, -200)
+	if err := tester.Click("展开或折叠快捷键设置"); err != nil {
+		t.Fatalf("re-expand shortcut settings: %v", err)
+	}
+	if err := tester.Click("PDF 翻页：" + pdfPagePresetLabel(pdfPagePresetAltArrows)); err != nil {
+		t.Fatalf("click conflicting PDF preset: %v", err)
+	}
+	if !tester.HasText("冲突") {
+		t.Fatalf("expected conflict toast immediately on refused PDF preset; texts=%v", tester.Texts())
+	}
+
+	// Simulate legacy individual custom scPrevPage binding (not matching any preset).
+	if !app.setCustomShortcut(scPrevPage, ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeyUp}) {
+		t.Fatal("expected legacy custom scPrevPage binding to succeed")
+	}
+	tester.Frame()
+	if !tester.HasText("自定义") || !tester.HasText("PDF 上一页") || !tester.HasText("PDF 下一页") {
+		t.Fatalf("expected legacy custom PDF page binding to show 自定义 preset and individual recorders; texts=%v", tester.Texts())
+	}
+
+	// 6. Click 恢复默认; verify keyboard, PDF preset, and wheel shortcuts reset.
 	if err := tester.Click("恢复默认"); err != nil {
 		t.Fatalf("click 恢复默认: %v", err)
 	}
-	if app.wheelPanMod() != wheelModShift || app.shortcutFor(scToggleSidebar) != (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash}) {
-		t.Fatalf("expected reset to defaults, wheelPan=%q sidebar=%+v", app.wheelPanMod(), app.shortcutFor(scToggleSidebar))
+	if app.wheelPanMod() != wheelModShift ||
+		app.shortcutFor(scToggleSidebar) != (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyBackslash}) ||
+		app.shortcutFor(scPrevPage) != (ui.KeyShortcut{Key: ui.KeyPageUp}) {
+		t.Fatalf("expected reset to defaults, wheelPan=%q sidebar=%+v prevPage=%+v",
+			app.wheelPanMod(), app.shortcutFor(scToggleSidebar), app.shortcutFor(scPrevPage))
 	}
 	tester.Key(0, ui.KeyEscape)
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
 }
 
 func TestCleanupBatch1NoDuplicateWorkspaceControls(t *testing.T) {
