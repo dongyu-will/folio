@@ -295,7 +295,7 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 
 	// No customizable Folio menu items should hardcode accelerators (let ShortcutRecorder stay conflict-free).
 	for _, it := range []*mygo.MenuItem{
-		refs.checkUpdate, refs.prefs, refs.importItem, refs.exportMD, refs.exportBackup,
+		refs.checkUpdate, refs.prefs, refs.commandPalette, refs.importItem, refs.exportMD, refs.exportBackup,
 		refs.syncWebDAV, refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
 	} {
 		if it.Accelerator != "" {
@@ -344,10 +344,18 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		t.Fatalf("expected sidebar unchecked and recite checked, got sidebar=%v recite=%v", refs.sidebar.IsChecked(), refs.recite.IsChecked())
 	}
 
+	if app.commandPaletteOpen {
+		t.Fatal("did not expect commandPaletteOpen initially")
+	}
+	refs.commandPalette.Click(refs.commandPalette, nil)
+	if !app.commandPaletteOpen {
+		t.Fatal("expected clicking 命令面板 menu item to open command palette")
+	}
+	app.commandPaletteOpen = false
 	// Editing and busy guard states.
 	app.editMode = editNote
 	app.notify()
-	if refs.prefs.IsEnabled() || refs.modeCanvas.IsEnabled() || refs.importItem.IsEnabled() {
+	if refs.prefs.IsEnabled() || refs.commandPalette.IsEnabled() || refs.modeCanvas.IsEnabled() || refs.importItem.IsEnabled() {
 		t.Fatal("expected menu items disabled while editing")
 	}
 	app.editMode = editNone

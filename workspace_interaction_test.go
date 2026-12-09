@@ -5373,3 +5373,280 @@ func TestNarrowMobileDrawerAndSheets(t *testing.T) {
 		t.Fatalf("expected 0 pending timers after narrow overlays settled closed, got %d", timers)
 	}
 }
+
+func TestCommandPaletteFlow(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	pageNum := int64(3)
+	longBody := strings.Repeat("基础物理前置说明文字用于拉长正文超过一百二十字。", 8) + " 末尾独有关键词：费曼路径积分"
+	b1 := notebook.Book{
+		ID:    "book-1",
+		Title: "第一本物理",
+		Roots: []string{"g1", "g2"},
+		Notes: []notebook.Note{
+			{ID: "g1", Title: "力学专题", Children: []string{"n1"}},
+			{ID: "g2", Title: "光学专题", Children: []string{"n2", "n3"}},
+			{ID: "n1", Title: "牛顿定律", Body: "惯性与加速度公式", Blocks: []notebook.ContentBlock{{Text: "块级独有术语：科里奥利力"}}},
+			{ID: "n2", Title: "量子力学基础", Body: "波函数与不确定性原理", Page: &pageNum, Tags: []string{"量子", "重点"}},
+			{ID: "n3", Title: "", Body: longBody},
+		},
+		Documents: []notebook.Document{{ID: strings.Repeat("e", 64), Title: "Physics.pdf"}},
+	}
+	b2 := notebook.Book{
+		ID:    "book-2",
+		Title: "第二本数学",
+		Roots: []string{"m1"},
+		Notes: []notebook.Note{{ID: "m1", Title: "微积分", Body: "极限与导数"}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{b1, b2}}, b1.ID)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. Guard: editing / Settings open must block Cmd+K from opening command palette.
+	app.preferencesOpen = true
+	app.notify()
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyK)
+	if app.commandPaletteOpen {
+		t.Fatal("did not expect Cmd+K to open command palette while Settings is open")
+	}
+	app.preferencesOpen = false
+	app.notify()
+	tester.Frame()
+
+	app.openNote("n1")
+	app.startEditNote()
+	app.notify()
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyK)
+	if app.commandPaletteOpen {
+		t.Fatal("did not expect Cmd+K to open command palette while editing note")
+	}
+	app.editMode = editNone
+	app.page = browse
+	app.notify()
+	tester.Frame()
+
+	// 2. Cmd+K opens palette, focuses input, blocks pen zones, shows top commands, omits leaf notes on empty query.
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	if !app.commandPaletteOpen || !app.penZonesBlocked() || !tester.TextInputState().Active {
+		t.Fatalf("expected Cmd+K to open and focus command palette: open=%v blocked=%v inputActive=%v",
+			app.commandPaletteOpen, app.penZonesBlocked(), tester.TextInputState().Active)
+	}
+	if !tester.HasText("搜索与筛选笔记") || !tester.HasText("工作区：分屏模式") {
+		t.Fatalf("expected top commands on empty query; texts=%v", tester.Texts())
+	}
+	if tester.HasText("第 3 页 · 波函数与不确定性原理") {
+		t.Fatalf("did not expect leaf note detail rows on empty query; texts=%v", tester.Texts())
+	}
+
+	// Fuzzy match group item and focus scope via Enter.
+	tester.Type("分组 力学")
+	tester.Frame()
+	if !tester.HasText("分组 · 力学专题") {
+		t.Fatalf("expected fuzzy match for group item; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEnter)
+	tester.Frame()
+	if app.commandPaletteOpen || app.scope != "g1" {
+		t.Fatalf("expected group command to focus g1 and close palette: open=%v scope=%q",
+			app.commandPaletteOpen, app.scope)
+	}
+
+	// Fuzzy match layout command and confirm via Enter.
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	tester.Type("大纲")
+	tester.Frame()
+	if !tester.HasText("视图样式：大纲流") {
+		t.Fatalf("expected fuzzy match for 大纲流; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEnter)
+	tester.Frame()
+	if app.commandPaletteOpen || app.settings.LayoutMode() != notebook.LayoutOutline {
+		t.Fatalf("expected palette to switch layout to outline and close: open=%v layout=%q",
+			app.commandPaletteOpen, app.settings.LayoutMode())
+	}
+
+	// 3. Re-open Cmd+K: match past-120-rune body & block text via full search index, then open n2 via body keyword.
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	tester.Type("费曼路径积分")
+	tester.Frame()
+	if !tester.HasText("基础物理前置说明") {
+		t.Fatalf("expected note n3 to match keyword beyond 120 chars; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEscape)
+	settleMobileOverlay(tester)
+
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	tester.Type("科里奥利力")
+	tester.Frame()
+	if !tester.HasText("牛顿定律") {
+		t.Fatalf("expected note n1 to match block text in command palette; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEscape)
+	settleMobileOverlay(tester)
+
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	tester.Type("不确定性原理")
+	tester.Frame()
+	if !tester.HasText("第 3 页 · 波函数与不确定性原理") {
+		t.Fatalf("expected note n2 to match body keyword in command palette; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEnter)
+	tester.Frame()
+	if app.commandPaletteOpen || app.selected != "n2" || app.page != detail {
+		t.Fatalf("expected Enter on note result to open n2 detail: open=%v sel=%q page=%v",
+			app.commandPaletteOpen, app.selected, app.page)
+	}
+	// Close note detail modal with Escape before opening palette again.
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+
+	// Recite mode must hide unrevealed note body/excerpt & untitled fallback inside command palette.
+	app.settings.GraphLayout = notebook.LayoutCards
+	app.toggleReciteMode()
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	tester.Type("量子力学")
+	tester.Frame()
+	if !tester.HasText("第 3 页 · 背诵遮罩中") || tester.HasText("第 3 页 · 波函数与不确定性原理") {
+		t.Fatalf("expected recite mode to mask note snippet in command palette; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEscape)
+	settleMobileOverlay(tester)
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	tester.Type("未命名")
+	tester.Frame()
+	if !tester.HasText("未命名笔记（背诵已遮罩）") {
+		t.Fatalf("expected untitled masked note placeholder in recite mode; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEscape)
+	settleMobileOverlay(tester)
+	app.toggleReciteMode()
+	tester.Frame()
+
+	// Canvas-only command (重置 100% 画布缩放) still re-enables Cmd+K shortcut immediately after closing.
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	tester.Type("重置 100%")
+	tester.Frame()
+	tester.Key(0, ui.KeyEnter)
+	tester.Frame()
+	if app.commandPaletteOpen {
+		t.Fatal("expected palette closed after 重置 100%")
+	}
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	if !app.commandPaletteOpen {
+		t.Fatal("expected Cmd+K to reopen immediately after canvas-only command")
+	}
+	tester.Key(0, ui.KeyEscape)
+	settleMobileOverlay(tester)
+
+	// 4. Switch book via command palette, plus persistent toast remains visible & clickable above palette.
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	app.showMessage("命令面板告警提示", true)
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("命令面板告警提示") {
+		t.Fatalf("expected error toast visible above command palette; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("关闭提示"); err != nil {
+		t.Fatalf("expected toast close button clickable above command palette: %v", err)
+	}
+	tester.Type("第二本")
+	tester.Frame()
+	tester.Key(0, ui.KeyEnter)
+	tester.Frame()
+	if app.bookID != b2.ID || app.commandPaletteOpen {
+		t.Fatalf("expected book switcher item to open b2: bookID=%q open=%v", app.bookID, app.commandPaletteOpen)
+	}
+
+	// 5. Escape closes open command palette and custom shortcut rebinding works.
+	if !app.setCustomShortcut(scCommandPalette, ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyP}) {
+		t.Fatal("expected custom Cmd+Shift+P binding for scCommandPalette to succeed")
+	}
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	if app.commandPaletteOpen {
+		t.Fatal("did not expect old Cmd+K to open after rebinding command palette")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyP)
+	tester.Frame()
+	if !app.commandPaletteOpen {
+		t.Fatal("expected custom Cmd+Shift+P to open command palette")
+	}
+	tester.Key(0, ui.KeyEscape)
+	settleMobileOverlay(tester)
+	if app.commandPaletteOpen || app.penZonesBlocked() {
+		t.Fatalf("expected Escape to dismiss command palette cleanly, open=%v blocked=%v",
+			app.commandPaletteOpen, app.penZonesBlocked())
+	}
+
+	// 6. Existing custom Cmd+K user binding for scSearchNotes stays intact and moves scCommandPalette to fallback.
+	cmdK := ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyK}
+	if err := store.SaveSettings(notebook.Settings{Shortcuts: map[string]string{scSearchNotes: cmdK.Accelerator()}}); err != nil {
+		t.Fatal(err)
+	}
+	legacySettings, err := store.ReadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyApp := &workspace{store: store}
+	legacyApp.settings = legacySettings
+	legacyApp.setLibrary(notebook.Library{Books: []notebook.Book{b1, b2}}, b1.ID)
+	legacyTester := ui.NewTester(legacyApp.view, 1280, 800)
+	legacyTester.Frame()
+	if gotSearch := legacyApp.shortcutFor(scSearchNotes); gotSearch != (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyK}) {
+		t.Fatalf("expected legacy custom Mod+K for scSearchNotes preserved, got %+v", gotSearch)
+	}
+	if gotPal := legacyApp.shortcutFor(scCommandPalette); gotPal == (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyK}) || gotPal.IsZero() {
+		t.Fatalf("expected scCommandPalette to auto-resolve to non-conflicting fallback, got %+v", gotPal)
+	}
+	legacyTester.Key(ui.Cmd, ui.KeyK)
+	legacyTester.Frame()
+	if legacyApp.commandPaletteOpen || !legacyApp.focusSearch && !legacyTester.HasText("搜索笔记") {
+		// Note: focusSearch gets cleared inside ui.Effect as 搜索笔记 gains focus.
+		if legacyApp.commandPaletteOpen {
+			t.Fatal("expected legacy custom Mod+K to keep focusing search instead of stealing shortcut")
+		}
+	}
+	fb := legacyApp.shortcutFor(scCommandPalette)
+	legacyTester.Key(fb.Mods, fb.Key)
+	legacyTester.Frame()
+	if !legacyApp.commandPaletteOpen {
+		t.Fatalf("expected fallback shortcut %+v to open command palette", fb)
+	}
+	legacyTester.Key(0, ui.KeyEscape)
+	settleMobileOverlay(legacyTester)
+
+	// MyGo v1.0.0-beta.8 ui/tracked.go:61 only exempts mygo/ui., not ui/command.go:116 (c.Theme().FontSize inside ui.Dialog).
+	var appUntracked []string
+	for _, entry := range tester.Untracked() {
+		if !strings.Contains(entry, "/ui/command/command.go:") {
+			appUntracked = append(appUntracked, entry)
+		}
+	}
+	if len(appUntracked) > 0 {
+		t.Fatalf("command palette untracked reads: %v", appUntracked)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("command palette owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("command palette static effects: %v", se)
+	}
+	if timers := tester.Timers(); timers != 0 {
+		t.Fatalf("expected 0 pending timers after command palette closed, got %d", timers)
+	}
+}

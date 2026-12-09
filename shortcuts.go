@@ -10,18 +10,19 @@ import (
 )
 
 const (
-	scSearchNotes   = "searchNotes"
-	scToggleSidebar = "toggleSidebar"
-	scToggleRecite  = "toggleRecite"
-	scOpenSettings  = "openSettings"
-	scZoomIn        = "zoomIn"
-	scZoomOut       = "zoomOut"
-	scZoomFit       = "zoomFit"
-	scZoomReset     = "zoomReset"
-	scPrevPage      = "prevPage"
-	scNextPage      = "nextPage"
-	scUndoInk       = "undoInk"
-	scRedoInk       = "redoInk"
+	scCommandPalette = "commandPalette"
+	scSearchNotes    = "searchNotes"
+	scToggleSidebar  = "toggleSidebar"
+	scToggleRecite   = "toggleRecite"
+	scOpenSettings   = "openSettings"
+	scZoomIn         = "zoomIn"
+	scZoomOut        = "zoomOut"
+	scZoomFit        = "zoomFit"
+	scZoomReset      = "zoomReset"
+	scPrevPage       = "prevPage"
+	scNextPage       = "nextPage"
+	scUndoInk        = "undoInk"
+	scRedoInk        = "redoInk"
 )
 
 const (
@@ -45,6 +46,12 @@ type shortcutSpec struct {
 }
 
 var shortcutCatalog = []shortcutSpec{
+	{
+		ID:         scCommandPalette,
+		Label:      "命令面板",
+		Hint:       "快速执行命令、切换笔记本或跳转笔记",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyK},
+	},
 	{
 		ID:         scSearchNotes,
 		Label:      "搜索笔记",
@@ -138,9 +145,53 @@ func (a *workspace) shortcutFor(id string) ui.KeyShortcut {
 		}
 	}
 	if spec, ok := shortcutSpecOf(id); ok {
+		if id == scCommandPalette && !spec.DefaultKey.IsZero() && a.hasSavedShortcutKey(scCommandPalette, spec.DefaultKey) {
+			for _, candidate := range []ui.KeyShortcut{
+				{Mods: ui.Cmd | ui.Shift, Key: ui.KeyP},
+				{Mods: ui.Cmd | ui.Alt, Key: ui.KeyK},
+				{Mods: ui.Cmd | ui.Shift, Key: ui.KeyK},
+			} {
+				if !a.hasSavedShortcutKey(scCommandPalette, candidate) && a.defaultShortcutOwner(scCommandPalette, candidate) == "" {
+					return candidate
+				}
+			}
+			return ui.KeyShortcut{}
+		}
 		return spec.DefaultKey
 	}
 	return ui.KeyShortcut{}
+}
+
+func (a *workspace) hasSavedShortcutKey(excludeID string, ks ui.KeyShortcut) bool {
+	if ks.IsZero() {
+		return false
+	}
+	for _, spec := range shortcutCatalog {
+		if spec.ID == excludeID {
+			continue
+		}
+		if raw, ok := a.settings.Shortcuts[spec.ID]; ok && raw != "none" {
+			if parsed, err := ui.ParseKeyShortcut(raw); err == nil && parsed == ks {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *workspace) defaultShortcutOwner(excludeID string, ks ui.KeyShortcut) string {
+	if ks.IsZero() {
+		return ""
+	}
+	for _, spec := range shortcutCatalog {
+		if spec.ID == excludeID {
+			continue
+		}
+		if spec.DefaultKey == ks {
+			return spec.ID
+		}
+	}
+	return ""
 }
 
 func (a *workspace) shortcutConflict(targetID string, ks ui.KeyShortcut) string {

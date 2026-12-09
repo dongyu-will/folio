@@ -38,14 +38,22 @@ func (a *workspace) view() {
 		}
 	})
 
+	applyFolioPalette := func(th *ui.Theme, p palette) {
+		th.Background = p.shell
+		th.Surface = p.surface
+		th.SurfaceHover = p.hover
+		th.SurfacePressed = p.pressed
+		th.Border = p.border
+		th.Text = p.ink
+		th.TextMuted = p.quiet
+		th.Accent = p.accent
+		th.AccentText = p.onAccent
+		th.TooltipDelay = 350 * time.Millisecond
+	}
 	lightTh := *ui.LightTheme()
-	lightTh.Background = light.shell
-	lightTh.Surface = light.surface
-	lightTh.TooltipDelay = 350 * time.Millisecond
+	applyFolioPalette(&lightTh, light)
 	darkTh := *ui.DarkTheme()
-	darkTh.Background = dark.shell
-	darkTh.Surface = dark.surface
-	darkTh.TooltipDelay = 350 * time.Millisecond
+	applyFolioPalette(&darkTh, dark)
 
 	applyTheme := func(appearance string, prefs ui.Preferences) {
 		lt := lightTh.WithPreferences(prefs)
@@ -140,6 +148,7 @@ func (a *workspace) view() {
 		type shortcutKey struct {
 			preview     bool
 			prefs       bool
+			paletteOpen bool
 			editing     bool
 			pdfTOC      bool
 			page        screen
@@ -160,6 +169,7 @@ func (a *workspace) view() {
 			return shortcutKey{
 				preview:     a.preview != "",
 				prefs:       a.preferencesOpen,
+				paletteOpen: a.commandPaletteOpen,
 				editing:     a.editing(),
 				pdfTOC:      a.pdfTOCOpen,
 				page:        a.page,
@@ -207,6 +217,13 @@ func (a *workspace) view() {
 						a.notify()
 					}
 				})
+			case k.paletteOpen:
+				closePalette := func() {
+					a.commandPaletteOpen = false
+					a.notify()
+				}
+				ui.Shortcut(0, ui.KeyBack, closePalette)
+				ui.Shortcut(0, ui.KeyEscape, closePalette)
 			case k.pdfTOC:
 				closeTOC := func() { a.setPDFTOC(false); a.notifyPDF() }
 				ui.Shortcut(0, ui.KeyBack, closeTOC)
@@ -235,29 +252,20 @@ func (a *workspace) view() {
 				ui.Shortcut(0, ui.KeyBack, dismiss)
 				ui.Shortcut(0, ui.KeyEscape, dismiss)
 			}
-			if !k.preview && !k.prefs && !k.editing {
+			if !k.preview && !k.prefs && !k.editing && !k.paletteOpen {
+				bindShortcut(a.shortcutFor(scCommandPalette), a.openCommandPalette)
 				bindShortcut(a.shortcutFor(scOpenSettings), a.openPreferences)
 			}
-			if k.hasBook && !k.preview && !k.prefs && !k.editing {
+			if k.hasBook && !k.preview && !k.prefs && !k.editing && !k.paletteOpen {
 				bindShortcut(a.shortcutFor(scToggleSidebar), a.toggleSidebar)
 				bindShortcut(a.shortcutFor(scSearchNotes), func() {
-					a.sidebarHiddenForSplit = false
-					if !k.wide {
-						a.pageDir = 1
-						a.page = libraryScreen
-					} else if a.settings.SidebarCollapsed {
-						next := a.settings
-						next.SidebarCollapsed = false
-						a.saveSettings(next)
-					}
-					a.focusSearch = true
-					a.notify()
+					a.focusSidebarSearch(k.wide)
 				})
 			}
-			if k.hasBook && !k.preview && !k.prefs && !k.editing && k.page == browse {
+			if k.hasBook && !k.preview && !k.prefs && !k.editing && !k.paletteOpen && k.page == browse {
 				bindShortcut(a.shortcutFor(scToggleRecite), a.toggleReciteMode)
 			}
-			if k.hasBook && !k.preview && !k.prefs && !k.editing && k.page == browse {
+			if k.hasBook && !k.preview && !k.prefs && !k.editing && !k.paletteOpen && k.page == browse {
 				if k.mode != canvasMode || k.layout != notebook.LayoutOutline {
 					bindShortcut(a.shortcutFor(scUndoInk), func() { a.stepDrawing(true); a.notify() })
 					bindShortcut(a.shortcutFor(scRedoInk), func() { a.stepDrawing(false); a.notify() })
@@ -662,11 +670,13 @@ func (a *workspace) view() {
 			})
 		})
 
-		a.statusToast(getMetrics, darkMemo, narrowDrawerOpen, narrowDetailOpen, narrowSettingsOpen, previewOpenMemo)
+		paletteOpenSig := a.mountCommandPalette()
+
+		a.statusToast(getMetrics, darkMemo, narrowDrawerOpen, narrowDetailOpen, narrowSettingsOpen, previewOpenMemo, paletteOpenSig)
 	})
 }
 
-func (a *workspace) statusToast(getMetrics func() (w, h, width, height float32, wide, side bool), darkMemo *ui.Memo[bool], drawerOpen, detailOpen, settingsOpen *ui.Signal[bool], previewOpen *ui.Memo[bool]) {
+func (a *workspace) statusToast(getMetrics func() (w, h, width, height float32, wide, side bool), darkMemo *ui.Memo[bool], drawerOpen, detailOpen, settingsOpen *ui.Signal[bool], previewOpen *ui.Memo[bool], paletteOpen *ui.Signal[bool]) {
 	c := ui.Current()
 	safe := c.SafeArea()
 
@@ -723,6 +733,9 @@ func (a *workspace) statusToast(getMetrics func() (w, h, width, height float32, 
 		}
 		if a.preferencesOpen {
 			mask |= 1 << 5
+		}
+		if paletteOpen != nil && paletteOpen.Get() {
+			mask |= 1 << 6
 		}
 		return mask
 	}

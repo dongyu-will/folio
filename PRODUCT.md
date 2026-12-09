@@ -21,7 +21,7 @@
 ## 3. Simplicity Constitution ("把复杂留给系统")
 
 - **Simplicity First**: Aim for Linear / Apple Notes clarity where the reading and mindmap workspace stays dominant, every action has one canonical control, and smart defaults minimize setup (auto-split orientation, auto-hiding sidebar in tight split mode, persisted `LastBookID` & PDF page, throttled 12h silent update checks).
-- **Calm Surfaces & Progressive Disclosure**: Keep low-frequency preferences (appearance, stylus on touch, collapsible desktop wheel & keyboard shortcuts, full backup/restore, WebDAV, notebook delete, about/updates) in Settings (`Cmd+,`), while keeping power-user workflows immediate (inline title rename, scrub-to-zoom).
+- **Calm Surfaces & Progressive Disclosure**: Keep low-frequency preferences (appearance, stylus on touch, collapsible desktop wheel & keyboard shortcuts, full backup/restore, WebDAV, notebook delete, about/updates) in Settings (`Cmd+,`), while keeping power-user workflows immediate (`⌘K` command palette, inline title rename, scrub-to-zoom).
 
 ## 4. View Contracts
 

@@ -46,6 +46,7 @@ type workspace struct {
 	tree                 noteTree
 	settings             notebook.Settings
 	preferencesOpen      bool
+	commandPaletteOpen   bool
 	activeOverlayDepth   int
 	storageBytes         int64
 	webdavURL            string
@@ -78,6 +79,7 @@ type workspace struct {
 	filterHasPage                  bool
 	filterPopoverOpen              bool
 	reciteMode                     bool
+	revealRev                      uint64
 	revealedMasks                  map[string]bool
 	revealedNotes                  map[string]bool
 	media                          mediaViewState
@@ -912,6 +914,7 @@ func (a *workspace) toggleReciteMode() {
 		a.revealedMasks = nil
 		a.revealedNotes = nil
 	}
+	a.revealRev++
 	hapticSelection()
 	a.notifyAll()
 }
@@ -931,10 +934,16 @@ func (a *workspace) setNoteRevealed(id string, revealed bool) {
 	if a.revealedNotes == nil {
 		a.revealedNotes = make(map[string]bool)
 	}
+	changed := false
 	if revealed {
+		changed = !a.revealedNotes[id]
 		a.revealedNotes[id] = true
 	} else {
+		changed = a.revealedNotes[id]
 		delete(a.revealedNotes, id)
+	}
+	if changed {
+		a.revealRev++
 	}
 }
 

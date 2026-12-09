@@ -806,18 +806,7 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 				}
 			}
 			if k.mode != canvasMode {
-				marginAction := func() {
-					a.pdf.marginOpen = !a.pdf.marginOpen
-					next := a.settings
-					next.PDFMarginOpen = a.pdf.marginOpen
-					if a.pdf.margin > 0 {
-						next.PDFMargin = a.pdf.margin
-					} else if next.PDFMargin <= 0 {
-						next.PDFMargin = .32
-					}
-					a.saveSettings(next)
-					a.notifyPDF()
-				}
+				marginAction := a.togglePDFMargin
 				if compact || (touch && width < 860) {
 					designToolbarButton(p, icMargin, "批注留白", btnSize, k.marginOpen, false, marginAction)
 				} else {
@@ -883,6 +872,49 @@ func (a *workspace) layoutLabel(mode string) string {
 	}
 }
 
+func (a *workspace) togglePDFMargin() {
+	if a.editing() || a.mode == canvasMode {
+		return
+	}
+	a.pdf.marginOpen = !a.pdf.marginOpen
+	next := a.settings
+	next.PDFMarginOpen = a.pdf.marginOpen
+	if a.pdf.margin > 0 {
+		next.PDFMargin = a.pdf.margin
+	} else if next.PDFMargin <= 0 {
+		next.PDFMargin = .32
+	}
+	a.saveSettings(next)
+	a.notifyPDF()
+}
+
+func (a *workspace) togglePDFNight() {
+	if a.editing() || a.mode == canvasMode {
+		return
+	}
+	next := a.settings
+	next.PDFNight = !next.PDFNight
+	a.saveSettings(next)
+	a.notifyPDF()
+}
+
+func (a *workspace) setLayoutMode(mode string) {
+	if a.editing() || a.bookID == "" {
+		return
+	}
+	next := a.settings
+	next.GraphLayout = mode
+	if a.saveSettings(next) {
+		a.canvasReady = false
+		a.focusSelected = true
+		a.cardMenuOpen = false
+		if a.outlineScroll != nil {
+			a.outlineScroll.ScrollTo(0, 0)
+		}
+		a.notify()
+	}
+}
+
 func (a *workspace) layoutSwitcher(p palette, btnSize float32) {
 	mode := a.settings.LayoutMode()
 	label := a.layoutLabel(mode)
@@ -913,17 +945,7 @@ func (a *workspace) layoutSwitcher(p palette, btnSize float32) {
 		for _, opt := range options {
 			opt := opt
 			m.Item(opt.title).ID("layout-" + opt.value).Radio(opt.value == mode).OnClick(func() {
-				next := a.settings
-				next.GraphLayout = opt.value
-				if a.saveSettings(next) {
-					a.canvasReady = false
-					a.focusSelected = true
-					a.cardMenuOpen = false
-					if a.outlineScroll != nil {
-						a.outlineScroll.ScrollTo(0, 0)
-					}
-					a.notify()
-				}
+				a.setLayoutMode(opt.value)
 			})
 		}
 	})
@@ -1665,12 +1687,7 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 				if k.pdfNight {
 					nightLabel = "反色"
 				}
-				pillButton(p, nightLabel, nil, k.pdfNight, false, func() {
-					next := a.settings
-					next.PDFNight = !next.PDFNight
-					a.saveSettings(next)
-					a.notifyPDF()
-				}).Style(s.Height(btnH)).Tooltip("切换深色模式下 PDF 反色显示")
+				pillButton(p, nightLabel, nil, k.pdfNight, false, a.togglePDFNight).Style(s.Height(btnH)).Tooltip("切换深色模式下 PDF 反色显示")
 			}
 			if k.widthTier&16 != 0 {
 				a.zoomControlWithLabels(p, func() float32 {

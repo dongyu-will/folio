@@ -9,18 +9,19 @@ import (
 )
 
 type appMenuRefs struct {
-	menu         *mygo.Menu
-	checkUpdate  *mygo.MenuItem
-	prefs        *mygo.MenuItem
-	importItem   *mygo.MenuItem
-	exportMD     *mygo.MenuItem
-	exportBackup *mygo.MenuItem
-	syncWebDAV   *mygo.MenuItem
-	modeCanvas   *mygo.MenuItem
-	modeSplit    *mygo.MenuItem
-	modePDF      *mygo.MenuItem
-	sidebar      *mygo.MenuItem
-	recite       *mygo.MenuItem
+	menu           *mygo.Menu
+	checkUpdate    *mygo.MenuItem
+	prefs          *mygo.MenuItem
+	importItem     *mygo.MenuItem
+	exportMD       *mygo.MenuItem
+	exportBackup   *mygo.MenuItem
+	syncWebDAV     *mygo.MenuItem
+	commandPalette *mygo.MenuItem
+	modeCanvas     *mygo.MenuItem
+	modeSplit      *mygo.MenuItem
+	modePDF        *mygo.MenuItem
+	sidebar        *mygo.MenuItem
+	recite         *mygo.MenuItem
 }
 
 type appMenuState struct {
@@ -110,6 +111,16 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 			if !a.editing() && !a.busy && !a.webdavBusy && a.store != nil && strings.TrimSpace(a.settings.WebDAVURL) != "" {
 				a.syncSavedWebDAV()
 				a.notify()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.commandPalette = &mygo.MenuItem{
+		Label: "命令面板…",
+		Click: runUI(func() {
+			if !a.editing() {
+				a.openCommandPalette()
 			} else {
 				a.forceSyncAppMenu()
 			}
@@ -216,6 +227,8 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		{
 			Label: "视图",
 			Submenu: []*mygo.MenuItem{
+				refs.commandPalette,
+				mygo.Separator(),
 				refs.modeCanvas,
 				refs.modeSplit,
 				refs.modePDF,
@@ -279,6 +292,7 @@ func (a *workspace) syncAppMenuInternal(force bool) {
 	idle := !next.editing && !next.busy
 	refs.checkUpdate.SetEnabled(!next.editing && !next.updateBusy)
 	refs.prefs.SetEnabled(!next.editing)
+	refs.commandPalette.SetEnabled(!next.editing)
 	refs.importItem.SetEnabled(idle && next.hasStore)
 	refs.exportMD.SetEnabled(idle && next.canExportMD)
 	refs.exportBackup.SetEnabled(idle && next.hasStore)
