@@ -264,6 +264,23 @@ func (a *workspace) outlineView(p palette, width, height float32) {
 				RowStyle(s.Of(s.Align(s.Center), s.Padding(0, padX, 10, padX))).
 				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
 			list.Key("outline-list").TrackScroll(a.outlineScroll)
+			ui.Watch(func() uint64 {
+				a.trackUI()
+				return a.outlineFocusRev
+			}, func(rev, prev uint64) {
+				if rev == 0 || rev == prev || a.outlineFocusID == "" {
+					return
+				}
+				target := a.outlineFocusID
+				items := ui.Untrack(itemsMemo.Get)
+				for idx, it := range items {
+					if it.id == target {
+						list.ScrollTo(idx, s.Center)
+						a.outlineFocusID = ""
+						break
+					}
+				}
+			})
 		})
 	})
 }
@@ -324,7 +341,11 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 				return s.Of(s.BorderColor(ct.border), idleShadow)
 			}),
 			trColorMicro,
-		).Children(func() {
+		).PopoverMenu(func(m *ui.Menu) {
+			canFold := len(a.visibleKids(item.id)) > 0
+			curExpanded := a.expanded != nil && a.expanded[item.id]
+			a.buildNoteContextMenu(m, p, item.id, nil, canFold, curExpanded, noteMenuOutline)
+		}).Children(func() {
 			// Header row with optional fold button on the left + clickable title area.
 			headerBg := ct.headerBg
 			if !ct.tinted && hasBody {

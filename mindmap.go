@@ -667,9 +667,7 @@ func (a *workspace) mapLayout() ([]mapNode, []boardSection, int) {
 		if node.parent >= 0 || layoutMode != notebook.LayoutBoard {
 			path = mapNodeTrail(nodes, i)
 		}
-		if !a.tree.validTrail(path, node.id) {
-			path = a.tree.trail(node.id)
-		}
+		path = a.tree.resolveTrail(path, node.id)
 		nodeTrails[i] = path
 		nodeTrailKey[i] = strings.Join(path, "\x00")
 	}
@@ -2040,7 +2038,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 					}
 					nodeID, nodePath := node.id, path
 					box := ui.Rect{X: node.x, Y: node.y - node.h/2, W: node.w, H: node.h}
-					a.richGraphNode(p, it.key, node, box,
+					a.richGraphNode(p, it.key, node, nodePath, box,
 						func() bool { return isNodeSelected.Is(trailKey) },
 						editingMemo, showFoldMemo, showPageMemo, touchScaleInvMemo, vpEl,
 						func() { a.selectGraphNode(nodeID, nodePath) },
@@ -2764,6 +2762,7 @@ func (a *workspace) richGraphNode(
 	p palette,
 	key string,
 	node mapNode,
+	trail []string,
 	box ui.Rect,
 	isSelected func() bool,
 	editingMemo *ui.Memo[bool],
@@ -2854,6 +2853,13 @@ func (a *workspace) richGraphNode(
 		).IgnoreInput(ignoreCardInput)
 		host = card
 	}
+	nodeID := node.id
+	nodeTrail := slices.Clone(trail)
+	nodeCanFold := canFold
+	nodeExpanded := node.expanded
+	host.PopoverMenu(func(m *ui.Menu) {
+		a.buildNoteContextMenu(m, p, nodeID, nodeTrail, nodeCanFold, nodeExpanded, noteMenuCard)
+	})
 
 	buildCardContent := func() {
 		btn := ui.ButtonBase().Key("card-body").Style(style.Width(style.Fill), style.Height(style.Fill), style.Direction(style.Vertical), style.Align(style.Stretch)).

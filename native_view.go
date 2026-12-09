@@ -979,7 +979,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 			})
 		}, func() {
 			list := ui.List(rowsMemo, func(it sidebarRowItem) string { return it.key }, func(it sidebarRowItem, _ ui.ListRow) {
-				a.sidebarRow(p, it.key, it.label, it.subtitle, it.icon, it.count, func() bool {
+				row := a.sidebarRow(p, it.key, it.label, it.subtitle, it.icon, it.count, func() bool {
 					return isRowSelected.Is(it.key)
 				}, func() {
 					if it.isSearch {
@@ -989,6 +989,16 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 					}
 					a.selectScope(it.targetID)
 				})
+				if it.targetID != "" {
+					targetID := it.targetID
+					kind := noteMenuSidebarGroup
+					if it.isSearch {
+						kind = noteMenuSearch
+					}
+					row.PopoverMenu(func(m *ui.Menu) {
+						a.buildNoteContextMenu(m, p, targetID, nil, false, false, kind)
+					})
+				}
 			}).
 				EstimatedRowHeight(38).
 				Overscan(4).
@@ -1017,7 +1027,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 	})
 }
 
-func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.SVG, count string, selected func() bool, onClick func()) {
+func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.SVG, count string, selected func() bool, onClick func()) ui.Element {
 	layoutAttr := s.Of(s.MinHeight(36), s.Padding(0, 10), s.Gap(8), s.Justify(s.Start))
 	if subtitle != "" {
 		layoutAttr = s.Of(s.MinHeight(46), s.Padding(6, 10), s.Gap(2), s.Justify(s.Center))
@@ -1084,6 +1094,132 @@ func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.
 			ui.Text(count).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true)).ContentTransition(ctNumeric(false))
 		}
 	})
+	return row
+}
+
+type noteContextMenuKind uint8
+
+const (
+	noteMenuCard noteContextMenuKind = iota
+	noteMenuOutline
+	noteMenuSidebarGroup
+	noteMenuSearch
+)
+
+func styleContextMenu(m *ui.Menu, p palette) {
+	m.MaxWidth(240)
+	m.Style(
+		s.Radius(10),
+		s.Background(p.elevated),
+		s.BorderWidth(1), s.BorderColor(p.border),
+		s.Shadow(
+			s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+			s.BoxShadow{X: 0, Y: 10, Blur: 28, Spread: -4, Color: p.modalShadow},
+		),
+		trPopover,
+	)
+	m.ItemStyle(s.Radius(6), s.Padding(4, 10))
+	m.SeparatorStyle(s.Background(p.rule), s.Margin(4, 8))
+}
+
+func (a *workspace) buildNoteContextMenu(m *ui.Menu, p palette, id string, trail []string, canFold, expanded bool, kind noteContextMenuKind) {
+	if a.editing() || id == "" {
+		return
+	}
+	if kind == noteMenuCard && a.drawing.canvasToolActive() {
+		return
+	}
+	n, ok := a.tree.notes[id]
+	if !ok {
+		return
+	}
+	styleContextMenu(m, p)
+	selectTarget := func() {
+		a.cardMenuOpen = false
+		a.setNoteAt(id, trail, false)
+	}
+	hasPDFJump := n.Page != nil && *n.Page > 0 && len(a.tree.book.Documents) > 0
+	copyTxt := noteCopyText(n)
+
+	switch kind {
+	case noteMenuCard, noteMenuOutline:
+		m.Item("查看详情").OnClick(func() {
+			a.openNoteWithTrail(id, trail)
+		})
+		m.Item("编辑笔记").Disabled(a.busy).OnClick(func() {
+			selectTarget()
+			a.startEditNote()
+		})
+		m.Item("新建子笔记").Disabled(a.busy).OnClick(func() {
+			selectTarget()
+			a.startAddChild()
+		})
+		if canFold && len(a.visibleKids(id)) > 0 {
+			foldLabel := "展开子节点"
+			if expanded {
+				foldLabel = "折叠子节点"
+			}
+			m.Item(foldLabel).OnClick(func() {
+				a.cardMenuOpen = false
+				a.toggleBranch(id)
+			})
+		}
+		if hasPDFJump {
+			m.Item(fmt.Sprintf("跳回 PDF 第 %d 页", *n.Page)).OnClick(func() {
+				selectTarget()
+				a.jumpToNotePDF(n)
+				a.notify()
+				a.notifyPDF()
+			})
+		}
+		if copyTxt != "" {
+			m.Item("复制文本").OnClick(func() { a.copyText(copyTxt) })
+		}
+		m.Separator()
+		m.Item("删除笔记").Danger().Disabled(a.busy).OnClick(func() {
+			selectTarget()
+			a.confirmDeleteNote()
+			a.notify()
+		})
+	case noteMenuSidebarGroup:
+		m.Item("聚焦此分组").OnClick(func() { a.selectScope(id) })
+		m.Item("查看详情").OnClick(func() { a.openNote(id) })
+		m.Item("新建子笔记").Disabled(a.busy).OnClick(func() {
+			a.setNoteAt(id, nil, false)
+			a.startAddChild()
+		})
+		if hasPDFJump {
+			m.Item(fmt.Sprintf("跳回 PDF 第 %d 页", *n.Page)).OnClick(func() {
+				a.setNoteAt(id, nil, false)
+				a.jumpToNotePDF(n)
+				a.notify()
+				a.notifyPDF()
+			})
+		}
+		if copyTxt != "" {
+			m.Item("复制文本").OnClick(func() { a.copyText(copyTxt) })
+		}
+		m.Separator()
+		m.Item("删除笔记").Danger().Disabled(a.busy).OnClick(func() {
+			a.setNoteAt(id, nil, false)
+			a.confirmDeleteNote()
+			a.notify()
+		})
+	case noteMenuSearch:
+		m.Item("查看详情").OnClick(func() { a.openNote(id) })
+		m.Item("在画布中定位").OnClick(func() { a.revealNoteInWorkspace(id) })
+		if hasPDFJump {
+			m.Item(fmt.Sprintf("跳回 PDF 第 %d 页", *n.Page)).OnClick(func() {
+				a.setNoteAt(id, nil, false)
+				a.jumpToNotePDF(n)
+				a.notify()
+				a.notifyPDF()
+			})
+		}
+		if copyTxt != "" {
+			m.Item("复制文本").OnClick(func() { a.copyText(copyTxt) })
+		}
+	}
 }
 
 func selectablePill(p palette, key, text, label string, h, padX, fontSize float32, selected bool, selFg, idleFg, idleBg, idleBorder s.Color, onClick func()) {

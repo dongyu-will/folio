@@ -4671,3 +4671,214 @@ func TestImageLightboxZoomable(t *testing.T) {
 		t.Fatalf("lightbox static effects: %v", se)
 	}
 }
+
+func TestNotePopoverContextMenus(t *testing.T) {
+	page2 := int64(2)
+	book := notebook.Book{
+		ID:    "menu-book",
+		Title: "右键菜单测试",
+		Roots: []string{"p1", "s1"},
+		Notes: []notebook.Note{
+			{ID: "p1", Title: "核心分组", Body: "分组说明", Children: []string{"c1"}},
+			{ID: "c1", Title: "子卡片量子", Body: "核心公式", Page: &page2, Children: []string{"gc1"}},
+			{ID: "gc1", Title: "孙节点详情"},
+			{ID: "s1", Title: "独立要点", Body: "平级笔记"},
+		},
+		Documents: []notebook.Document{{ID: "doc1", Title: "教材"}},
+	}
+	var copied string
+	app := &workspace{
+		writeClipboardFn: func(s string) { copied = s },
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.expanded = map[string]bool{"p1": true, "c1": true}
+	app.setNote("s1")
+	pageImg := image.NewRGBA(image.Rect(0, 0, 400, 600))
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {light: bmp, night: bmp, count: 4},
+		{"doc1", 1}: {light: bmp, night: bmp, count: 4},
+	}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. Mindmap card right-click opens PopoverMenu and executes Copy + Edit.
+	cardRect, ok := tester.Find("子卡片量子")
+	if !ok || cardRect.X < 250 {
+		t.Fatalf("expected mindmap card 子卡片量子 on canvas (X>=250), ok=%v rect=%+v", ok, cardRect)
+	}
+	if err := tester.RightClick("子卡片量子"); err != nil {
+		t.Fatalf("right click mindmap card: %v", err)
+	}
+	tester.Frame()
+	for _, wantItem := range []string{"查看详情", "编辑笔记", "新建子笔记", "折叠子节点", "跳回 PDF 第 2 页", "复制文本", "删除笔记"} {
+		if !tester.HasText(wantItem) {
+			t.Fatalf("expected mindmap context menu item %q, texts=%v", wantItem, tester.Texts())
+		}
+	}
+	if err := tester.Click("复制文本"); err != nil {
+		t.Fatalf("click 复制文本: %v", err)
+	}
+	tester.Frame()
+	if copied != "子卡片量子\n\n核心公式" || !tester.HasText("已复制到剪贴板") {
+		t.Fatalf("unexpected copy result copied=%q toast=%v", copied, tester.HasText("已复制到剪贴板"))
+	}
+
+	if err := tester.RightClick("子卡片量子"); err != nil {
+		t.Fatalf("right click mindmap card for edit: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("编辑笔记"); err != nil {
+		t.Fatalf("click 编辑笔记: %v", err)
+	}
+	tester.Frame()
+	if app.editMode != editNote || app.selected != "c1" {
+		t.Fatalf("expected editor open for c1, editMode=%v selected=%q", app.editMode, app.selected)
+	}
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+
+	// 2. Canvas drawing tool guard prevents card context menu while drawing tools are active.
+	app.page = browse
+	app.drawing.tool = penTool
+	app.notifyInk()
+	tester.Frame()
+	_ = tester.RightClick("子卡片量子")
+	tester.Frame()
+	if tester.HasText("复制文本") {
+		t.Fatal("card context menu must not open while pen tool is active")
+	}
+	app.drawing.tool = panTool
+	app.notifyInk()
+	tester.Frame()
+
+	// 3. Outline card right-click opens PopoverMenu and jumps to PDF page.
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.notifyAll()
+	tester.Frame()
+	if err := tester.RightClick("子卡片量子"); err != nil {
+		t.Fatalf("right click outline card: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("跳回 PDF 第 2 页"); err != nil {
+		t.Fatalf("click 跳回 PDF 第 2 页: %v", err)
+	}
+	tester.Frame()
+	if app.mode != splitMode || app.pdf.page != 1 {
+		t.Fatalf("expected PDF split mode at page 2 (idx 1), mode=%v page=%d", app.mode, app.pdf.page)
+	}
+
+	// 4. Sidebar group row right-click focuses scope; search hit row right-click reveals note.
+	grpRect, ok := tester.Find("核心分组")
+	if !ok || grpRect.X >= 250 {
+		t.Fatalf("expected sidebar group 核心分组 on left (X<250), ok=%v rect=%+v", ok, grpRect)
+	}
+	if err := tester.RightClick("核心分组"); err != nil {
+		t.Fatalf("right click sidebar group: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("聚焦此分组"); err != nil {
+		t.Fatalf("click 聚焦此分组: %v", err)
+	}
+	tester.Frame()
+	if app.scope != "p1" {
+		t.Fatalf("expected scope p1 after 聚焦此分组, got %q", app.scope)
+	}
+
+	app.query = "子卡片量子"
+	if app.sigQuery != nil {
+		app.sigQuery.Set("子卡片量子")
+	}
+	app.notify()
+	tester.Frame()
+	srRect, ok := tester.Find("子卡片量子")
+	if !ok || srRect.X >= 250 {
+		t.Fatalf("expected sidebar search hit 子卡片量子 on left (X<250), ok=%v rect=%+v", ok, srRect)
+	}
+	// Collapse ancestor p1 before revealing from PDF mode; simulate compact (<1040) width before click.
+	app.expanded["p1"] = false
+	app.setNote("s1")
+	app.mode = pdfMode
+	app.notify()
+	tester.Frame()
+	if err := tester.RightClick("子卡片量子"); err != nil {
+		t.Fatalf("right click sidebar search row: %v", err)
+	}
+	tester.Frame()
+	app.lastViewW = 900
+	if err := tester.Click("在画布中定位"); err != nil {
+		t.Fatalf("click 在画布中定位: %v", err)
+	}
+	tester.Frame()
+	if app.mode != splitMode || app.page != browse || app.selected != "c1" || !app.expanded["p1"] || !app.sidebarHiddenForSplit || app.outlineFocusID != "" {
+		t.Fatalf("expected reveal from PDF to expand p1, hide sidebar in compact split, focus c1, and consume outline scroll, mode=%v page=%v sel=%q exp=%v sideHidden=%v focusID=%q",
+			app.mode, app.page, app.selected, app.expanded["p1"], app.sidebarHiddenForSplit, app.outlineFocusID)
+	}
+
+	// 5. Root card (depth==0) omits 折叠子节点, while shared-DAG branch preserves non-default trail & scope.
+	dagBook := notebook.Book{
+		ID:    "dag-menu-book",
+		Title: "共享节点菜单",
+		Roots: []string{"b1", "b2"},
+		Notes: []notebook.Note{
+			{ID: "b1", Title: "分支一", Children: []string{"shared"}},
+			{ID: "b2", Title: "分支二", Body: "分支二说明", Children: []string{"shared"}},
+			{ID: "shared", Title: "共享卡片", Body: "共享正文"},
+		},
+	}
+	dagApp := &workspace{}
+	dagApp.setLibrary(notebook.Library{Books: []notebook.Book{dagBook}}, dagBook.ID)
+	dagApp.expanded = map[string]bool{"b1": true, "b2": true}
+	dagApp.scope = "b2"
+	dagApp.settings.SidebarCollapsed = true
+	dagApp.setNoteWithTrail("b2", []string{dagApp.tree.root, "b2"})
+	dagTester := ui.NewTester(dagApp.view, 1280, 800)
+	dagTester.Frame()
+
+	// Focused root card b2 at depth==0 must not show 折叠子节点 in context menu.
+	b2Rect, ok := dagTester.Find("分支二说明")
+	if !ok {
+		t.Fatal("expected 分支二说明 card on canvas")
+	}
+	dagTester.RightClickAt(ui.Point{X: b2Rect.X + b2Rect.W/2, Y: b2Rect.Y + b2Rect.H/2})
+	dagTester.Frame()
+	if dagTester.HasText("折叠子节点") || !dagTester.HasText("查看详情") {
+		t.Fatalf("root card menu should omit 折叠子节点; texts=%v", dagTester.Texts())
+	}
+	dagTester.Key(0, ui.KeyEscape)
+	dagTester.Frame()
+
+	if err := dagTester.RightClick("共享卡片"); err != nil {
+		t.Fatalf("right click shared card: %v", err)
+	}
+	dagTester.Frame()
+	if err := dagTester.Click("查看详情"); err != nil {
+		t.Fatalf("click 查看详情 on shared card: %v", err)
+	}
+	dagTester.Frame()
+	wantTrail := []string{dagApp.tree.root, "b2", "shared"}
+	if dagApp.page != detail || dagApp.scope != "b2" || !slices.Equal(dagApp.activeTrail, wantTrail) {
+		t.Fatalf("expected shared card 查看详情 to preserve b2 trail and scope, page=%v scope=%q trail=%v",
+			dagApp.page, dagApp.scope, dagApp.activeTrail)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("context menu untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("context menu owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("context menu static effects: %v", se)
+	}
+	if u := dagTester.Untracked(); len(u) > 0 {
+		t.Fatalf("dag context menu untracked reads: %v", u)
+	}
+	if ow := dagTester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("dag context menu owned writes: %v", ow)
+	}
+	if se := dagTester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("dag context menu static effects: %v", se)
+	}
+}

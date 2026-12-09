@@ -228,3 +228,30 @@ func TestResolveImportArgsAndEnqueueDedup(t *testing.T) {
 		t.Fatalf("expected re-enqueue after completion to succeed, got %d items", len(app.importPaths))
 	}
 }
+
+func TestNoteCopyText(t *testing.T) {
+	if got := noteCopyText(notebook.Note{Title: "标题", Body: "正文内容"}); got != "标题\n\n正文内容" {
+		t.Fatalf("unexpected title+body copy: %q", got)
+	}
+	if got := noteCopyText(notebook.Note{Body: "只有正文"}); got != "只有正文" {
+		t.Fatalf("unexpected body-only copy: %q", got)
+	}
+	if got := noteCopyText(notebook.Note{Title: "只有标题"}); got != "只有标题" {
+		t.Fatalf("unexpected title-only copy: %q", got)
+	}
+	if got := noteCopyText(notebook.Note{Title: "重复内容", Body: "重复内容"}); got != "重复内容" {
+		t.Fatalf("unexpected deduplicated copy: %q", got)
+	}
+	if got := noteCopyText(notebook.Note{Clip: "a.png"}); got != "" {
+		t.Fatalf("expected empty copy for image-only untitled note, got %q", got)
+	}
+	if got := noteCopyText(notebook.Note{
+		Title: "块正文",
+		Blocks: []notebook.ContentBlock{
+			{Text: "第一段"},
+			{Spans: []notebook.TextSpan{{Text: "第二段"}}},
+		},
+	}); got != "块正文\n\n第一段\n\n第二段" {
+		t.Fatalf("unexpected block text copy: %q", got)
+	}
+}

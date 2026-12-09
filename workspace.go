@@ -166,6 +166,7 @@ type workspace struct {
 	takeDownloadFn      func(context.Context) (*pendingAndroidDownload, error)
 	importFileFn        func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
 	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
+	writeClipboardFn    func(string)
 
 	updateMu                    sync.Mutex
 	update                      updateUIState
@@ -190,6 +191,8 @@ type workspace struct {
 	camAnim         cameraSpring
 	pageDir         int8
 	previewDir      int8
+	outlineFocusID  string
+	outlineFocusRev uint64
 	toastShakeRun   uint64
 	discardShakeRun uint64
 	pdfPageShakeRun uint64
@@ -448,6 +451,23 @@ func (t noteTree) validTrail(path []string, target string) bool {
 		}
 	}
 	return true
+}
+
+func (t noteTree) resolveTrail(path []string, target string) []string {
+	if len(path) > 0 && path[0] != t.root {
+		if _, ok := t.notes[path[0]]; ok {
+			if prefix := t.trail(path[0]); len(prefix) > 0 {
+				full := make([]string, 0, len(prefix)-1+len(path))
+				full = append(full, prefix[:len(prefix)-1]...)
+				full = append(full, path...)
+				path = full
+			}
+		}
+	}
+	if t.validTrail(path, target) {
+		return slices.Clone(path)
+	}
+	return t.trail(target)
 }
 
 func (a *workspace) editing() bool { return a.editMode != editNone }
@@ -925,30 +945,119 @@ func (a *workspace) setNoteAt(id string, trail []string, recenter bool) {
 	if recenter {
 		a.recenter = true
 	}
-	if a.tree.validTrail(trail, id) {
-		a.activeTrail = slices.Clone(trail)
-	} else {
-		a.activeTrail = a.tree.trail(id)
-	}
+	a.activeTrail = a.tree.resolveTrail(trail, id)
 	if a.readerScroll != nil {
 		a.readerScroll.ScrollTo(0, 0)
 	}
 }
 
 func (a *workspace) openNote(id string) {
+	a.openNoteWithTrail(id, nil)
+}
+
+func (a *workspace) openNoteWithTrail(id string, trail []string) {
 	if a.editing() {
 		return
 	}
 	a.cardMenuOpen = false
-	if a.scope != "" && !slices.Contains(a.tree.trail(id), a.scope) {
+	useTrail := a.tree.resolveTrail(trail, id)
+	if a.scope != "" && !slices.Contains(useTrail, a.scope) {
 		a.scope = ""
 	}
 	if a.page != detail {
 		a.prevPage = a.page
 	}
-	a.setNote(id)
+	a.setNoteWithTrail(id, useTrail)
 	a.focusSelected = true
 	a.page = detail
+	a.notify()
+}
+
+func noteCopyText(n notebook.Note) string {
+	title := strings.TrimSpace(n.Title)
+	text := noteText(n)
+	if n.Clip != "" {
+		text = n.Body
+	}
+	var parts []string
+	if n.Clip == "" && n.Body != "" {
+		if ex := strings.TrimSpace(n.Excerpt); ex != "" && ex != strings.TrimSpace(n.Body) {
+			parts = append(parts, ex)
+		}
+	}
+	useBlocks := n.BlocksCoverBody(text)
+	if !useBlocks {
+		if t := strings.TrimSpace(text); t != "" {
+			parts = append(parts, t)
+		}
+	} else {
+		for _, blk := range n.Blocks {
+			if blk.Image != "" {
+				continue
+			}
+			if bt := blockPlainText(blk); bt != "" {
+				parts = append(parts, bt)
+			}
+		}
+	}
+	if len(parts) == 0 && len(n.Blocks) > 0 {
+		for _, blk := range n.Blocks {
+			if blk.Image != "" {
+				continue
+			}
+			if bt := blockPlainText(blk); bt != "" {
+				parts = append(parts, bt)
+			}
+		}
+	}
+	body := strings.Join(parts, "\n\n")
+	switch {
+	case title != "" && body != "" && body != title:
+		return title + "\n\n" + body
+	case body != "":
+		return body
+	default:
+		return title
+	}
+}
+
+func (a *workspace) copyText(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	if a.writeClipboardFn != nil {
+		a.writeClipboardFn(text)
+	} else if mygo.App.IsReady() {
+		mygo.Clipboard.WriteText(text)
+	}
+	a.showMessage("已复制到剪贴板", false)
+	a.notify()
+}
+
+func (a *workspace) revealNoteInWorkspace(id string) {
+	if a.editing() {
+		return
+	}
+	if _, ok := a.tree.notes[id]; !ok {
+		return
+	}
+	a.cardMenuOpen = false
+	trail := a.tree.trail(id)
+	a.ensureExpanded(trail)
+	for i := 0; i < len(trail)-1; i++ {
+		a.expanded[trail[i]] = true
+	}
+	if a.scope != "" && !slices.Contains(trail, a.scope) {
+		a.scope = ""
+	}
+	if a.mode == pdfMode {
+		a.enterSplitMode()
+	}
+	a.page = browse
+	a.setNoteAt(id, trail, true)
+	a.focusSelected = true
+	a.outlineFocusID = id
+	a.outlineFocusRev++
 	a.notify()
 }
 
