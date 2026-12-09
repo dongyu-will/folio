@@ -1570,6 +1570,7 @@ func TestSettingsAboutCompactAndHelpers(t *testing.T) {
 	app.openPreferences()
 	tester := ui.NewTester(app.view, 480, 800)
 	tester.Frame()
+	settleMobileOverlay(tester)
 	tester.Scroll(ui.Point{X: 240, Y: 400}, 0, 2000)
 	tester.Frame()
 	if !tester.HasText("关于 Folio") || !tester.HasText("打开 GitHub") {
@@ -2030,6 +2031,8 @@ func TestUpdateDownloadFailureRetryCancelDeferredAndTouchTargets(t *testing.T) {
 	app.openPreferences()
 
 	tester := ui.NewTester(app.view, 480, 800)
+	tester.Frame()
+	settleMobileOverlay(tester)
 	scrollToBottom := func() {
 		tester.Frame()
 		tester.Scroll(ui.Point{X: 240, Y: 400}, 0, 2000)
@@ -5032,6 +5035,7 @@ func TestSplitDoubleClickResetKeyboardAndListNav(t *testing.T) {
 	narrowApp.page = libraryScreen
 	narrowTester := ui.NewTester(narrowApp.view, 500, 800)
 	narrowTester.Frame()
+	settleMobileOverlay(narrowTester)
 	if err := narrowTester.Focus("侧边栏分组列表"); err != nil {
 		t.Fatalf("focus narrow sidebar list: %v", err)
 	}
@@ -5063,5 +5067,309 @@ func TestSplitDoubleClickResetKeyboardAndListNav(t *testing.T) {
 	}
 	if se := narrowTester.StaticEffects(); len(se) > 0 {
 		t.Fatalf("narrow list static effects: %v", se)
+	}
+}
+
+func settleMobileOverlay(tt *ui.Tester) {
+	for range int(2 * time.Second / (16 * time.Millisecond)) {
+		tt.Advance(16 * time.Millisecond)
+	}
+}
+
+func swipeMobileOverlay(tt *ui.Tester, from, to ui.Point) {
+	tt.FingerDown(from)
+	const steps = 8
+	for i := 1; i <= steps; i++ {
+		f := float32(i) / steps
+		tt.FingerMove(ui.Point{X: from.X + (to.X-from.X)*f, Y: from.Y + (to.Y-from.Y)*f})
+		tt.Advance(16 * time.Millisecond)
+	}
+	for range int(200 * time.Millisecond / (16 * time.Millisecond)) {
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(to)
+	settleMobileOverlay(tt)
+}
+
+func TestNarrowMobileDrawerAndSheets(t *testing.T) {
+	storeDir := t.TempDir()
+	store := notebook.NewStore(storeDir)
+	im := image.NewRGBA(image.Rect(0, 0, 120, 90))
+	draw.Draw(im, im.Bounds(), image.NewUniform(color.RGBA{30, 110, 220, 255}), image.Point{}, draw.Src)
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, im); err != nil {
+		t.Fatal(err)
+	}
+	imgRef := strings.Repeat("c", 64) + ".png"
+	mediaDir := filepath.Join(storeDir, "media")
+	if err := os.MkdirAll(mediaDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mediaDir, imgRef), pngBuf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	book := notebook.Book{
+		ID:    "mobile-book",
+		Title: "移动端手册",
+		Roots: []string{"g1", "g2"},
+		Notes: []notebook.Note{
+			{ID: "g1", Title: "第一章", Children: []string{"n1"}},
+			{ID: "g2", Title: "第二章"},
+			{ID: "n1", Title: "随手记", Body: strings.Repeat("这是较长的移动端笔记正文，用于在半屏停靠时测试底部可达性。\n", 24), Clip: imgRef, Children: []string{"c1"}},
+			{ID: "c1", Title: "底部子笔记"},
+		},
+		Documents: []notebook.Document{{ID: strings.Repeat("d", 64), Title: "Doc"}},
+	}
+
+	app := &workspace{store: store, forceTouchUI: true}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	tester := ui.NewTester(app.view, 400, 800)
+	tester.Frame()
+
+	// 1. Library mobile.Drawer: opens over workspace, blocks pen zones, dismisses via scrim tap / KeyBack / Escape / swipe / Settings action.
+	if err := tester.Click("笔记本与搜索"); err != nil {
+		t.Fatalf("open narrow library drawer: %v", err)
+	}
+	settleMobileOverlay(tester)
+	if app.page != libraryScreen || !app.penZonesBlocked() {
+		t.Fatalf("expected drawer open in libraryScreen with blocked pen zones, page=%v blocked=%v", app.page, app.penZonesBlocked())
+	}
+	if _, ok := tester.Find("关闭笔记库"); !ok || !tester.HasText("第一章") {
+		t.Fatalf("expected drawer header and group items visible, texts=%v", tester.Texts())
+	}
+	// Workspace underneath stays mounted behind the drawer scrim.
+	if _, ok := tester.Find("画布"); !ok {
+		t.Fatal("expected underlying workspace to remain mounted behind narrow drawer")
+	}
+
+	// Tap scrim outside drawer width (x=360 > 300).
+	tester.FingerDown(ui.Point{X: 360, Y: 400})
+	tester.FingerUp(ui.Point{X: 360, Y: 400})
+	settleMobileOverlay(tester)
+	if app.page != browse || app.penZonesBlocked() {
+		t.Fatalf("expected scrim tap to close drawer cleanly, page=%v blocked=%v", app.page, app.penZonesBlocked())
+	}
+
+	// KeyBack keeps penZonesBlocked active while Drawer plays its exit transition, then clears once unmounted.
+	if err := tester.Click("笔记本与搜索"); err != nil {
+		t.Fatalf("reopen drawer for KeyBack: %v", err)
+	}
+	settleMobileOverlay(tester)
+	tester.Key(0, ui.KeyBack)
+	if app.page != browse || !app.penZonesBlocked() {
+		t.Fatalf("expected penZonesBlocked to stay true while drawer exit animates, page=%v blocked=%v", app.page, app.penZonesBlocked())
+	}
+	settleMobileOverlay(tester)
+	if app.page != browse || app.penZonesBlocked() {
+		t.Fatalf("expected KeyBack to close drawer cleanly after exit settles, page=%v blocked=%v", app.page, app.penZonesBlocked())
+	}
+	if err := tester.Click("笔记本与搜索"); err != nil {
+		t.Fatalf("reopen drawer for KeyEscape: %v", err)
+	}
+	settleMobileOverlay(tester)
+	tester.Key(0, ui.KeyEscape)
+	settleMobileOverlay(tester)
+	if app.page != browse {
+		t.Fatalf("expected KeyEscape to close drawer, page=%v", app.page)
+	}
+
+	// Swipe left closes drawer.
+	if err := tester.Click("笔记本与搜索"); err != nil {
+		t.Fatalf("reopen drawer for swipe: %v", err)
+	}
+	settleMobileOverlay(tester)
+	swipeMobileOverlay(tester, ui.Point{X: 220, Y: 400}, ui.Point{X: 20, Y: 400})
+	if app.page != browse {
+		t.Fatalf("expected left swipe to close drawer, page=%v", app.page)
+	}
+
+	// Clicking Settings inside drawer closes drawer and opens Settings Sheet cleanly.
+	if err := tester.Click("笔记本与搜索"); err != nil {
+		t.Fatalf("reopen drawer to open Settings: %v", err)
+	}
+	settleMobileOverlay(tester)
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("click 设置 inside drawer: %v", err)
+	}
+	settleMobileOverlay(tester)
+	if !app.preferencesOpen || app.page != browse {
+		t.Fatalf("expected Settings Sheet open and drawer closed, prefs=%v page=%v", app.preferencesOpen, app.page)
+	}
+	if _, ok := tester.Find("关闭设置"); !ok {
+		t.Fatal("expected Settings mobile.Sheet close button visible")
+	}
+
+	// 2. statusToast sits above Settings mobile.Sheet and remains clickable.
+	app.showMessage("同步失败：测试", true)
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("同步失败：测试") {
+		t.Fatalf("expected error toast visible above Settings sheet; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("关闭提示"); err != nil {
+		t.Fatalf("click toast dismiss above Settings sheet: %v", err)
+	}
+	if !app.preferencesOpen || app.message != "" {
+		t.Fatalf("expected closing toast not to close Settings sheet, prefs=%v msg=%q", app.preferencesOpen, app.message)
+	}
+
+	// Swipe Settings Sheet down to dismiss.
+	swipeMobileOverlay(tester, ui.Point{X: 200, Y: 90}, ui.Point{X: 200, Y: 760})
+	if app.preferencesOpen {
+		t.Fatal("expected dragging Settings sheet down to close preferences")
+	}
+	// KeyBack also closes Settings Sheet.
+	app.openPreferences()
+	settleMobileOverlay(tester)
+	tester.Key(0, ui.KeyBack)
+	settleMobileOverlay(tester)
+	if app.preferencesOpen {
+		t.Fatal("expected KeyBack to close Settings sheet")
+	}
+
+	// 3. Note Reading mobile.Sheet: opens at 0.58 detent, swipes up to 0.92 detent,
+	// shows persistent toast above sheet, opens Lightbox above sheet, hands off to full-screen editor above keyboard.
+	app.openNote("n1")
+	app.notify()
+	settleMobileOverlay(tester)
+	editMed, ok := tester.Find("编辑")
+	if !ok {
+		t.Fatal("expected 编辑 button inside Note Reading sheet")
+	}
+	if editMed.Y < 280 {
+		t.Fatalf("expected Note Reading sheet to start at 0.58 medium detent (编辑 Y >= 280), got rect=%+v", editMed)
+	}
+	// At 0.58 detent, scrolling reader-scroll to the bottom must bring the footer child cleanly into view (< 800).
+	tester.Scroll(ui.Point{X: 200, Y: 560}, 0, 3000)
+	tester.Frame()
+	if metaRect, ok := tester.Find("底部子笔记"); !ok || metaRect.Y+metaRect.H > 800 {
+		t.Fatalf("expected scrolled footer child at 0.58 detent to fit inside viewport, ok=%v rect=%+v", ok, metaRect)
+	}
+
+	swipeMobileOverlay(tester, ui.Point{X: 200, Y: 360}, ui.Point{X: 200, Y: 80})
+	editTall, ok := tester.Find("编辑")
+	if !ok || editTall.Y > 180 {
+		t.Fatalf("expected Note Reading sheet to expand to 0.92 tall detent (编辑 Y <= 180), got ok=%v rect=%+v", ok, editTall)
+	}
+
+	// Persistent toast created BEFORE opening Lightbox re-stacks cleanly above Lightbox.
+	app.showMessage("灯箱前错误提示", true)
+	app.notify()
+	tester.Frame()
+	// Scroll back to top of reader-scroll before clicking inline image to open Lightbox.
+	tester.Scroll(ui.Point{X: 200, Y: 400}, 0, -3000)
+	tester.Frame()
+	if err := tester.Click("放大随手记的原始摘录"); err != nil {
+		t.Fatalf("open lightbox from Note Sheet: %v", err)
+	}
+	settleMobileOverlay(tester)
+	if app.preview != imgRef || !tester.HasText("100%") {
+		t.Fatalf("expected Lightbox open above Note Sheet, preview=%q texts=%v", app.preview, tester.Texts())
+	}
+	if !tester.HasText("灯箱前错误提示") {
+		t.Fatalf("expected toast above Lightbox, texts=%v", tester.Texts())
+	}
+	if err := tester.Click("关闭提示"); err != nil {
+		t.Fatalf("expected toast button clickable above Lightbox: %v", err)
+	}
+	// KeyBack dismisses ONLY Lightbox, keeping Note Reading Sheet open.
+	tester.Key(0, ui.KeyBack)
+	settleMobileOverlay(tester)
+	if app.preview != "" || app.page != detail {
+		t.Fatalf("expected KeyBack from Lightbox to return to Note Sheet, preview=%q page=%v", app.preview, app.page)
+	}
+
+	// Tapping 编辑 hands off cleanly from Note Sheet to full-screen editor above soft keyboard.
+	if err := tester.Click("编辑"); err != nil {
+		t.Fatalf("start edit from Note Sheet: %v", err)
+	}
+	tester.Frame()
+	if !app.editing() {
+		t.Fatal("expected editing mode active")
+	}
+	tester.SetInsets(28, 0, 380, 0)
+	tester.Frame()
+	saveBtn, ok := tester.Find("保存")
+	if !ok {
+		t.Fatal("expected full-screen editor 保存 button visible")
+	}
+	if saveBtn.Y+saveBtn.H > 800-380 {
+		t.Fatalf("expected editor 保存 button above 380dp keyboard, bottom=%g", saveBtn.Y+saveBtn.H)
+	}
+	tester.SetInsets(0, 0, 0, 0)
+	tester.Key(0, ui.KeyBack)
+	settleMobileOverlay(tester)
+	if app.editing() || app.page != detail {
+		t.Fatalf("expected KeyBack from editor to return to Note Sheet, editing=%v page=%v", app.editing(), app.page)
+	}
+
+	// Swipe Note Reading Sheet (re-opened at 0.58 detent after editing) down to close.
+	swipeMobileOverlay(tester, ui.Point{X: 200, Y: 360}, ui.Point{X: 200, Y: 760})
+	if app.page != browse || app.penZonesBlocked() {
+		t.Fatalf("expected swiping Note Sheet down to return to browse, page=%v blocked=%v", app.page, app.penZonesBlocked())
+	}
+
+	// Persistent toast created BEFORE opening Sheet re-stacks cleanly above Sheet.
+	app.showMessage("预先错误提示", true)
+	app.notify()
+	tester.Frame()
+	app.openPreferences()
+	settleMobileOverlay(tester)
+	if !tester.HasText("预先错误提示") {
+		t.Fatal("expected pre-existing toast to remain visible after Sheet opened")
+	}
+	if err := tester.Click("关闭提示"); err != nil {
+		t.Fatalf("expected pre-existing toast button clickable above Sheet: %v", err)
+	}
+	tester.Key(0, ui.KeyBack)
+	settleMobileOverlay(tester)
+
+	// Resizing narrow -> wide while Drawer is open resets libraryScreen to browse so wide shortcuts/ink aren't blocked.
+	if err := tester.Click("笔记本与搜索"); err != nil {
+		t.Fatalf("reopen drawer for wide resize: %v", err)
+	}
+	settleMobileOverlay(tester)
+	tester.Resize(900, 800)
+	settleMobileOverlay(tester)
+	if app.page != browse || app.penZonesBlocked() {
+		t.Fatalf("expected narrow->wide resize to clear libraryScreen, page=%v blocked=%v", app.page, app.penZonesBlocked())
+	}
+	tester.Resize(400, 800)
+	settleMobileOverlay(tester)
+
+	// Landscape narrow window with horizontal safe-area insets keeps Drawer/Sheet padded inside safe bounds.
+	tester.SetInsets(0, 40, 20, 44)
+	if err := tester.Click("笔记本与搜索"); err != nil {
+		t.Fatalf("open drawer with horizontal insets: %v", err)
+	}
+	settleMobileOverlay(tester)
+	if closeBtn, ok := tester.Find("关闭笔记库"); !ok || closeBtn.X+closeBtn.W > 300 || closeBtn.X < 40 {
+		t.Fatalf("expected drawer close button inside horizontal safe bounds [40..300], ok=%v rect=%+v", ok, closeBtn)
+	}
+	tester.Key(0, ui.KeyBack)
+	settleMobileOverlay(tester)
+	app.openPreferences()
+	settleMobileOverlay(tester)
+	if closeSettingsBtn, ok := tester.Find("关闭设置"); !ok || closeSettingsBtn.X+closeSettingsBtn.W > 400-44 {
+		t.Fatalf("expected settings sheet close button inside right safe inset (<= %d), ok=%v rect=%+v", 400-44, ok, closeSettingsBtn)
+	}
+	tester.Key(0, ui.KeyBack)
+	settleMobileOverlay(tester)
+	tester.SetInsets(0, 0, 0, 0)
+	settleMobileOverlay(tester)
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("narrow Drawer/Sheet untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("narrow Drawer/Sheet owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("narrow Drawer/Sheet static effects: %v", se)
+	}
+	if timers := tester.Timers(); timers != 0 {
+		t.Fatalf("expected 0 pending timers after narrow overlays settled closed, got %d", timers)
 	}
 }

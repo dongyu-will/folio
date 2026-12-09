@@ -25,7 +25,7 @@
 
 ## 4. View Contracts
 
-- **Shell**: Wide (`width >= 700`) renders a collapsible `240px` sidebar + inset rounded main surface; narrow (`width < 700`) renders a `55px` mobile header + directional slide stage (`browse` / `libraryScreen` / `detail`).
+- **Shell**: Wide (`width >= 700`) renders a collapsible `240px` sidebar + inset rounded main surface; narrow (`width < 700`) renders a `55px` mobile header + persistent workspace underneath `mobile.Drawer` (library/search) and `mobile.Sheet` (note reading & settings), switching to a full-screen editor while editing.
 - **Mindmap & Outline**: 3 layout styles, shared-DAG clicked branch trail preservation, scope breadcrumb focus, full-text + color/tag/image/page filter popover, auto-hiding minimap navigation, and bidirectional card ↔ PDF page jumps.
 - **PDF & Split**: Draggable horizontal/vertical split with persisted `SplitRatioH`/`SplitRatioV`, adjustable ink margin (`PDFMarginOpen`/`PDFMargin`), smart night inversion (`PDFNight`), pure-Go text search with virtualized hits, TOC popover, thumbnail strip, and fast page turns retaining the previous page frame while loading.
 - **Ink & Stylus**: Pressure-sensitive vector strokes, undo/redo, hold-to-snap shape regularization, lasso recolor/delete, PDF box excerpt to note, and Android stylus/pen-zone exclusion so UI chrome never triggers stray ink.

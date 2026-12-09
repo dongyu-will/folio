@@ -54,6 +54,9 @@ func (a *workspace) toggleSidebar() {
 }
 
 func (a *workspace) openPreferences() {
+	if !a.lastViewWide && a.page == libraryScreen {
+		a.page = browse
+	}
 	a.preferencesOpen = true
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, 0)
@@ -64,6 +67,9 @@ func (a *workspace) openPreferences() {
 }
 
 func (a *workspace) openPreferencesAtUpdate() {
+	if !a.lastViewWide && a.page == libraryScreen {
+		a.page = browse
+	}
 	a.preferencesOpen = true
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, math.MaxFloat32)
@@ -376,44 +382,75 @@ func (a *workspace) settingsCard(p palette, width, height float32) {
 		style.Shadow(style.BoxShadow{X: 0, Y: 24, Blur: 60, Spread: -14, Color: p.modalShadow}),
 		trModalCard,
 	).Children(func() {
-		ui.Row().Style(style.Height(52), style.NoShrink(true), style.Width(style.Fill), style.Padding(0, 14, 0, 20), style.Gap(8), style.Align(style.Center)).Children(func() {
-			ui.Icon(icSettings).Style(style.Width(15), style.Height(15), style.TextColor(p.secondary))
-			ui.Text("设置").Style(style.Grow(1), style.FontSize(15), style.FontWeight(700), style.TextColor(p.ink))
-			designToolbarButton(p, icClose, "关闭设置", 30, false, false, closeCard)
+		a.settingsContent(p, cardW, closeCard, false)
+	})
+}
+
+func (a *workspace) settingsSheet(p palette, width float32, closeCard func()) {
+	ui.Column().Key("settings-sheet").Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).
+		OverlayShortcut(0, ui.KeyBack, closeCard).
+		Children(func() {
+			a.settingsContent(p, width, closeCard, true)
 		})
-		horizontalRule(p)
-		ui.ScrollView().Key("settings-body").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(18, 24), style.Gap(16)).TrackScroll(a.settingsScroll).
-			Children(func() {
-				compact := cardW < 540
-				a.displaySettings(p, compact)
-				if a.touchUI() {
-					a.stylusSettings(p, compact)
-				} else {
-					a.shortcutSettings(p, compact)
-				}
-				a.storageSettings(p, compact)
-				a.webdavSettings(p, compact)
-				ui.Show(func() bool {
-					a.trackUI()
-					return a.bookID != ""
-				}, func() {
-					a.bookSettings(p, compact)
-				})
-				a.aboutSettings(p, compact)
-			})
-		horizontalRule(p)
-		ui.Row().Style(style.Height(40), style.NoShrink(true), style.Width(style.Fill), style.Padding(0, 24, 0, 24), style.Align(style.Center), style.Background(p.canvas)).Children(func() {
-			ui.Textf("Folio v%s · 所有笔记仅保存在本地", currentAppVersion()).Style(style.FontSize(11.5), style.TextColor(p.quiet), style.Grow(1))
-			closeHint := "Esc 关闭"
+}
+
+func (a *workspace) settingsContent(p palette, cardW float32, closeCard func(), inSheet bool) {
+	headerH := float32(52)
+	bodyPadV, bodyPadH := float32(18), float32(24)
+	footerPadH := float32(24)
+	if inSheet {
+		headerH = 48
+		if cardW < 540 {
+			bodyPadV, bodyPadH = 14, 16
+			footerPadH = 16
+		}
+	}
+	ui.Row().Style(style.Height(headerH), style.NoShrink(true), style.Width(style.Fill), style.Padding(0, 14, 0, 20), style.Gap(8), style.Align(style.Center)).Children(func() {
+		ui.Icon(icSettings).Style(style.Width(15), style.Height(15), style.TextColor(p.secondary))
+		ui.Text("设置").Style(style.Grow(1), style.FontSize(15), style.FontWeight(700), style.TextColor(p.ink))
+		designToolbarButton(p, icClose, "关闭设置", 30, false, false, closeCard)
+	})
+	horizontalRule(p)
+	ui.ScrollView().Key("settings-body").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(bodyPadV, bodyPadH), style.Gap(16)).TrackScroll(a.settingsScroll).
+		Children(func() {
+			compact := cardW < 540
+			a.displaySettings(p, compact)
 			if a.touchUI() {
-				if runtime.GOOS == "android" {
-					closeHint = "返回键关闭"
-				} else {
-					closeHint = "点击空白处关闭"
-				}
+				a.stylusSettings(p, compact)
+			} else {
+				a.shortcutSettings(p, compact)
 			}
-			ui.Text(closeHint).Style(style.FontSize(11.5), style.TextColor(p.quiet))
+			a.storageSettings(p, compact)
+			a.webdavSettings(p, compact)
+			ui.Show(func() bool {
+				a.trackUI()
+				return a.bookID != ""
+			}, func() {
+				a.bookSettings(p, compact)
+			})
+			a.aboutSettings(p, compact)
 		})
+	horizontalRule(p)
+	ui.Row().Style(style.Height(40), style.NoShrink(true), style.Width(style.Fill), style.Padding(0, footerPadH, 0, footerPadH), style.Align(style.Center), style.Background(p.canvas)).Children(func() {
+		ui.Textf("Folio v%s · 所有笔记仅保存在本地", currentAppVersion()).Style(style.FontSize(11.5), style.TextColor(p.quiet), style.Grow(1))
+		closeHint := "Esc 关闭"
+		if inSheet {
+			switch {
+			case runtime.GOOS == "android":
+				closeHint = "下拉或返回键关闭"
+			case a.touchUI():
+				closeHint = "下拉或点空白关闭"
+			default:
+				closeHint = "下拉或 Esc 关闭"
+			}
+		} else if a.touchUI() {
+			if runtime.GOOS == "android" {
+				closeHint = "返回键关闭"
+			} else {
+				closeHint = "点击空白处关闭"
+			}
+		}
+		ui.Text(closeHint).Style(style.FontSize(11.5), style.TextColor(p.quiet))
 	})
 }
 

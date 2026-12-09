@@ -218,7 +218,7 @@ func (a *workspace) dockBottomReserve() float32 {
 }
 
 func (a *workspace) penZonesBlocked() bool {
-	return a.bookID == "" || a.editing() || a.page != browse || a.preferencesOpen || a.preview != "" || a.pdfTOCOpen || a.cardMenuOpen
+	return a.bookID == "" || a.editing() || a.page != browse || a.preferencesOpen || a.preview != "" || a.pdfTOCOpen || a.cardMenuOpen || a.activeOverlayDepth > 0
 }
 
 func (a *workspace) disablePenZones() {

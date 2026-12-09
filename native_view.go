@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -39,9 +40,11 @@ func (a *workspace) view() {
 
 	lightTh := *ui.LightTheme()
 	lightTh.Background = light.shell
+	lightTh.Surface = light.surface
 	lightTh.TooltipDelay = 350 * time.Millisecond
 	darkTh := *ui.DarkTheme()
 	darkTh.Background = dark.shell
+	darkTh.Surface = dark.surface
 	darkTh.TooltipDelay = 350 * time.Millisecond
 
 	applyTheme := func(appearance string, prefs ui.Preferences) {
@@ -328,41 +331,34 @@ func (a *workspace) view() {
 				}
 				if !k.wide {
 					stage := ui.Box().Key("mobile-stage").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Overflow(s.Clip))
-					prevPage := a.page
-					mobPageKey := ui.NewMemo(func() screen {
+					prevEdit := a.page == detail && a.editing()
+					mobEditKey := ui.NewMemo(func() bool {
 						a.trackUI()
-						return a.page
+						return a.page == detail && a.editing()
 					})
 					stage.Children(func() {
 						ui.Dynamic(func() {
-							curPage := mobPageKey.Get()
-							if prevPage != curPage {
-								if pageRank(curPage) > pageRank(prevPage) {
-									a.pageDir = 1
-								} else {
-									a.pageDir = -1
-								}
-								prevPage = curPage
+							editing := mobEditKey.Get()
+							dir := float32(-1)
+							if editing {
+								dir = 1
+							} else if prevEdit {
+								dir = -1
 							}
-							dir := float32(a.pageDir)
+							prevEdit = editing
 							stage.ChildExit(childExitSlide(dir)...)
-							switch curPage {
-							case libraryScreen:
-								ui.Box().Key("mob-library").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), trPageSlide(dir)).Children(func() {
-									a.sidebar(p, k.width, false)
-								})
-							case detail:
+							if editing {
 								ui.Box().Key("mob-detail").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), trPageSlide(dir)).Children(func() {
-									a.readerPanel(p, k.width, availableH, false, false)
+									a.readerPanel(p, k.width, availableH, false, false, nil)
 								})
-							default:
-								ui.Box().Key("mob-workspace").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), trPageSlide(dir)).Children(func() {
-									surface := ui.Box().Key("main-surface").Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Clip), s.Background(p.surface))
-									surface.Children(func() {
-										a.documentWorkspace(p, k.width, max(1, availableH))
-									})
-								})
+								return
 							}
+							ui.Box().Key("mob-workspace").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), trPageSlide(dir)).Children(func() {
+								surface := ui.Box().Key("main-surface").Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Clip), s.Background(p.surface))
+								surface.Children(func() {
+									a.documentWorkspace(p, k.width, max(1, availableH))
+								})
+							})
 						})
 					})
 					return
@@ -410,64 +406,269 @@ func (a *workspace) view() {
 			})
 		})
 
-		overlayKey := ui.NewMemo(func() struct {
+		type overlayDimsKey struct {
 			width, height float32
-			wide, hasBook bool
 			dark          bool
-		} {
+		}
+		dimsKey := ui.NewMemo(func() overlayDimsKey {
+			_, _, width, height, _, _ := getMetrics()
+			return overlayDimsKey{width: width, height: height, dark: darkMemo.Get()}
+		})
+		isCurrentlyWide := func() bool {
+			return ui.Untrack(func() bool {
+				_, _, _, _, wide, _ := getMetrics()
+				return wide
+			})
+		}
+
+		safe := c.SafeArea()
+		trackOverlayMount := func() {
+			a.activeOverlayDepth++
+			a.disablePenZones()
+			ui.OnCleanup(func() {
+				a.activeOverlayDepth = max(0, a.activeOverlayDepth-1)
+				a.disablePenZones()
+				if runtime.GOOS == "android" {
+					c.Post(func() {
+						a.notifyCanvas()
+						a.notifyPDF()
+					})
+				}
+			})
+		}
+
+		// Narrow (< 700dp) overlays use persistent top-level Drawer and Sheet hosts so
+		// internal drag/detent state and timers survive a.notify() and theme updates cleanly.
+		narrowDrawerHost := ui.NewMemo(func() bool {
 			a.trackUI()
-			_, _, width, height, wide, _ := getMetrics()
-			return struct {
-				width, height float32
-				wide, hasBook bool
-				dark          bool
-			}{width, height, wide, a.bookID != "", darkMemo.Get()}
+			_, _, _, _, wide, _ := getMetrics()
+			return !wide && a.bookID != "" && a.page != detail && !a.preferencesOpen
+		})
+		narrowDrawerOpen := ui.NewSignal(false)
+		ui.Watch(func() bool {
+			a.trackUI()
+			_, _, _, _, wide, _ := getMetrics()
+			return !wide && a.bookID != "" && a.page == libraryScreen && !a.preferencesOpen
+		}, func(want, _ bool) {
+			if narrowDrawerOpen.Peek() != want {
+				narrowDrawerOpen.Set(want)
+			}
+		})
+		ui.Watch(narrowDrawerOpen.Get, func(open, prev bool) {
+			if !open && prev && a.page == libraryScreen {
+				a.pageDir = -1
+				a.page = browse
+				a.notify()
+			}
 		})
 		ui.Dynamic(func() {
-			ok := overlayKey.Get()
-			p := light
-			if ok.dark {
-				p = dark
+			if !narrowDrawerHost.Get() {
+				return
 			}
-			if !ok.wide || !ok.hasBook {
-				ui.Box().Key("settings-modal-host").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.ZIndex(20), s.Align(s.Center), s.Justify(s.Center)).
-					IgnoreInput(func() bool { a.trackUI(); return !(a.preferencesOpen && (!ok.wide || !ok.hasBook)) }).Children(func() {
-					ui.Show(func() bool { a.trackUI(); return a.preferencesOpen && (!ok.wide || !ok.hasBook) }, func() {
-						a.settingsCard(p, ok.width, ok.height)
+			rtl := c.Direction() == ui.RightToLeft
+			closeDrawer := func() { narrowDrawerOpen.Set(false) }
+			mobile.Drawer(narrowDrawerOpen, mobile.DrawerOptions{Width: 300}, func() {
+				trackOverlayMount()
+				ui.Column().Key("mob-library-drawer").Style(s.Dynamic(func() s.Attr {
+					in := safe.Get()
+					padL, padR := in.Left, float32(0)
+					if rtl {
+						padL, padR = 0, in.Right
+					}
+					return s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(0, padR, 0, padL))
+				})).
+					OverlayShortcut(0, ui.KeyBack, closeDrawer).
+					Children(func() {
+						ui.Dynamic(func() {
+							in := safe.Get()
+							sideInset := in.Left
+							if rtl {
+								sideInset = in.Right
+							}
+							p := light
+							if darkMemo.Get() {
+								p = dark
+							}
+							ui.Row().Style(s.Height(42), s.Width(s.Fill), s.NoShrink(true), s.Padding(4, 12, 0, 14), s.Gap(8), s.Align(s.Center)).Children(func() {
+								brandMark(p, 18)
+								ui.Text("笔记库").Style(s.FontSize(14), s.FontWeight(700), s.TextColor(p.ink), s.Grow(1), s.SingleLine(true))
+								designToolbarButton(p, icClose, "关闭笔记库", 32, false, false, closeDrawer)
+							})
+							ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+								a.sidebar(p, max(180, 300-sideInset), false)
+							})
+						})
+					})
+			})
+		})
+
+		narrowDetailHost := ui.NewMemo(func() bool {
+			a.trackUI()
+			_, _, _, _, wide, _ := getMetrics()
+			return !wide && a.bookID != "" && !a.editing() && !a.preferencesOpen
+		})
+		narrowDetailOpen := ui.NewSignal(false)
+		ui.Watch(func() bool {
+			a.trackUI()
+			_, _, _, _, wide, _ := getMetrics()
+			return !wide && a.bookID != "" && !a.editing() && !a.preferencesOpen && a.page == detail
+		}, func(want, _ bool) {
+			if narrowDetailOpen.Peek() != want {
+				narrowDetailOpen.Set(want)
+			}
+		})
+		ui.Watch(narrowDetailOpen.Get, func(open, prev bool) {
+			if !open && prev && !isCurrentlyWide() && a.page == detail && !a.editing() && !a.preferencesOpen {
+				a.pageDir = -1
+				a.page = browse
+				a.notify()
+			}
+		})
+		ui.Show(narrowDetailHost, func() {
+			closeDetail := func() { narrowDetailOpen.Set(false) }
+			mobile.Sheet(narrowDetailOpen, mobile.SheetOptions{
+				Detents:    []float32{0.58, 0.92},
+				Background: s.Palette.Surface,
+				Label:      "笔记详情",
+			}, func() {
+				trackOverlayMount()
+				sheetBottomPad := ui.NewSignal(float32(0))
+				var sheetHostEl ui.Element
+				ui.Column().Key("mob-detail-sheet").Ref(&sheetHostEl).Style(s.Dynamic(func() s.Attr {
+					in := safe.Get()
+					return s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(0, in.Right, 0, in.Left))
+				})).
+					OverlayShortcut(0, ui.KeyBack, closeDetail).
+					Draw(func(_ *ui.Painter, _ ui.Rect) {
+						b := sheetHostEl.Bounds()
+						sz := c.Size().Peek()
+						in := safe.Peek()
+						visBottom := sz.Height - in.Bottom
+						want := float32(0)
+						if b.H > 0 && visBottom > 0 {
+							want = max(0, (b.Y+b.H)-visBottom)
+						}
+						if math.Abs(float64(want-sheetBottomPad.Peek())) > 1 {
+							c.Post(func() { sheetBottomPad.Set(want) })
+						}
+					}).
+					Children(func() {
+						ui.Dynamic(func() {
+							dk := dimsKey.Get()
+							p := light
+							if dk.dark {
+								p = dark
+							}
+							a.readerPanel(p, dk.width, max(120, dk.height*0.92), true, true, sheetBottomPad)
+						})
+					})
+			})
+		})
+
+		narrowSettingsHost := ui.NewMemo(func() bool {
+			a.trackUI()
+			_, _, _, _, wide, _ := getMetrics()
+			return !wide
+		})
+		narrowSettingsOpen := ui.NewSignal(false)
+		ui.Watch(func() bool {
+			a.trackUI()
+			_, _, _, _, wide, _ := getMetrics()
+			return !wide && a.preferencesOpen
+		}, func(want, _ bool) {
+			if narrowSettingsOpen.Peek() != want {
+				narrowSettingsOpen.Set(want)
+			}
+		})
+		ui.Watch(narrowSettingsOpen.Get, func(open, prev bool) {
+			if !open && prev && !isCurrentlyWide() && a.preferencesOpen {
+				a.preferencesOpen = false
+				a.notify()
+			}
+		})
+		ui.Show(narrowSettingsHost, func() {
+			closeSettings := func() { narrowSettingsOpen.Set(false) }
+			mobile.Sheet(narrowSettingsOpen, mobile.SheetOptions{
+				Detents:    []float32{0.92},
+				Background: s.Palette.Surface,
+				Label:      "设置",
+			}, func() {
+				trackOverlayMount()
+				ui.Column().Style(s.Dynamic(func() s.Attr {
+					in := safe.Get()
+					return s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(0, in.Right, 0, in.Left))
+				})).Children(func() {
+					ui.Dynamic(func() {
+						dk := dimsKey.Get()
+						p := light
+						if dk.dark {
+							p = dark
+						}
+						a.settingsSheet(p, dk.width, closeSettings)
 					})
 				})
-			}
-			ui.Box().Key("image-modal-host").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.ZIndex(25)).
-				IgnoreInput(func() bool { a.trackUI(); return a.preview == "" }).Children(func() {
-				ui.Show(func() bool { a.trackUI(); return a.preview != "" }, func() {
-					a.imageView(p, ok.width, ok.height)
-				})
 			})
-			a.statusToast(p, ok.width, !ok.wide || !ok.hasBook)
 		})
+
+		wideEmptyPrefs := ui.NewMemo(func() bool {
+			a.trackUI()
+			_, _, _, _, wide, _ := getMetrics()
+			return a.preferencesOpen && wide && a.bookID == ""
+		})
+		ui.Show(wideEmptyPrefs, func() {
+			ui.Box().Key("settings-modal-host").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.ZIndex(20), s.Align(s.Center), s.Justify(s.Center)).
+				Children(func() {
+					ui.Dynamic(func() {
+						dk := dimsKey.Get()
+						p := light
+						if dk.dark {
+							p = dark
+						}
+						a.settingsCard(p, dk.width, dk.height)
+					})
+				})
+		})
+
+		previewOpenMemo := ui.NewMemo(func() bool {
+			a.trackUI()
+			return a.preview != ""
+		})
+		ui.Show(previewOpenMemo, func() {
+			closePreview := func() {
+				a.preview = ""
+				a.previewZoom = previewZoomMin
+				a.previewDir = 0
+				a.notify()
+			}
+			ui.Overlay(func() {
+				ui.Box().Key("image-modal-host").Style(s.Dynamic(func() s.Attr {
+					in := safe.Get()
+					return s.Of(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Padding(in.Top, in.Right, in.Bottom, in.Left))
+				})).Modal().
+					OverlayShortcut(0, ui.KeyEscape, closePreview).
+					OverlayShortcut(0, ui.KeyBack, closePreview).
+					OverlayShortcut(0, ui.KeyLeft, func() { a.stepPreviewImage(-1) }).
+					OverlayShortcut(0, ui.KeyRight, func() { a.stepPreviewImage(1) }).
+					Children(func() {
+						ui.Dynamic(func() {
+							dk := dimsKey.Get()
+							p := light
+							if dk.dark {
+								p = dark
+							}
+							a.imageView(p, dk.width, dk.height)
+						})
+					})
+			})
+		})
+
+		a.statusToast(getMetrics, darkMemo, narrowDrawerOpen, narrowDetailOpen, narrowSettingsOpen, previewOpenMemo)
 	})
 }
 
-func pageRank(p screen) int {
-	switch p {
-	case browse:
-		return 0
-	case libraryScreen:
-		return 1
-	case detail:
-		return 2
-	default:
-		return 0
-	}
-}
-
-func (a *workspace) statusToast(p palette, width float32, hasMobileHeader bool) {
+func (a *workspace) statusToast(getMetrics func() (w, h, width, height float32, wide, side bool), darkMemo *ui.Memo[bool], drawerOpen, detailOpen, settingsOpen *ui.Signal[bool], previewOpen *ui.Memo[bool]) {
 	c := ui.Current()
-	topOffset := float32(14)
-	if hasMobileHeader {
-		topOffset = 62
-	}
-	maxW := max(220, min(540, width-24))
+	safe := c.SafeArea()
 
 	type toastKey struct {
 		message     string
@@ -495,71 +696,154 @@ func (a *workspace) statusToast(p palette, width float32, hasMobileHeader bool) 
 		}
 	})
 
-	ui.Row().Key("status-toast").Style(s.Position(s.Absolute), s.Top(topOffset), s.Left(0), s.Right(0), s.ZIndex(30), s.Align(s.Center), s.Justify(s.Center)).
-		IgnoreInput(func() bool { return !tk.Get().visible }).Children(func() {
-		ui.Dynamic(func() {
-			k := tk.Get()
-			if !k.visible {
-				return
-			}
-			if !k.pending && !k.err {
-				if left := time.Until(a.messageUntil); left > 0 {
-					cancel := c.After(left, func() { a.notify() })
-					ui.OnCleanup(cancel)
-				}
-			}
-			fg, bg, borderCol, ic := p.accent, p.elevated, p.tintBorder, icCheck
-			if k.err {
-				fg, bg, borderCol, ic = p.danger, p.dangerWash, p.danger.Alpha(.35), icAlert
-			} else if k.pending {
-				fg, bg, borderCol, ic = p.accent, p.tint, p.tintBorder, icImport
-			}
-			var shakeAttr s.Attr
-			if k.err {
-				shakeAttr = errorShakeAttr(func() uint64 { return tk.Get().shake })
-			}
-			ui.Row().Key("status-banner").Style(
-				s.MaxWidth(maxW), s.Padding(8, 14), s.Gap(8), s.Radius(12), s.Align(s.Center),
-				s.Background(bg), s.BorderWidth(1), s.BorderColor(borderCol),
-				s.Shadow(s.BoxShadow{X: 0, Y: 8, Blur: 22, Spread: -4, Color: p.shadow}),
-				shakeAttr,
-				trToast,
-			).Children(func() {
-				if k.pending {
-					ui.Spinner().Style(s.Width(14), s.Height(14), s.TextColor(fg), s.NoShrink(true))
-				} else {
-					ui.Icon(ic).Style(s.Width(15), s.Height(15), s.TextColor(fg), s.NoShrink(true)).ContentTransition(ctIcon)
-				}
-				var txtWrap s.Attr
-				if !k.err {
-					txtWrap = s.Of(s.SingleLine(true), s.Ellipsis("…"))
-				} else {
-					txtWrap = s.LineHeight(1.35)
-				}
-				ui.Text(k.message).Style(s.FontSize(12.5), s.FontWeight(550), s.TextColor(fg), s.Shrink(1), s.MinWidth(0), txtWrap)
-				if k.actionLabel != "" && a.toastActionFn != nil && !k.err {
-					fn := a.toastActionFn
-					ui.ButtonBase().Key("toast-action").Style(
-						s.Height(24), s.Padding(0, 8, 0, 8), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-						s.Background(p.accent),
-						s.Hover(s.Background(p.accentTop)),
-						s.Pressed(s.Background(p.accentBot)),
-						pressPoseAttr(false),
-					).Label(k.actionLabel).FocusRingColor(p.accent).
-						OnClick(func() {
-							a.dismissMessage()
-							fn()
-							a.notify()
-						}).Children(func() {
-						ui.Text(k.actionLabel).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(p.onAccent), s.SingleLine(true))
+	type toastOverlayKey struct {
+		visible         bool
+		dark            bool
+		width           float32
+		hasMobileHeader bool
+		overlayMask     uint8
+		restackGen      uint64
+	}
+	activeOverlayMask := func() uint8 {
+		var mask uint8
+		if drawerOpen != nil && drawerOpen.Get() {
+			mask |= 1 << 0
+		}
+		if detailOpen != nil && detailOpen.Get() {
+			mask |= 1 << 1
+		}
+		if settingsOpen != nil && settingsOpen.Get() {
+			mask |= 1 << 2
+		}
+		if previewOpen != nil && previewOpen.Get() {
+			mask |= 1 << 3
+		}
+		if a.page == detail {
+			mask |= 1 << 4
+		}
+		if a.preferencesOpen {
+			mask |= 1 << 5
+		}
+		return mask
+	}
+	toastRestackGen := ui.NewSignal(uint64(0))
+	type restackWatchKey struct {
+		visible bool
+		mask    uint8
+	}
+	ui.Watch(func() restackWatchKey {
+		if !tk.Get().visible {
+			return restackWatchKey{}
+		}
+		return restackWatchKey{visible: true, mask: activeOverlayMask()}
+	}, func(cur, prev restackWatchKey) {
+		if cur.visible && cur.mask != 0 && cur.mask != prev.mask {
+			// Post past the current reactive pass so newly pushed Sheet/Drawer overlays land underneath.
+			c.Post(func() {
+				toastRestackGen.Update(func(n uint64) uint64 { return n + 1 })
+			})
+		}
+	})
+	olk := ui.NewMemo(func() toastOverlayKey {
+		if !tk.Get().visible {
+			return toastOverlayKey{}
+		}
+		_, _, width, _, wide, _ := getMetrics()
+		return toastOverlayKey{
+			visible:         true,
+			dark:            darkMemo.Get(),
+			width:           width,
+			hasMobileHeader: !wide || a.bookID == "",
+			overlayMask:     activeOverlayMask(),
+			restackGen:      toastRestackGen.Get(),
+		}
+	})
+
+	ui.Dynamic(func() {
+		lk := olk.Get()
+		if !lk.visible {
+			return
+		}
+		p := light
+		if lk.dark {
+			p = dark
+		}
+		topOffset := float32(14)
+		if lk.hasMobileHeader {
+			topOffset = 62
+		}
+		maxW := max(220, min(540, lk.width-24))
+
+		ui.Overlay(func() {
+			ui.Row().Key("status-toast").Style(s.Dynamic(func() s.Attr {
+				in := safe.Get()
+				return s.Of(s.Position(s.Absolute), s.Top(topOffset+in.Top), s.Left(in.Left), s.Right(in.Right), s.ZIndex(30), s.Align(s.Center), s.Justify(s.Center))
+			})).Children(func() {
+				ui.Dynamic(func() {
+					k := tk.Get()
+					if !k.visible {
+						return
+					}
+					if !k.pending && !k.err {
+						if left := time.Until(a.messageUntil); left > 0 {
+							cancel := c.After(left, func() { a.notify() })
+							ui.OnCleanup(cancel)
+						}
+					}
+					fg, bg, borderCol, ic := p.accent, p.elevated, p.tintBorder, icCheck
+					if k.err {
+						fg, bg, borderCol, ic = p.danger, p.dangerWash, p.danger.Alpha(.35), icAlert
+					} else if k.pending {
+						fg, bg, borderCol, ic = p.accent, p.tint, p.tintBorder, icImport
+					}
+					var shakeAttr s.Attr
+					if k.err {
+						shakeAttr = errorShakeAttr(func() uint64 { return tk.Get().shake })
+					}
+					ui.Row().Key("status-banner").Style(
+						s.MaxWidth(maxW), s.Padding(8, 14), s.Gap(8), s.Radius(12), s.Align(s.Center),
+						s.Background(bg), s.BorderWidth(1), s.BorderColor(borderCol),
+						s.Shadow(s.BoxShadow{X: 0, Y: 8, Blur: 22, Spread: -4, Color: p.shadow}),
+						shakeAttr,
+						trToast,
+					).Children(func() {
+						if k.pending {
+							ui.Spinner().Style(s.Width(14), s.Height(14), s.TextColor(fg), s.NoShrink(true))
+						} else {
+							ui.Icon(ic).Style(s.Width(15), s.Height(15), s.TextColor(fg), s.NoShrink(true)).ContentTransition(ctIcon)
+						}
+						var txtWrap s.Attr
+						if !k.err {
+							txtWrap = s.Of(s.SingleLine(true), s.Ellipsis("…"))
+						} else {
+							txtWrap = s.LineHeight(1.35)
+						}
+						ui.Text(k.message).Style(s.FontSize(12.5), s.FontWeight(550), s.TextColor(fg), s.Shrink(1), s.MinWidth(0), txtWrap)
+						if k.actionLabel != "" && a.toastActionFn != nil && !k.err {
+							fn := a.toastActionFn
+							ui.ButtonBase().Key("toast-action").Style(
+								s.Height(24), s.Padding(0, 8, 0, 8), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+								s.Background(p.accent),
+								s.Hover(s.Background(p.accentTop)),
+								s.Pressed(s.Background(p.accentBot)),
+								pressPoseAttr(false),
+							).Label(k.actionLabel).FocusRingColor(p.accent).
+								OnClick(func() {
+									a.dismissMessage()
+									fn()
+									a.notify()
+								}).Children(func() {
+								ui.Text(k.actionLabel).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(p.onAccent), s.SingleLine(true))
+							})
+						}
+						if k.err {
+							designToolbarButton(p, icClose, "关闭提示", 24, false, false, func() {
+								a.dismissMessage()
+								a.notify()
+							})
+						}
 					})
-				}
-				if k.err {
-					designToolbarButton(p, icClose, "关闭提示", 24, false, false, func() {
-						a.dismissMessage()
-						a.notify()
-					})
-				}
+				})
 			})
 		})
 	})
@@ -702,24 +986,9 @@ func (a *workspace) mobileHeader(p palette, side bool) {
 		ui.Dynamic(func() {
 			a.trackUI()
 			if a.bookID != "" && !side {
-				switch a.page {
-				case libraryScreen:
-					pillButton(p, "返回", icArrowLeft, false, a.editing(), func() {
-						a.pageDir = -1
-						a.page = browse
-						a.notify()
-					})
-				case detail:
-					target := browse
-					if a.prevPage == libraryScreen {
-						target = libraryScreen
-					}
-					pillButton(p, "返回", icArrowLeft, false, a.editing(), func() {
-						a.pageDir = -1
-						a.page = target
-						a.notify()
-					})
-				default:
+				if a.page == detail && a.editing() {
+					pillButton(p, "返回", icArrowLeft, false, true, func() {})
+				} else {
 					pillButton(p, "笔记库", icSidebar, false, a.editing(), func() {
 						a.pageDir = 1
 						a.page = libraryScreen
@@ -1464,11 +1733,11 @@ func (a *workspace) noteModal(p palette, paneW, paneH float32) {
 		),
 		trModalCard,
 	).Children(func() {
-		a.readerPanel(p, modalW, modalH, true, true)
+		a.readerPanel(p, modalW, modalH, true, true, nil)
 	})
 }
 
-func (a *workspace) readerPanel(p palette, width, height float32, modal, showClose bool) {
+func (a *workspace) readerPanel(p palette, width, height float32, modal, showClose bool, extraBottom *ui.Signal[float32]) {
 	type readerKey struct {
 		selected string
 		editMode editorMode
@@ -1585,8 +1854,11 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 
 			// Generous Apple-editorial reading canvas
 			padX := float32(24)
+			if width < 500 {
+				padX = 20
+			}
 			titleSize := float32(23)
-			if modal {
+			if modal && width >= 600 {
 				padX = 32
 				titleSize = 26
 			}
@@ -1753,6 +2025,11 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.NoShrink(true), s.Padding(4, 2, 0)).Children(func() {
 						ui.Text(timeMeta).Style(s.FontSize(11), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.SingleLine(true))
 					})
+				}
+				if extraBottom != nil {
+					ui.Box().Key("reader-sheet-bottom-pad").Style(s.Dynamic(func() s.Attr {
+						return s.Of(s.Width(s.Fill), s.Height(extraBottom.Get()), s.NoShrink(true))
+					}))
 				}
 			})
 		})

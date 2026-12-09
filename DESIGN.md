@@ -19,7 +19,7 @@
 ## 3. Layout Rhythm, Breakpoints & Z-Index Layering (`native_view.go`, `mindmap.go`, `ink_view.go`, `pdf_view.go`)
 
 - **Breakpoints & Touch Targets**: `wide := width >= 700` toggles `240px` desktop sidebar vs `55px` mobile header; respect `c.SafeArea()` insets; `pillButton`/`iconButton` use `34px` desktop / `38px` mobile (`isMobilePlatform()`), while `settingButtonHeight(a.touchUI())` uses `30px` desktop / `36px` touch.
-- **Predictable Z-Index Ladder**: `0–1` base canvas/preview media, `2` desktop sidebar / graph nodes / preview header, `3` PDF loading pill / node badges, `4` ink dock, `5` minimap & bottom-left controls, `6–7` floating card bars; persistent overlay hosts (`IgnoreInput` when closed): `10–11` note modal, `20–21` settings modal, `25` image lightbox, `30` `statusToast` (always above settings/modals).
+- **Predictable Z-Index Ladder**: `0–1` base canvas/preview media, `2` desktop sidebar / graph nodes / preview header, `3` PDF loading pill / node badges, `4` ink dock, `5` minimap & bottom-left controls, `6–7` floating card bars; persistent desktop overlay hosts (`IgnoreInput` when closed): `10–11` note modal, `20–21` settings modal; top-layer `ui.Overlay` hosts: narrow `mobile.Drawer` / `mobile.Sheet`, image lightbox (`25`), and `statusToast` (`30`, always above settings/modals/sheets).
 
 ## 4. Typography & Radius Ladder (`theme.go`, `settings_view.go`, `native_view.go`)
 

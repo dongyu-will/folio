@@ -46,6 +46,7 @@ type workspace struct {
 	tree                 noteTree
 	settings             notebook.Settings
 	preferencesOpen      bool
+	activeOverlayDepth   int
 	storageBytes         int64
 	webdavURL            string
 	webdavUser           string
