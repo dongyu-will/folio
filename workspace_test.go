@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo"
 )
 
 func TestSharedDAGNodeKeepsClickedBranchTrail(t *testing.T) {
@@ -253,5 +254,131 @@ func TestNoteCopyText(t *testing.T) {
 		},
 	}); got != "块正文\n\n第一段\n\n第二段" {
 		t.Fatalf("unexpected block text copy: %q", got)
+	}
+}
+
+func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	bookNoDocs := notebook.Book{
+		ID:    "no-docs",
+		Title: "纯笔记",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "笔记一"}},
+	}
+	bookWithDocs := notebook.Book{
+		ID:        "with-docs",
+		Title:     "带文档",
+		Roots:     []string{"n2"},
+		Notes:     []notebook.Note{{ID: "n2", Title: "笔记二"}},
+		Documents: []notebook.Document{{ID: "doc1", Title: "讲义"}},
+	}
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{bookNoDocs, bookWithDocs}}, bookNoDocs.ID)
+	refs := app.buildMacAppMenu()
+
+	// File menu must keep RoleClose for standard Cmd+W window closing on macOS.
+	hasClose := false
+	for _, top := range refs.menu.Items() {
+		if top.Label == "文件" {
+			for _, sub := range top.Submenu {
+				if sub.Role == mygo.RoleClose {
+					hasClose = true
+					break
+				}
+			}
+		}
+	}
+	if !hasClose {
+		t.Fatal("expected RoleClose in 文件 menu")
+	}
+
+	// No customizable Folio menu items should hardcode accelerators (let ShortcutRecorder stay conflict-free).
+	for _, it := range []*mygo.MenuItem{
+		refs.checkUpdate, refs.prefs, refs.importItem, refs.exportMD, refs.exportBackup,
+		refs.syncWebDAV, refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
+	} {
+		if it.Accelerator != "" {
+			t.Fatalf("customizable menu item %q must not hardcode accelerator %q", it.Label, it.Accelerator)
+		}
+	}
+
+	// Initial state: bookNoDocs has notes, no docs, no WebDAV, sidebar visible, canvas mode.
+	if !refs.importItem.IsEnabled() || !refs.exportMD.IsEnabled() || !refs.exportBackup.IsEnabled() {
+		t.Fatal("expected import/export menu items enabled")
+	}
+	if refs.syncWebDAV.IsEnabled() {
+		t.Fatal("expected syncWebDAV disabled without WebDAVURL")
+	}
+	if !refs.modeCanvas.IsEnabled() || !refs.modeCanvas.IsChecked() || refs.modeSplit.IsEnabled() || refs.modePDF.IsEnabled() {
+		t.Fatalf("unexpected initial mode menu states: canvas=(%v,%v) split=(%v,%v) pdf=(%v,%v)",
+			refs.modeCanvas.IsEnabled(), refs.modeCanvas.IsChecked(),
+			refs.modeSplit.IsEnabled(), refs.modeSplit.IsChecked(),
+			refs.modePDF.IsEnabled(), refs.modePDF.IsChecked())
+	}
+	if !refs.sidebar.IsChecked() || refs.recite.IsChecked() {
+		t.Fatalf("unexpected sidebar/recite checks: sidebar=%v recite=%v", refs.sidebar.IsChecked(), refs.recite.IsChecked())
+	}
+
+	// Switch to bookWithDocs + enable WebDAV + switch modes + toggle sidebar & recite.
+	app.settings.WebDAVURL = "https://dav.example.com/folio"
+	app.setLibrary(notebook.Library{Books: []notebook.Book{bookNoDocs, bookWithDocs}}, bookWithDocs.ID)
+	app.notify()
+	if !refs.syncWebDAV.IsEnabled() || !refs.modeSplit.IsEnabled() || !refs.modePDF.IsEnabled() {
+		t.Fatal("expected WebDAV sync and split/PDF modes enabled")
+	}
+
+	app.setMode(splitMode)
+	if !refs.modeSplit.IsChecked() || refs.modeCanvas.IsChecked() {
+		t.Fatal("expected modeSplit checked in splitMode")
+	}
+	app.setMode(pdfMode)
+	if !refs.modePDF.IsChecked() || refs.modeSplit.IsChecked() {
+		t.Fatal("expected modePDF checked in pdfMode")
+	}
+
+	app.settings.SidebarCollapsed = true
+	app.reciteMode = true
+	app.notify()
+	if refs.sidebar.IsChecked() || !refs.recite.IsChecked() {
+		t.Fatalf("expected sidebar unchecked and recite checked, got sidebar=%v recite=%v", refs.sidebar.IsChecked(), refs.recite.IsChecked())
+	}
+
+	// Editing and busy guard states.
+	app.editMode = editNote
+	app.notify()
+	if refs.prefs.IsEnabled() || refs.modeCanvas.IsEnabled() || refs.importItem.IsEnabled() {
+		t.Fatal("expected menu items disabled while editing")
+	}
+	app.editMode = editNone
+	app.busy = true
+	app.notify()
+	if refs.importItem.IsEnabled() || refs.exportMD.IsEnabled() || !refs.prefs.IsEnabled() {
+		t.Fatalf("expected busy to disable import/export while keeping prefs enabled")
+	}
+	app.busy = false
+	app.notify()
+
+	// Taskbar / Dock progress coordinator: priority, deduplication, and cleanup.
+	var emitted []mygo.ProgressBar
+	app.taskProgress.setFn = func(p mygo.ProgressBar) {
+		emitted = append(emitted, p)
+	}
+	app.setUpdateProgress(mygo.ProgressBar{State: mygo.ProgressNormal, Value: 0.3})
+	app.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
+	app.setWorkProgress(fractionProgressBar(5, 10))
+	app.setWorkProgress(fractionProgressBar(5, 10)) // duplicate should be skipped
+	app.clearWorkProgress()                         // falls back to update bar (0.3)
+	app.clearUpdateProgress()                       // clears bar to ProgressNone
+
+	wantBars := []mygo.ProgressBar{
+		{State: mygo.ProgressNormal, Value: 0.3},
+		{State: mygo.ProgressIndeterminate},
+		{State: mygo.ProgressNormal, Value: 0.5},
+		{State: mygo.ProgressNormal, Value: 0.3},
+		{State: mygo.ProgressNone, Value: 0},
+	}
+	if !slices.Equal(emitted, wantBars) {
+		t.Fatalf("task progress mismatch:\n got=%+v\nwant=%+v", emitted, wantBars)
 	}
 }

@@ -143,6 +143,11 @@ func main() {
 		mygo.Native(androidopen.PluginID).On("surfaceResumed", app.onAndroidSurfaceResumed)
 	}
 	mygo.App.SetOpenFileExtensions("marginpkg", "marginnotes", "pdf")
+	if !isMobilePlatform() {
+		mygo.App.OnActivate(func(bool) {
+			app.focusWindow()
+		})
+	}
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		enqueueManualImportArgs(app, args, workingDir)
 		app.focusWindow()
@@ -160,6 +165,9 @@ func main() {
 		// because mygo.Theme.SetSource calls onMain/backend() which would
 		// prematurely construct mobile.Backend if invoked before App.Run.
 		syncAppTheme(app.settings.Appearance)
+		if runtime.GOOS == "darwin" {
+			mygo.App.SetMenu(app.buildMacAppMenu().menu)
+		}
 		mygo.App.OnMemoryWarning(func() {
 			app.releaseMemoryCaches()
 		})

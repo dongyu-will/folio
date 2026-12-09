@@ -188,17 +188,21 @@ type workspace struct {
 	toastActionLabel string
 	toastActionFn    func()
 
-	camAnim         cameraSpring
-	pageDir         int8
-	previewDir      int8
-	outlineFocusID  string
-	outlineFocusRev uint64
-	toastShakeRun   uint64
-	discardShakeRun uint64
-	pdfPageShakeRun uint64
-	maskFades       fadeTracker
-	shapeSnapAt     time.Time
-	shapeSnapKey    string
+	camAnim          cameraSpring
+	pageDir          int8
+	previewDir       int8
+	outlineFocusID   string
+	outlineFocusRev  uint64
+	appMenu          *appMenuRefs
+	appMenuState     appMenuState
+	appMenuStateInit bool
+	taskProgress     taskProgressState
+	toastShakeRun    uint64
+	discardShakeRun  uint64
+	pdfPageShakeRun  uint64
+	maskFades        fadeTracker
+	shapeSnapAt      time.Time
+	shapeSnapKey     string
 
 	pdfPageSaveMu    sync.Mutex
 	pdfPageSaveTimer *time.Timer
@@ -1138,6 +1142,7 @@ func (a *workspace) cancelImport() {
 	if cancel != nil {
 		cancel()
 	}
+	a.clearWorkProgress()
 	a.showProgress("正在取消导入…")
 }
 
@@ -1322,6 +1327,7 @@ func (a *workspace) bumpRev() {
 }
 
 func (a *workspace) notify() {
+	a.syncAppMenu()
 	if a.rev == nil {
 		return
 	}
@@ -1518,6 +1524,7 @@ func (a *workspace) work(task func() func()) {
 		finish := task()
 		a.updateUI(func() {
 			a.busy = false
+			a.clearWorkProgress()
 			finish()
 			if a.preferencesOpen {
 				a.refreshStorageBytes()
@@ -1701,6 +1708,8 @@ func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
 				lastReport = now
 				progMu.Unlock()
 				msg := formatImportProgress(p)
+				bar := fractionProgressBar(int64(p.Done), int64(p.Total))
+				a.setWorkProgress(bar)
 				a.updateUI(func() {
 					a.showProgressAction(msg, "取消", a.cancelImport)
 				})
@@ -2023,6 +2032,7 @@ func (a *workspace) chooseImport() {
 		defer cleanupAndroidPickedFiles(first)
 		a.updateUI(func() {
 			a.preferencesOpen = false
+			a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 			a.showProgressAction(importingNotebookMessage, "取消", a.cancelImport)
 		})
 		return a.importPath(first)
@@ -2049,6 +2059,7 @@ func (a *workspace) flushImports() {
 		return
 	}
 	if item, ok := a.takeNextImport(); ok {
+		a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 		a.showProgressAction(importingNotebookMessage, "取消", a.cancelImport)
 		cleanPath := filepath.Clean(item.path)
 		a.work(func() func() {
@@ -2445,6 +2456,7 @@ func (a *workspace) exportBackup() {
 		return
 	}
 	fileName := "folio-backup-" + time.Now().Format("20060102-1504") + ".zip"
+	a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.showProgress("正在打包整库备份…")
 	a.work(func() func() {
 		a.drawingWrites.wait()
@@ -2507,6 +2519,7 @@ func (a *workspace) restoreBackup() {
 			return func() {}
 		}
 		a.updateUI(func() {
+			a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 			a.showProgress("正在恢复整库备份…")
 		})
 		a.drawingWrites.wait()
@@ -2570,8 +2583,35 @@ func (a *workspace) syncWebDAV() {
 	if !ok {
 		return
 	}
+	a.syncWebDAVWithConfig(cfg)
+}
+
+func (a *workspace) syncSavedWebDAV() {
+	if a.webdavBusy || a.busy || a.store == nil {
+		return
+	}
+	urlStr := strings.TrimSpace(a.settings.WebDAVURL)
+	if urlStr == "" {
+		return
+	}
+	var pw string
+	if raw, err := mygo.Secrets.Get(webdavSecretKey); err == nil {
+		pw = string(raw)
+	}
+	a.syncWebDAVWithConfig(notebook.WebDAVConfig{
+		BaseURL:  urlStr,
+		Username: strings.TrimSpace(a.settings.WebDAVUsername),
+		Password: pw,
+	})
+}
+
+func (a *workspace) syncWebDAVWithConfig(cfg notebook.WebDAVConfig) {
+	if a.webdavBusy || a.busy || a.store == nil {
+		return
+	}
 	a.webdavBusy = true
 	a.webdavStatus = "正在与 WebDAV 双向同步…"
+	a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.showProgress("正在与 WebDAV 同步…")
 	a.work(func() func() {
 		a.drawingWrites.wait()
@@ -2684,26 +2724,32 @@ func (a *workspace) dismissUpdateBanner() {
 }
 
 func (a *workspace) setUpdateState(fn func(*updateUIState)) {
+	a.setUpdateStateAndProgress(fn, nil)
+}
+
+func (a *workspace) setUpdateStateAndProgress(fn func(*updateUIState), onApplied func()) {
+	apply := func() {
+		a.updateMu.Lock()
+		fn(&a.update)
+		a.updateMu.Unlock()
+		if onApplied != nil {
+			onApplied()
+		}
+	}
 	if win := a.window(); win != nil {
 		win.Update(func() {
-			a.updateMu.Lock()
-			fn(&a.update)
-			a.updateMu.Unlock()
+			apply()
 			a.notify()
 		})
 		return
 	}
 	if a.hasUI() {
 		a.updateUI(func() {
-			a.updateMu.Lock()
-			fn(&a.update)
-			a.updateMu.Unlock()
+			apply()
 		})
 		return
 	}
-	a.updateMu.Lock()
-	fn(&a.update)
-	a.updateMu.Unlock()
+	apply()
 	if c := a.uiCtx; c != nil {
 		c.Post(func() { a.notify() })
 	}
@@ -2908,6 +2954,7 @@ func (a *workspace) cancelUpdateDownload() {
 	if cancel != nil {
 		cancel()
 	}
+	a.clearUpdateProgress()
 	if win := a.window(); win != nil {
 		win.Update(func() { a.notify() })
 	}
@@ -2934,6 +2981,7 @@ func (a *workspace) installUpdate() {
 		installFn = installAppUpdate
 	}
 	a.updateMu.Unlock()
+	a.setUpdateProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.notify()
 
 	go func() {
@@ -2963,23 +3011,31 @@ func (a *workspace) installUpdate() {
 			lastPct = pct
 			progMu.Unlock()
 
-			a.setUpdateState(func(st *updateUIState) {
+			applied := false
+			a.setUpdateStateAndProgress(func(st *updateUIState) {
 				if st.phase != updateDownloading || a.updateDownloadGen != gen || a.updateCanceledGen == gen {
 					return
 				}
 				st.downloaded = downloaded
 				st.total = total
+				applied = true
+			}, func() {
+				if applied {
+					a.setUpdateProgress(fractionProgressBar(downloaded, total))
+				}
 			})
 		}
 
 		res, err := installFn(ctx, &infoCopy, progress)
-		a.setUpdateState(func(st *updateUIState) {
+		completed := false
+		a.setUpdateStateAndProgress(func(st *updateUIState) {
 			if a.updateDownloadGen == gen {
 				a.updateCancel = nil
 			}
 			if a.updateDownloadGen != gen || a.updateCanceledGen == gen {
 				return
 			}
+			completed = true
 			if err != nil {
 				*st = updateUIState{
 					phase:   updateError,
@@ -2999,6 +3055,10 @@ func (a *workspace) installUpdate() {
 				st.phase = updateAvailable
 			default:
 				st.phase = updateInstallerLaunched
+			}
+		}, func() {
+			if completed {
+				a.clearUpdateProgress()
 			}
 		})
 		if err == nil && res.FallbackURL != "" && ui.SafeToOpen(res.FallbackURL) && !a.isDownloadSuperseded(gen) {

@@ -1,0 +1,415 @@
+package main
+
+import (
+	"math"
+	"strings"
+	"sync"
+
+	"github.com/egoist/mygo"
+)
+
+type appMenuRefs struct {
+	menu         *mygo.Menu
+	checkUpdate  *mygo.MenuItem
+	prefs        *mygo.MenuItem
+	importItem   *mygo.MenuItem
+	exportMD     *mygo.MenuItem
+	exportBackup *mygo.MenuItem
+	syncWebDAV   *mygo.MenuItem
+	modeCanvas   *mygo.MenuItem
+	modeSplit    *mygo.MenuItem
+	modePDF      *mygo.MenuItem
+	sidebar      *mygo.MenuItem
+	recite       *mygo.MenuItem
+}
+
+type appMenuState struct {
+	busy           bool
+	editing        bool
+	hasBook        bool
+	canExportMD    bool
+	hasStore       bool
+	hasWebDAV      bool
+	webdavBusy     bool
+	hasDocs        bool
+	sidebarVisible bool
+	reciteMode     bool
+	updateBusy     bool
+	mode           workspaceMode
+}
+
+func (a *workspace) buildMacAppMenu() *appMenuRefs {
+	runUI := func(fn func()) func(*mygo.MenuItem, *mygo.Window) {
+		return func(*mygo.MenuItem, *mygo.Window) {
+			if a.hasUI() {
+				a.updateUI(fn)
+				return
+			}
+			fn()
+		}
+	}
+
+	refs := &appMenuRefs{}
+	refs.checkUpdate = &mygo.MenuItem{
+		Label: "检查更新…",
+		Click: runUI(func() {
+			if !a.editing() {
+				a.openPreferencesAtUpdate()
+				a.checkForUpdates()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.prefs = &mygo.MenuItem{
+		Label: "设置…",
+		Click: runUI(func() {
+			if !a.editing() {
+				a.openPreferences()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.importItem = &mygo.MenuItem{
+		Label: "导入笔记或 PDF…",
+		Click: runUI(func() {
+			if !a.editing() && !a.busy {
+				a.chooseImport()
+				a.notify()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.exportMD = &mygo.MenuItem{
+		Label: "导出 Markdown（.zip）…",
+		Click: runUI(func() {
+			if !a.editing() && !a.busy && a.bookID != "" && len(a.tree.book.Notes) > 0 {
+				a.exportMarkdown()
+				a.notify()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.exportBackup = &mygo.MenuItem{
+		Label: "导出整库备份…",
+		Click: runUI(func() {
+			if !a.editing() && !a.busy && a.store != nil {
+				a.exportBackup()
+				a.notify()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.syncWebDAV = &mygo.MenuItem{
+		Label: "WebDAV 立即同步",
+		Click: runUI(func() {
+			if !a.editing() && !a.busy && !a.webdavBusy && a.store != nil && strings.TrimSpace(a.settings.WebDAVURL) != "" {
+				a.syncSavedWebDAV()
+				a.notify()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.modeCanvas = &mygo.MenuItem{
+		Label: "画布",
+		Type:  mygo.MenuItemRadio,
+		Click: runUI(func() {
+			if !a.editing() && a.bookID != "" {
+				prev := a.mode
+				a.setMode(canvasMode)
+				if prev == canvasMode {
+					a.forceSyncAppMenu()
+				}
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.modeSplit = &mygo.MenuItem{
+		Label: "分屏",
+		Type:  mygo.MenuItemRadio,
+		Click: runUI(func() {
+			if !a.editing() && a.bookID != "" && a.pdf.document != "" {
+				prev := a.mode
+				a.setMode(splitMode)
+				if prev == splitMode {
+					a.forceSyncAppMenu()
+				}
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.modePDF = &mygo.MenuItem{
+		Label: "PDF",
+		Type:  mygo.MenuItemRadio,
+		Click: runUI(func() {
+			if !a.editing() && a.bookID != "" && a.pdf.document != "" {
+				prev := a.mode
+				a.setMode(pdfMode)
+				if prev == pdfMode {
+					a.forceSyncAppMenu()
+				}
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.sidebar = &mygo.MenuItem{
+		Label: "显示侧边栏",
+		Type:  mygo.MenuItemCheckbox,
+		Click: runUI(func() {
+			if !a.editing() && a.bookID != "" {
+				a.toggleSidebar()
+			}
+			a.forceSyncAppMenu()
+		}),
+	}
+	refs.recite = &mygo.MenuItem{
+		Label: "背诵模式",
+		Type:  mygo.MenuItemCheckbox,
+		Click: runUI(func() {
+			if !a.editing() && a.bookID != "" {
+				a.toggleReciteMode()
+			}
+			a.forceSyncAppMenu()
+		}),
+	}
+
+	refs.menu = mygo.NewMenu([]*mygo.MenuItem{
+		{
+			Label: "Folio",
+			Submenu: []*mygo.MenuItem{
+				{Role: mygo.RoleAbout},
+				mygo.Separator(),
+				refs.checkUpdate,
+				refs.prefs,
+				mygo.Separator(),
+				{Role: mygo.RoleServices},
+				mygo.Separator(),
+				{Role: mygo.RoleHide},
+				{Role: mygo.RoleHideOthers},
+				{Role: mygo.RoleUnhide},
+				mygo.Separator(),
+				{Role: mygo.RoleQuit},
+			},
+		},
+		{
+			Label: "文件",
+			Submenu: []*mygo.MenuItem{
+				refs.importItem,
+				mygo.Separator(),
+				refs.exportMD,
+				refs.exportBackup,
+				mygo.Separator(),
+				refs.syncWebDAV,
+				mygo.Separator(),
+				{Role: mygo.RoleClose},
+			},
+		},
+		{Role: mygo.RoleEditMenu},
+		{
+			Label: "视图",
+			Submenu: []*mygo.MenuItem{
+				refs.modeCanvas,
+				refs.modeSplit,
+				refs.modePDF,
+				mygo.Separator(),
+				refs.sidebar,
+				refs.recite,
+				mygo.Separator(),
+				{Role: mygo.RoleToggleFullScreen},
+			},
+		},
+		{Role: mygo.RoleWindowMenu},
+	})
+
+	a.appMenu = refs
+	a.forceSyncAppMenu()
+	return refs
+}
+
+func (a *workspace) currentAppMenuState() appMenuState {
+	a.updateMu.Lock()
+	updateBusy := a.update.phase == updateChecking || a.update.phase == updateDownloading
+	a.updateMu.Unlock()
+
+	hasBook := a.bookID != ""
+	return appMenuState{
+		busy:           a.busy,
+		editing:        a.editing(),
+		hasBook:        hasBook,
+		canExportMD:    hasBook && len(a.tree.book.Notes) > 0,
+		hasStore:       a.store != nil,
+		hasWebDAV:      strings.TrimSpace(a.settings.WebDAVURL) != "",
+		webdavBusy:     a.webdavBusy,
+		hasDocs:        hasBook && a.pdf.document != "",
+		sidebarVisible: hasBook && !a.settings.SidebarCollapsed && !a.sidebarHiddenForSplit,
+		reciteMode:     hasBook && a.reciteMode,
+		updateBusy:     updateBusy,
+		mode:           a.mode,
+	}
+}
+
+func (a *workspace) syncAppMenu() {
+	a.syncAppMenuInternal(false)
+}
+
+func (a *workspace) forceSyncAppMenu() {
+	a.syncAppMenuInternal(true)
+}
+
+func (a *workspace) syncAppMenuInternal(force bool) {
+	refs := a.appMenu
+	if refs == nil {
+		return
+	}
+	next := a.currentAppMenuState()
+	if !force && a.appMenuStateInit && a.appMenuState == next {
+		return
+	}
+	a.appMenuState = next
+	a.appMenuStateInit = true
+
+	idle := !next.editing && !next.busy
+	refs.checkUpdate.SetEnabled(!next.editing && !next.updateBusy)
+	refs.prefs.SetEnabled(!next.editing)
+	refs.importItem.SetEnabled(idle && next.hasStore)
+	refs.exportMD.SetEnabled(idle && next.canExportMD)
+	refs.exportBackup.SetEnabled(idle && next.hasStore)
+	refs.syncWebDAV.SetEnabled(idle && !next.webdavBusy && next.hasStore && next.hasWebDAV)
+
+	refs.modeCanvas.SetEnabled(!next.editing && next.hasBook)
+	refs.modeSplit.SetEnabled(!next.editing && next.hasDocs)
+	refs.modePDF.SetEnabled(!next.editing && next.hasDocs)
+	refs.modeCanvas.SetChecked(next.hasBook && next.mode == canvasMode)
+	refs.modeSplit.SetChecked(next.hasDocs && next.mode == splitMode)
+	refs.modePDF.SetChecked(next.hasDocs && next.mode == pdfMode)
+
+	refs.sidebar.SetEnabled(!next.editing && next.hasBook)
+	refs.sidebar.SetChecked(next.sidebarVisible)
+	refs.recite.SetEnabled(!next.editing && next.hasBook)
+	refs.recite.SetChecked(next.reciteMode)
+}
+
+type taskProgressState struct {
+	mu           sync.Mutex
+	workActive   bool
+	workBar      mygo.ProgressBar
+	updateActive bool
+	updateBar    mygo.ProgressBar
+	hasLast      bool
+	lastSent     mygo.ProgressBar
+	setFn        func(mygo.ProgressBar)
+}
+
+func normalizeProgressBar(p mygo.ProgressBar) mygo.ProgressBar {
+	v := p.Value
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		v = 0
+	}
+	v = min(max(v, 0), 1)
+	state := p.State
+	if state == mygo.ProgressNone && v > 0 {
+		state = mygo.ProgressNormal
+	}
+	if state != mygo.ProgressNormal && state != mygo.ProgressPaused && state != mygo.ProgressError {
+		v = 0
+	}
+	return mygo.ProgressBar{State: state, Value: v}
+}
+
+func fractionProgressBar(done, total int64) mygo.ProgressBar {
+	if total <= 0 {
+		return mygo.ProgressBar{State: mygo.ProgressIndeterminate}
+	}
+	v := min(max(float64(done)/float64(total), 0), 1)
+	if v == 0 {
+		return mygo.ProgressBar{State: mygo.ProgressIndeterminate}
+	}
+	return mygo.ProgressBar{State: mygo.ProgressNormal, Value: v}
+}
+
+func (a *workspace) setWorkProgress(p mygo.ProgressBar) {
+	p = normalizeProgressBar(p)
+	tp := &a.taskProgress
+	tp.mu.Lock()
+	tp.workActive = true
+	tp.workBar = p
+	eff, fn, send := tp.prepareSendLocked()
+	tp.mu.Unlock()
+	if send {
+		a.dispatchProgressBar(eff, fn)
+	}
+}
+
+func (a *workspace) clearWorkProgress() {
+	tp := &a.taskProgress
+	tp.mu.Lock()
+	tp.workActive = false
+	tp.workBar = mygo.ProgressBar{}
+	eff, fn, send := tp.prepareSendLocked()
+	tp.mu.Unlock()
+	if send {
+		a.dispatchProgressBar(eff, fn)
+	}
+}
+
+func (a *workspace) setUpdateProgress(p mygo.ProgressBar) {
+	p = normalizeProgressBar(p)
+	tp := &a.taskProgress
+	tp.mu.Lock()
+	tp.updateActive = true
+	tp.updateBar = p
+	eff, fn, send := tp.prepareSendLocked()
+	tp.mu.Unlock()
+	if send {
+		a.dispatchProgressBar(eff, fn)
+	}
+}
+
+func (a *workspace) clearUpdateProgress() {
+	tp := &a.taskProgress
+	tp.mu.Lock()
+	tp.updateActive = false
+	tp.updateBar = mygo.ProgressBar{}
+	eff, fn, send := tp.prepareSendLocked()
+	tp.mu.Unlock()
+	if send {
+		a.dispatchProgressBar(eff, fn)
+	}
+}
+
+func (tp *taskProgressState) prepareSendLocked() (mygo.ProgressBar, func(mygo.ProgressBar), bool) {
+	var eff mygo.ProgressBar
+	switch {
+	case tp.workActive:
+		eff = tp.workBar
+	case tp.updateActive:
+		eff = tp.updateBar
+	}
+	if tp.hasLast && tp.lastSent == eff {
+		return mygo.ProgressBar{}, nil, false
+	}
+	tp.hasLast = true
+	tp.lastSent = eff
+	return eff, tp.setFn, true
+}
+
+func (a *workspace) dispatchProgressBar(p mygo.ProgressBar, fn func(mygo.ProgressBar)) {
+	if fn != nil {
+		fn(p)
+		return
+	}
+	if isMobilePlatform() {
+		return
+	}
+	if win := a.window(); win != nil && !win.IsDestroyed() {
+		win.SetProgressBar(p)
+	}
+}
