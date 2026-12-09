@@ -1,6 +1,6 @@
-# MyGo v1.0.0-beta.2 Reactive UI for agents
+# MyGo v1.0.0-beta.8 Reactive UI for agents
 
-Folio is built on Go (`1.27.3`) and MyGo (`github.com/egoist/mygo v1.0.0-beta.2`) native UI (`ui` + `style`), **not** immediate-mode UI and **not** a webview. Views run **once** when a window opens; pattern-matching from immediate-mode render loops or mutating UI state off the main thread are the dominant bug sources.
+Folio is built on Go (`1.27.3`) and MyGo (`github.com/egoist/mygo v1.0.0-beta.8`) native UI (`ui` + `style`), **not** immediate-mode UI and **not** a webview. Views run **once** when a window opens; pattern-matching from immediate-mode render loops or mutating UI state off the main thread are the dominant bug sources.
 
 ## Three rules
 
@@ -14,7 +14,7 @@ Folio is built on Go (`1.27.3`) and MyGo (`github.com/egoist/mygo v1.0.0-beta.2`
    - Wrong: bare `ui.Dynamic(func() { a.trackUI(); ... })` rebuilding a large subtree on every state tick, or uncapped `for` loops over notes/search hits.
    - Right: gate `ui.Dynamic` with a narrow `ui.NewMemo` key struct (or `ui.DynamicOn`), virtualize long lists with `ui.List`, and use `ui.NewSelector` / `ui.NewSet` for O(1) row selection (`tester.Stats().Made`).
 
-## Immediate-mode / legacy → MyGo v1.0.0-beta.2 corrections
+## Immediate-mode / legacy → MyGo v1.0.0-beta.8 corrections
 
 | Wrong                                                    | Right                                                                                            |
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |

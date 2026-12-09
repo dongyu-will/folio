@@ -29,26 +29,28 @@ func (a *workspace) view() {
 		}
 	})
 
-	getTheme := func() (ui.Theme, palette) {
-		var th ui.Theme
-		switch a.settings.Appearance {
+	lightTh := *ui.LightTheme()
+	lightTh.Background = light.shell
+	lightTh.TooltipDelay = 350 * time.Millisecond
+	darkTh := *ui.DarkTheme()
+	darkTh.Background = dark.shell
+	darkTh.TooltipDelay = 350 * time.Millisecond
+
+	applyTheme := func(appearance string, prefs ui.Preferences) {
+		lt := lightTh.WithPreferences(prefs)
+		dt := darkTh.WithPreferences(prefs)
+		switch appearance {
 		case "light":
-			th = *ui.LightTheme()
+			c.SetTheme(lt)
 		case "dark":
-			th = *ui.DarkTheme()
+			c.SetTheme(dt)
 		default:
-			th = *c.Theme()
+			c.SetThemes(lt, dt)
 		}
-		p := light
-		if th.Dark {
-			p = dark
-		}
-		th.Background = p.shell
-		th.TooltipDelay = 350 * time.Millisecond
-		return th, p
 	}
-	initTh, _ := getTheme()
-	c.SetTheme(&initTh)
+	c.Post(func() {
+		applyTheme(a.settings.Appearance, c.Preferences())
+	})
 	c.SetTooltipStyle(s.Of(s.Radius(8), s.Padding(5, 9), s.FontSize(11.5)))
 	vibrant := c.Vibrancy()
 	c.Root().Style(s.Dynamic(func() s.Attr {
@@ -60,15 +62,27 @@ func (a *workspace) view() {
 
 	darkMemo := ui.NewMemo(func() bool {
 		a.trackUI()
-		th, _ := getTheme()
-		return th.Dark
+		switch a.settings.Appearance {
+		case "light":
+			return false
+		case "dark":
+			return true
+		default:
+			return c.Theme().Dark
+		}
 	})
-	ui.Watch(func() string {
+	type themeSpec struct {
+		appearance string
+		prefs      ui.Preferences
+	}
+	ui.Watch(func() themeSpec {
 		a.trackUI()
-		return a.settings.Appearance
-	}, func(_, _ string) {
-		th, _ := getTheme()
-		c.SetTheme(&th)
+		return themeSpec{
+			appearance: a.settings.Appearance,
+			prefs:      c.Preferences(),
+		}
+	}, func(sp, _ themeSpec) {
+		applyTheme(sp.appearance, sp.prefs)
 	})
 
 	ui.Box().Style(
@@ -1956,10 +1970,28 @@ func (a *workspace) editor(p palette, availH float32) {
 			})
 			ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 				ui.Text("标签（回车或逗号添加）").Style(s.FontSize(12), s.FontWeight(600), s.TextColor(p.secondary))
-				ui.TokenField(a.sigDraftTagList, func() []string {
+				tf := ui.TokenField(a.sigDraftTagList, func() []string {
 					a.trackUI()
-					return a.bookUsedTags()
-				}).Placeholder("输入标签，回车添加…").Label("标签").
+					tags := a.bookUsedTags()
+					if a.sigDraftTagQuery == nil {
+						return tags
+					}
+					q := strings.ToLower(strings.TrimSpace(a.sigDraftTagQuery.Get()))
+					if q == "" {
+						return tags
+					}
+					var matched []string
+					for _, tag := range tags {
+						if strings.Contains(strings.ToLower(tag), q) {
+							matched = append(matched, tag)
+						}
+					}
+					return matched
+				})
+				if a.sigDraftTagQuery != nil {
+					tf.Query(a.sigDraftTagQuery)
+				}
+				tf.Placeholder("输入标签，回车添加…").Label("标签").
 					Style(s.Width(s.Fill), s.MinHeight(36), s.Radius(8), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border))
 			})
 			if a.editMode == editNote {

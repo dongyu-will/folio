@@ -3,7 +3,7 @@ module github.com/dongyu-will/folio
 go 1.27.3
 
 require (
-	github.com/egoist/mygo v1.0.0-beta.2
+	github.com/egoist/mygo v1.0.0-beta.8
 	github.com/google/uuid v1.6.0
 	golang.org/x/net v0.59.0
 	howett.net/plist v1.0.1

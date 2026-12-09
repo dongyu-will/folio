@@ -64,6 +64,7 @@ type workspace struct {
 	draftColorSet, origColorSet    bool
 	draftColor, origColor          int
 	draftTags, origTags            string
+	draftTagQuery                  string
 	draftParent, origParent        string
 	discardPrompt                  bool
 	preview                        string
@@ -111,6 +112,7 @@ type workspace struct {
 	sigDraftTitle                                      *ui.Signal[string]
 	sigDraftBody                                       *ui.Signal[string]
 	sigDraftTagList                                    *ui.Signal[[]string]
+	sigDraftTagQuery                                   *ui.Signal[string]
 	sigPDFTOC                                          *ui.Signal[bool]
 	sigPDFJump                                         *ui.Signal[string]
 	sigPDFSearch                                       *ui.Signal[string]
@@ -1125,6 +1127,10 @@ func (a *workspace) ensureReactive() {
 			a.bumpRev()
 		}
 	}, func(x, y []string) bool { return slices.Equal(x, y) })
+	a.sigDraftTagQuery = ui.NewSignal(a.draftTagQuery)
+	ui.Watch(a.sigDraftTagQuery.Get, func(v, _ string) {
+		a.draftTagQuery = v
+	})
 	a.sigPDFTOC = bindBool(a.pdfTOCOpen, func() bool { return a.pdfTOCOpen }, func(v bool) { a.pdfTOCOpen = v })
 	a.sigPDFJump = bindStr(a.pdf.jumpPageText, func() string { return a.pdf.jumpPageText }, func(v string) { a.pdf.jumpPageText = v })
 	a.sigPDFSearch = bindStr(a.pdf.searchQuery, func() string { return a.pdf.searchQuery }, func(v string) { a.pdf.searchQuery = v })
@@ -1169,6 +1175,7 @@ func (a *workspace) syncSignals() {
 			a.sigDraftTagList.Set(parsed)
 		}
 	}
+	syncStr(a.sigDraftTagQuery, a.draftTagQuery)
 	syncBool(a.sigPDFTOC, a.pdfTOCOpen)
 	syncStr(a.sigPDFJump, a.pdf.jumpPageText)
 	syncStr(a.sigPDFSearch, a.pdf.searchQuery)
@@ -2020,6 +2027,7 @@ func (a *workspace) startEditNote() {
 	a.origColorSet, a.origColor = a.draftColorSet, a.draftColor
 	a.draftTags = formatTagsInput(n.Tags)
 	a.origTags = a.draftTags
+	a.draftTagQuery = ""
 	parent := a.tree.parent[n.ID]
 	if parent == a.tree.root {
 		parent = ""
@@ -2040,6 +2048,7 @@ func (a *workspace) startAddChild() {
 	a.draftColorSet, a.draftColor = false, 0
 	a.origColorSet, a.origColor = false, 0
 	a.draftTags, a.origTags = "", ""
+	a.draftTagQuery = ""
 	parent := a.selected
 	if parent == a.tree.root {
 		parent = ""
@@ -2065,6 +2074,7 @@ func (a *workspace) requestCancelEdit() {
 	}
 	if !a.editorDirty() || a.discardPrompt {
 		a.editMode = editNone
+		a.draftTagQuery = ""
 		a.discardPrompt = false
 		a.flushImports()
 		return
@@ -2105,6 +2115,7 @@ func (a *workspace) saveEditor() {
 				}
 				a.setLibrary(library, bookID)
 				a.editMode = editNone
+				a.draftTagQuery = ""
 				a.discardPrompt = false
 				nextTrail := append(prevTrail, newID)
 				a.setNoteWithTrail(newID, nextTrail)
@@ -2120,6 +2131,7 @@ func (a *workspace) saveEditor() {
 			}
 			a.setLibrary(library, bookID)
 			a.editMode = editNone
+			a.draftTagQuery = ""
 			a.discardPrompt = false
 			if moveParent != nil {
 				a.setNote(id)
