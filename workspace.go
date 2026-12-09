@@ -154,6 +154,7 @@ type workspace struct {
 	downloadsPending    bool
 	downloadsPolling    bool
 	importPaths         []queuedImport
+	importingPath       string
 	importCancel        context.CancelFunc
 	importCanceled      bool
 	importBatchActive   bool
@@ -1054,6 +1055,19 @@ func (a *workspace) window() *mygo.Window {
 	return a.win
 }
 
+func (a *workspace) focusWindow() {
+	win := a.window()
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	if win.IsMinimized() {
+		win.Restore()
+	}
+	win.Show()
+	win.Focus()
+	mygo.App.Focus()
+}
+
 func (a *workspace) hasUI() bool {
 	a.importMu.Lock()
 	defer a.importMu.Unlock()
@@ -1283,10 +1297,25 @@ func (a *workspace) enqueueImport(paths ...string) {
 	a.importMu.Lock()
 	added := 0
 	for _, p := range paths {
-		if p != "" {
-			a.importPaths = append(a.importPaths, queuedImport{path: p})
-			added++
+		if strings.TrimSpace(p) == "" {
+			continue
 		}
+		clean := filepath.Clean(p)
+		if clean == a.importingPath {
+			continue
+		}
+		dup := false
+		for _, it := range a.importPaths {
+			if filepath.Clean(it.path) == clean {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		a.importPaths = append(a.importPaths, queuedImport{path: p})
+		added++
 	}
 	if added > 0 {
 		a.importCanceled = false
@@ -1329,6 +1358,18 @@ func (a *workspace) popImport() (queuedImport, bool) {
 	}
 	item := a.importPaths[0]
 	a.importPaths = a.importPaths[1:]
+	return item, true
+}
+
+func (a *workspace) takeNextImport() (queuedImport, bool) {
+	a.importMu.Lock()
+	defer a.importMu.Unlock()
+	if len(a.importPaths) == 0 {
+		return queuedImport{}, false
+	}
+	item := a.importPaths[0]
+	a.importPaths = a.importPaths[1:]
+	a.importingPath = filepath.Clean(item.path)
 	return item, true
 }
 
@@ -1898,10 +1939,16 @@ func (a *workspace) flushImports() {
 		}
 		return
 	}
-	if item, ok := a.popImport(); ok {
+	if item, ok := a.takeNextImport(); ok {
 		a.showProgressAction(importingNotebookMessage, "取消", a.cancelImport)
+		cleanPath := filepath.Clean(item.path)
 		a.work(func() func() {
 			defer func() {
+				a.importMu.Lock()
+				if a.importingPath == cleanPath {
+					a.importingPath = ""
+				}
+				a.importMu.Unlock()
 				if item.cleanup {
 					_ = os.Remove(item.path)
 					_ = os.Remove(filepath.Dir(item.path))

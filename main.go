@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,6 +17,56 @@ import (
 
 func isMobilePlatform() bool {
 	return runtime.GOOS == "android" || runtime.GOOS == "ios"
+}
+
+func resolveImportArgs(args []string, workingDir string) []string {
+	var paths []string
+	for _, arg := range args {
+		trimmed := strings.TrimSpace(arg)
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+			continue
+		}
+		p := arg
+		if u, err := url.Parse(trimmed); err == nil && u.Scheme == "file" {
+			if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+				p = filepath.FromSlash("//" + u.Host + u.Path)
+			} else {
+				p = filepath.FromSlash(u.Path)
+				if len(p) >= 3 && (p[0] == '/' || p[0] == '\\') && p[2] == ':' &&
+					((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) {
+					p = p[1:]
+				}
+			}
+		}
+		if !filepath.IsAbs(p) && workingDir != "" {
+			p = filepath.Join(workingDir, p)
+		}
+		paths = append(paths, filepath.Clean(p))
+	}
+	return paths
+}
+
+func isMyGoHandledOpenFile(path string) bool {
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
+	switch ext {
+	case "marginpkg", "marginnotes", "pdf":
+		info, err := os.Stat(path)
+		return err == nil && info.Mode().IsRegular()
+	default:
+		return false
+	}
+}
+
+func enqueueManualImportArgs(app *workspace, args []string, workingDir string) {
+	var manual []string
+	for _, p := range resolveImportArgs(args, workingDir) {
+		if !isMyGoHandledOpenFile(p) {
+			manual = append(manual, p)
+		}
+	}
+	if len(manual) > 0 {
+		app.enqueueImport(manual...)
+	}
 }
 
 func main() {
@@ -60,11 +111,8 @@ func main() {
 		}()
 	}
 	app := &workspace{store: store}
-	for _, path := range os.Args[1:] {
-		if !strings.HasPrefix(path, "-") {
-			app.enqueueImport(path)
-		}
-	}
+	wd, _ := os.Getwd()
+	enqueueManualImportArgs(app, os.Args[1:], wd)
 
 	mygo.App.OnQuit(func() {
 		app.flushPendingPDFPageSave()
@@ -94,8 +142,14 @@ func main() {
 		mygo.Native(androidopen.PluginID).On("installState", app.onAndroidInstallState)
 		mygo.Native(androidopen.PluginID).On("surfaceResumed", app.onAndroidSurfaceResumed)
 	}
+	mygo.App.SetOpenFileExtensions("marginpkg", "marginnotes", "pdf")
+	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
+		enqueueManualImportArgs(app, args, workingDir)
+		app.focusWindow()
+	})
 	mygo.App.OnOpenFile(func(path string) {
 		app.enqueueImport(path)
+		app.focusWindow()
 	})
 	mygo.App.OnSaveState(app.marshalSessionState)
 	mygo.App.WhenReady(func() {

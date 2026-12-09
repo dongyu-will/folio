@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -9,6 +10,13 @@ import (
 	"github.com/dongyu-will/folio/internal/notebook"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
+)
+
+const (
+	previewZoomMin       = float32(1)
+	previewZoomMax       = float32(4)
+	previewZoomDoubleTap = float32(2)
 )
 
 func (a *workspace) view() {
@@ -1701,48 +1709,141 @@ func (a *workspace) stepPreviewImage(delta int) {
 	a.notify()
 }
 
-func (a *workspace) imageView(p palette, width, height float32) {
-	if a.previewZoom <= 0 {
-		a.previewZoom = 1
+func previewImageMetrics(bitmap *ui.Bitmap, width, height float32) (fitW, fitH, maxZoom float32) {
+	if bitmap == nil {
+		return max(24, min(width-56, 300)), max(24, min(height-109, 200)), previewZoomMax
 	}
+	w, h := bitmap.Size()
+	availW := max(1, width-56)
+	availH := max(1, height-53-56)
+	fitScale := min(float32(1), min(availW/max(1, float32(w)), availH/max(1, float32(h))))
+	fitW = max(24, float32(w)*fitScale)
+	fitH = max(24, float32(h)*fitScale)
+	// Allow tall/wide images shrunk below 1:1 to fit viewport to still zoom at least to 1:1 pixels.
+	maxZoom = clamp(max(previewZoomMax, float32(1)/max(0.01, fitScale)), previewZoomMax, 16)
+	return fitW, fitH, maxZoom
+}
+
+func clampPreviewZoom(z mobile.Zoom, bitmap *ui.Bitmap, width, height, maxZoom float32) mobile.Zoom {
+	sc := z.Scale
+	if sc < previewZoomMin {
+		sc = previewZoomMin
+	}
+	sc = clamp(sc, previewZoomMin, maxZoom)
+	if bitmap == nil {
+		return mobile.Zoom{Scale: sc}
+	}
+	fitW, fitH, _ := previewImageMetrics(bitmap, width, height)
+	const framePad = float32(30) // 14*2 padding + 1*2 border on img-card-frame
+	vpW := max(1, width)
+	vpH := max(1, height-53)
+	scaledW := (fitW + framePad) * sc
+	scaledH := (fitH + framePad) * sc
+	limitX := max(float32(0), (scaledW-vpW)/2)
+	limitY := max(float32(0), (scaledH-vpH)/2)
+	return mobile.Zoom{
+		Scale:    sc,
+		X:        clamp(z.X, -limitX, limitX),
+		Y:        clamp(z.Y, -limitY, limitY),
+		Rotation: z.Rotation,
+	}
+}
+
+func (a *workspace) imageView(p palette, width, height float32) {
+	a.previewZoom = clamp(a.previewZoom, previewZoomMin, 16)
 	btnSz := float32(30)
 	if a.touchUI() {
 		btnSz = 36
 	}
 	closePreview := func() {
 		a.preview = ""
-		a.previewZoom = 1
+		a.previewZoom = previewZoomMin
 		a.previewDir = 0
 		a.notify()
 	}
 
-	zoomAnim := ui.NewAnimated(a.previewZoom, animControl)
-	jumpZoom := ui.NewSignal(false)
+	type previewBitmapKey struct {
+		ref    string
+		bitmap *ui.Bitmap
+		ready  bool
+	}
+	bmpKey := ui.NewMemo(func() previewBitmapKey {
+		a.trackUI()
+		bitmap, ready := a.originalMedia(a.preview)
+		return previewBitmapKey{ref: a.preview, bitmap: bitmap, ready: ready}
+	})
+	maxZoomMemo := ui.NewMemo(func() float32 {
+		bk := bmpKey.Get()
+		_, _, maxZ := previewImageMetrics(bk.bitmap, width, height)
+		return maxZ
+	})
+
+	zoomSig := ui.NewSignal(mobile.Zoom{Scale: min(a.previewZoom, previewZoomMax)})
 	lastPreview := ui.NewSignal("")
-	lastZoom := ui.NewSignal(a.previewZoom)
 	zoomDown := ui.NewSignal(false)
+	var stageEl ui.Element
+
+	zoomScaleOf := func(z mobile.Zoom) float32 {
+		if z.Scale < previewZoomMin {
+			return previewZoomMin
+		}
+		return z.Scale
+	}
+	setZoomScale := func(next float32, anchor ui.Point, hasAnchor bool) {
+		bk := bmpKey.Peek()
+		maxZ := maxZoomMemo.Peek()
+		next = clamp(next, previewZoomMin, maxZ)
+		cur := zoomSig.Peek()
+		curScale := zoomScaleOf(cur)
+		nextZoom := mobile.Zoom{Scale: next}
+		if next > previewZoomMin {
+			k := next / curScale
+			b := stageEl.Bounds()
+			if hasAnchor && b.W > 0 && b.H > 0 {
+				cx, cy := anchor.X-b.W/2, anchor.Y-b.H/2
+				nextZoom.X = cx - (cx-cur.X)*k
+				nextZoom.Y = cy - (cy-cur.Y)*k
+			} else {
+				nextZoom.X = cur.X * k
+				nextZoom.Y = cur.Y * k
+			}
+		}
+		nextZoom = clampPreviewZoom(nextZoom, bk.bitmap, width, height, maxZ)
+		zoomSig.Set(nextZoom)
+		a.previewZoom = nextZoom.Scale
+	}
 
 	ui.Watch(func() string {
 		a.trackUI()
 		return a.preview
-	}, func(cur, _ string) {
+	}, func(cur, prev string) {
 		if cur != "" && cur != lastPreview.Peek() {
 			lastPreview.Set(cur)
-			jumpZoom.Set(false)
-			zoomAnim.Jump(a.previewZoom)
+			if prev != "" {
+				zoomSig.Set(mobile.Zoom{Scale: previewZoomMin})
+			}
 		}
+	})
+	ui.Watch(zoomSig.Get, func(cur, prev mobile.Zoom) {
+		bk := ui.Untrack(bmpKey.Get)
+		maxZ := ui.Untrack(maxZoomMemo.Get)
+		clamped := clampPreviewZoom(cur, bk.bitmap, width, height, maxZ)
+		if math.Abs(float64(clamped.Scale-cur.Scale)) > 0.001 ||
+			math.Abs(float64(clamped.X-cur.X)) > 0.001 ||
+			math.Abs(float64(clamped.Y-cur.Y)) > 0.001 {
+			zoomSig.Set(clamped)
+		}
+		if prev.Scale > 0 {
+			zoomDown.Set(clamped.Scale < prev.Scale)
+		}
+		a.previewZoom = clamped.Scale
 	})
 	ui.Watch(func() float32 {
 		a.trackUI()
-		return a.previewZoom
+		return clamp(a.previewZoom, previewZoomMin, ui.Untrack(maxZoomMemo.Get))
 	}, func(z, _ float32) {
-		zoomDown.Set(z < lastZoom.Peek())
-		lastZoom.Set(z)
-		if jumpZoom.Peek() {
-			jumpZoom.Set(false)
-			zoomAnim.Jump(z)
-		} else {
-			zoomAnim.Set(z)
+		if math.Abs(float64(zoomScaleOf(zoomSig.Peek())-z)) > 0.001 {
+			setZoomScale(z, ui.Point{}, false)
 		}
 	})
 
@@ -1751,6 +1852,24 @@ func (a *workspace) imageView(p palette, width, height float32) {
 		trScrim,
 	).Label("关闭图片预览").OnClick(closePreview)
 
+	type previewNavKey struct {
+		imgs    []string
+		current string
+		dir     int8
+	}
+	navKey := ui.NewMemoFunc(func() previewNavKey {
+		a.trackUI()
+		return previewNavKey{imgs: a.previewImagesList(), current: a.preview, dir: a.previewDir}
+	}, func(x, y previewNavKey) bool {
+		return x.current == y.current && x.dir == y.dir && slices.Equal(x.imgs, y.imgs)
+	})
+	zoomAtMin := ui.NewMemo(func() bool {
+		return zoomScaleOf(zoomSig.Get()) <= previewZoomMin+0.001
+	})
+	zoomAtMax := ui.NewMemo(func() bool {
+		return zoomScaleOf(zoomSig.Get()) >= maxZoomMemo.Get()-0.001
+	})
+
 	ui.Column().Key("img-toolbar").Style(
 		s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.ZIndex(2),
 		trScrim,
@@ -1758,21 +1877,18 @@ func (a *workspace) imageView(p palette, width, height float32) {
 		ui.Row().Style(s.Height(52), s.Width(s.Fill), s.Padding(0, 16, 0, 16), s.Gap(8), s.Align(s.Center), s.Background(p.surface)).Children(func() {
 			pillButton(p, "返回", icArrowLeft, true, false, closePreview)
 			ui.Dynamic(func() {
-				a.trackUI()
-				imgs := a.previewImagesList()
-				if len(imgs) > 1 {
-					imgIdx := max(0, slices.Index(imgs, a.preview))
+				nk := navKey.Get()
+				if len(nk.imgs) > 1 {
+					imgIdx := max(0, slices.Index(nk.imgs, nk.current))
 					designToolbarButton(p, icChevronLeft, "上一张", btnSz, false, false, func() { a.stepPreviewImage(-1) })
-					ui.Textf("%d / %d", imgIdx+1, len(imgs)).Style(s.FontSize(12.5), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).ContentTransition(ctNumeric(a.previewDir < 0))
+					ui.Textf("%d / %d", imgIdx+1, len(nk.imgs)).Style(s.FontSize(12.5), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).ContentTransition(ctNumeric(nk.dir < 0))
 					designToolbarButton(p, icChevronRight, "下一张", btnSz, false, false, func() { a.stepPreviewImage(1) })
 				}
 			})
 			ui.Box().Style(s.Grow(1), s.MinWidth(0))
-			ui.Dynamic(func() {
-				a.trackUI()
-				designToolbarButton(p, icMinus, "缩小图片", btnSz, false, a.previewZoom <= 0.5, func() {
-					a.previewZoom = clamp(a.previewZoom/1.25, 0.5, 4)
-					a.notify()
+			ui.DynamicOn(zoomAtMin.Get, func(disabled bool) {
+				designToolbarButton(p, icMinus, "缩小图片", btnSz, false, disabled, func() {
+					setZoomScale(zoomScaleOf(zoomSig.Peek())/1.25, ui.Point{}, false)
 				})
 			})
 			ui.ButtonBase().Key("img-zoom-reset").Style(
@@ -1780,21 +1896,17 @@ func (a *workspace) imageView(p palette, width, height float32) {
 				s.Hover(s.Background(p.hover)),
 				s.Pressed(s.Background(p.pressed)),
 				pressPoseAttr(false),
-			).Label("重置图片缩放").Tooltip("重置为适应尺寸").OnClick(func() {
-				a.previewZoom = 1
-				a.notify()
+			).Label("重置图片缩放").Tooltip("重置为适应尺寸（双指缩放 / 双击放大 / 拖动平移）").OnClick(func() {
+				setZoomScale(previewZoomMin, ui.Point{}, false)
 			}).Children(func() {
 				ui.Text(func() string {
-					a.trackUI()
-					return fmt.Sprintf("%d%%", int(a.previewZoom*100+.5))
+					return fmt.Sprintf("%d%%", int(zoomScaleOf(zoomSig.Get())*100+.5))
 				}).Style(s.FontSize(12), s.FontWeight(600), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).
 					ContentTransition(ctNumeric(zoomDown.Peek()))
 			})
-			ui.Dynamic(func() {
-				a.trackUI()
-				designToolbarButton(p, icPlus, "放大图片", btnSz, false, a.previewZoom >= 4, func() {
-					a.previewZoom = clamp(a.previewZoom*1.25, 0.5, 4)
-					a.notify()
+			ui.DynamicOn(zoomAtMax.Get, func(disabled bool) {
+				designToolbarButton(p, icPlus, "放大图片", btnSz, false, disabled, func() {
+					setZoomScale(zoomScaleOf(zoomSig.Peek())*1.25, ui.Point{}, false)
 				})
 			})
 		})
@@ -1808,26 +1920,14 @@ func (a *workspace) imageView(p palette, width, height float32) {
 				if ev.DY > 0 {
 					factor = 1 / 1.12
 				}
-				jumpZoom.Set(true)
-				a.previewZoom = clamp(a.previewZoom*factor, 0.5, 4)
-				a.notify()
+				setZoomScale(zoomScaleOf(zoomSig.Peek())*factor, ui.Point{X: ev.X, Y: ev.Y}, true)
 				return true
 			}
 			return false
 		})
+	stageEl = area
 
 	paperBg := p.previewPaper
-
-	type previewBitmapKey struct {
-		ref    string
-		bitmap *ui.Bitmap
-		ready  bool
-	}
-	bmpKey := ui.NewMemo(func() previewBitmapKey {
-		a.trackUI()
-		bitmap, ready := a.originalMedia(a.preview)
-		return previewBitmapKey{ref: a.preview, bitmap: bitmap, ready: ready}
-	})
 
 	area.Children(func() {
 		ui.Dynamic(func() {
@@ -1845,25 +1945,24 @@ func (a *workspace) imageView(p palette, width, height float32) {
 				})
 				return
 			}
-			w, h := bk.bitmap.Size()
-			baseSize := max(1, min(width-56, float32(w)))
-			calcDims := func() (float32, float32) {
-				sz := max(24, baseSize*zoomAnim.Get())
-				return sz, sz * float32(h) / max(1, float32(w))
-			}
+			fitW, fitH, maxZ := previewImageMetrics(bk.bitmap, width, height)
 			dir := float32(a.previewDir)
-			ui.ScrollView().Key("img-scroll").Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center)).Children(func() {
-				ui.Box().Key("img-scroll-center").Style(s.Width(s.Fill), s.MinHeight(max(200, height-53)), s.Align(s.Center), s.Justify(s.Center), s.Padding(24)).Children(func() {
-					ui.ButtonBase().Key("img-card-frame").Style(
-						s.MinHeight(min(120, height-96)), s.Padding(14), s.Radius(12), s.Background(paperBg),
+			mobile.Zoomable(zoomSig, mobile.ZoomOptions{
+				Min:       previewZoomMin,
+				Max:       maxZ,
+				DoubleTap: previewZoomDoubleTap,
+			}, func() {
+				ui.Box().Key("img-zoom-center").Style(
+					s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Padding(24),
+				).Children(func() {
+					ui.Box().Key("img-card-frame").Style(
+						s.Padding(14), s.Radius(12), s.Background(paperBg),
 						s.BorderWidth(1), s.BorderColor(p.rule),
 						s.Shadow(s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -8, Color: p.shadow}),
 						trModalCard,
-					).Label("笔记原图").OnClick(func() {}).Children(func() {
+					).Children(func() {
 						ui.Box().Key("img-slide-stage").Style(
-							s.Width(func() s.Length { iw, _ := calcDims(); return s.Px(iw) }),
-							s.Height(func() s.Length { _, ih := calcDims(); return s.Px(ih) }),
-							s.Overflow(s.Clip),
+							s.Width(s.Px(fitW)), s.Height(s.Px(fitH)), s.Overflow(s.Clip),
 						).ChildExit(childExitSlide(dir)...).Children(func() {
 							ui.Box().Key("img-slide-"+bk.ref).Style(
 								s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill),
@@ -1874,7 +1973,7 @@ func (a *workspace) imageView(p palette, width, height float32) {
 						})
 					})
 				})
-			})
+			}).Key("img-zoomable").Style(s.Width(s.Fill), s.Height(s.Fill))
 		})
 	})
 }

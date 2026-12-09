@@ -4548,3 +4548,126 @@ func TestTouchZoomHitTargetsAndMinimapInvalidation(t *testing.T) {
 		t.Fatalf("minimap static effects: %v", se)
 	}
 }
+
+func TestImageLightboxZoomable(t *testing.T) {
+	storeDir := t.TempDir()
+	store := notebook.NewStore(storeDir)
+	encodePNG := func(w, h int, col color.RGBA) []byte {
+		im := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(im, im.Bounds(), image.NewUniform(col), image.Point{}, draw.Src)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, im); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	mediaDir := filepath.Join(storeDir, "media")
+	_ = os.MkdirAll(mediaDir, 0700)
+	img1Ref := strings.Repeat("a", 64) + ".png"
+	img2Ref := strings.Repeat("b", 64) + ".png"
+	_ = os.WriteFile(filepath.Join(mediaDir, img1Ref), encodePNG(100, 80, color.RGBA{220, 40, 40, 255}), 0600)
+	_ = os.WriteFile(filepath.Join(mediaDir, img2Ref), encodePNG(600, 6000, color.RGBA{40, 120, 220, 255}), 0600)
+
+	book := notebook.Book{
+		ID:    "zoom-book",
+		Title: "灯箱缩放",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{
+				ID:     "n1",
+				Title:  "附图笔记",
+				Clip:   img1Ref,
+				Blocks: []notebook.ContentBlock{{Image: img2Ref}},
+			},
+		},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.openNote("n1")
+	app.preview = img1Ref
+
+	tester := ui.NewTester(app.view, 1000, 700)
+	tester.Frame()
+	if !tester.HasText("1 / 2") || !tester.HasText("100%") {
+		t.Fatalf("expected lightbox open with 1 / 2 and 100%%, texts=%v", tester.Texts())
+	}
+
+	// Pinch zoom in to 200%, then clamp at 400%, and verify pan of a 100x80 image cannot push it offscreen.
+	center := ui.Point{X: 500, Y: 380}
+	tester.Pinch(center, 2)
+	tester.Frame()
+	if math.Abs(float64(app.previewZoom-2)) > 0.05 || !tester.HasText("200%") {
+		t.Fatalf("expected pinch 2x -> 200%%, zoom=%g texts=%v", app.previewZoom, tester.Texts())
+	}
+	// Dragging across the viewport while scaled 2x (card ~260x220 < 1000x647) keeps the image centered in view.
+	tester.Drag(center, ui.Point{X: 50, Y: 50})
+	tester.Frame()
+	if imgBox, ok := tester.Find("笔记原图"); !ok || imgBox.X < 100 || imgBox.X+imgBox.W > 900 {
+		t.Fatalf("expected small scaled image pan to remain centered inside viewport, ok=%v bounds=%+v", ok, imgBox)
+	}
+	tester.Pinch(center, 10)
+	tester.Frame()
+	if math.Abs(float64(app.previewZoom-previewZoomMax)) > 0.05 || !tester.HasText("400%") {
+		t.Fatalf("expected pinch clamp at 400%%, zoom=%g texts=%v", app.previewZoom, tester.Texts())
+	}
+
+	// Reset button returns to 100%.
+	if err := tester.Click("重置图片缩放"); err != nil {
+		t.Fatalf("click 重置图片缩放: %v", err)
+	}
+	tester.Frame()
+	if math.Abs(float64(app.previewZoom-1)) > 0.01 || !tester.HasText("100%") {
+		t.Fatalf("expected reset to 100%%, zoom=%g texts=%v", app.previewZoom, tester.Texts())
+	}
+
+	// Toolbar + / - clamp cleanly within [1, 4].
+	if err := tester.Click("放大图片"); err != nil {
+		t.Fatalf("click 放大图片: %v", err)
+	}
+	tester.Frame()
+	if app.previewZoom <= 1.0 {
+		t.Fatalf("expected zoom > 1 after +, got %g", app.previewZoom)
+	}
+	if err := tester.Click("缩小图片"); err != nil {
+		t.Fatalf("click 缩小图片: %v", err)
+	}
+	tester.Frame()
+	if math.Abs(float64(app.previewZoom-1)) > 0.01 {
+		t.Fatalf("expected zoom back to 1 after -, got %g", app.previewZoom)
+	}
+	// Disabled "-" click at min keeps previewZoom == 1.
+	_ = tester.Click("缩小图片")
+	tester.Frame()
+	if app.previewZoom < previewZoomMin {
+		t.Fatalf("expected zoom >= %g, got %g", previewZoomMin, app.previewZoom)
+	}
+
+	// Zoom in again and step to next image -> resets zoom to 1.
+	if err := tester.Click("放大图片"); err != nil {
+		t.Fatalf("click 放大图片 before next: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("下一张"); err != nil {
+		t.Fatalf("click 下一张: %v", err)
+	}
+	tester.Frame()
+	if app.preview != img2Ref || math.Abs(float64(app.previewZoom-1)) > 0.01 || !tester.HasText("2 / 2") {
+		t.Fatalf("expected %s at 100%%, preview=%q zoom=%g texts=%v", img2Ref, app.preview, app.previewZoom, tester.Texts())
+	}
+	// Tall screenshot (600x6000) fits viewport initially, yet can zoom beyond 4x up to >= 1:1 native pixels.
+	tester.Pinch(center, 8)
+	tester.Frame()
+	if app.previewZoom <= previewZoomMax {
+		t.Fatalf("expected tall screenshot max zoom > %g, got %g", previewZoomMax, app.previewZoom)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("lightbox untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("lightbox owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("lightbox static effects: %v", se)
+	}
+}

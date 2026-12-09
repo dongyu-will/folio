@@ -1,7 +1,11 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -142,5 +146,85 @@ func TestBlocksCoverBodyAndSanitizeExportName(t *testing.T) {
 	}
 	if got := sanitizeExportName("   "); got != "Folio" {
 		t.Fatalf("expected fallback name Folio, got %q", got)
+	}
+}
+
+func TestResolveImportArgsAndEnqueueDedup(t *testing.T) {
+	wd := filepath.Join(t.TempDir(), "work")
+	pdfAbs := filepath.Join(wd, "sub", "lecture notes.pdf")
+	pdfSlash := filepath.ToSlash(pdfAbs)
+	if !strings.HasPrefix(pdfSlash, "/") {
+		pdfSlash = "/" + pdfSlash
+	}
+	pdfFileURL := "file://" + strings.ReplaceAll(pdfSlash, " ", "%20")
+
+	args := []string{
+		"",
+		"   ",
+		"-psn_0_1234",
+		"--verbose",
+		"./notes/deck.marginpkg",
+		pdfFileURL,
+	}
+	want := []string{
+		filepath.Clean(filepath.Join(wd, "notes", "deck.marginpkg")),
+		filepath.Clean(pdfAbs),
+	}
+	if runtime.GOOS == "windows" {
+		args = append(args, "file://server/share/remote.pdf")
+		want = append(want, `\\server\share\remote.pdf`)
+	}
+	got := resolveImportArgs(args, wd)
+	if !slices.Equal(got, want) {
+		t.Fatalf("resolveImportArgs mismatch:\n got=%v\nwant=%v", got, want)
+	}
+
+	// Regular registered files go through mygo.App.OnOpenFile; directories and
+	// unregistered paths still go through enqueueManualImportArgs without duplication.
+	bundleDir := filepath.Join(wd, "unpacked.marginpkg")
+	regularPDF := filepath.Join(wd, "handled.pdf")
+	_ = os.MkdirAll(bundleDir, 0o700)
+	_ = os.WriteFile(regularPDF, []byte("%PDF-1.4\n"), 0o600)
+	app := &workspace{}
+	enqueueManualImportArgs(app, []string{bundleDir, regularPDF}, wd)
+	if len(app.importPaths) != 1 || app.importPaths[0].path != filepath.Clean(bundleDir) {
+		t.Fatalf("expected only bundle directory in manual queue, got %+v", app.importPaths)
+	}
+	_, _ = app.popImportPath()
+
+	// Exact trailing spaces must be preserved for filesystem open while Clean dedup still works.
+	trailingSpacePath := filepath.Join(wd, "notes", "deck.pdf ")
+	app.enqueueImport(trailingSpacePath)
+	app.enqueueImport(filepath.Join(wd, "notes", ".", "deck.pdf "))
+	if len(app.importPaths) != 1 || app.importPaths[0].path != trailingSpacePath {
+		t.Fatalf("expected raw path %q preserved once, got %+v", trailingSpacePath, app.importPaths)
+	}
+
+	dupPath := filepath.Join(wd, "notes", "deck.marginpkg")
+	uncleanPath := filepath.Join(wd, "notes", ".", "deck.marginpkg")
+	app.enqueueImport(dupPath)
+	app.enqueueImport(uncleanPath)
+	if len(app.importPaths) != 2 {
+		t.Fatalf("expected queued path deduplication to keep 2 distinct items, got %d (%v)", len(app.importPaths), app.importPaths)
+	}
+	_, _ = app.popImportPath() // drain trailingSpacePath
+
+	item, ok := app.takeNextImport()
+	if !ok || item.path != dupPath {
+		t.Fatalf("expected takeNextImport to return %q, got %+v (ok=%v)", dupPath, item, ok)
+	}
+	// While in-flight, duplicate path must be skipped.
+	app.enqueueImport(uncleanPath)
+	if len(app.importPaths) != 0 {
+		t.Fatalf("expected in-flight path %q to be deduplicated, got queued=%v", app.importingPath, app.importPaths)
+	}
+
+	// Clearing importingPath allows re-enqueueing later.
+	app.importMu.Lock()
+	app.importingPath = ""
+	app.importMu.Unlock()
+	app.enqueueImport(dupPath)
+	if len(app.importPaths) != 1 {
+		t.Fatalf("expected re-enqueue after completion to succeed, got %d items", len(app.importPaths))
 	}
 }
