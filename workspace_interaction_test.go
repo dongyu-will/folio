@@ -174,7 +174,7 @@ func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
 	if app.pdf.page != index || app.pdfHighlightNoteID != excerptNote.ID {
 		t.Fatalf("backlink did not restore source page and highlight note: page=%d hl=%q want=%q", app.pdf.page, app.pdfHighlightNoteID, excerptNote.ID)
 	}
-	grip, ok := tester.Find("拖动调整分屏宽度")
+	grip, ok := tester.Find("Divider")
 	if !ok {
 		t.Fatal("split grip missing")
 	}
@@ -1239,7 +1239,7 @@ func TestAndroidTabletPortraitSplitAndTouchTargets(t *testing.T) {
 		t.Fatalf("expected transient sidebar hide on narrow portrait split without persisting SidebarCollapsed: hidden=%v persisted=%v",
 			app.sidebarHiddenForSplit, app.settings.SidebarCollapsed)
 	}
-	vGrip, ok := tester.Find("拖动调整分屏高度")
+	vGrip, ok := tester.Find("Divider")
 	if !ok {
 		t.Fatal("expected portrait tablet split mode to render vertical split grip 拖动调整分屏高度")
 	}
@@ -1306,7 +1306,7 @@ func TestAndroidTabletPortraitSplitAndTouchTargets(t *testing.T) {
 	app.page = browse
 	app.mode = splitMode
 	land.Frame()
-	hGrip, ok := land.Find("拖动调整分屏宽度")
+	hGrip, ok := land.Find("Divider")
 	if !ok || hGrip.W < 14 {
 		t.Fatalf("expected landscape tablet horizontal split grip >= 14dp, got ok=%v rect=%+v", ok, hGrip)
 	}
@@ -4880,5 +4880,188 @@ func TestNotePopoverContextMenus(t *testing.T) {
 	}
 	if se := dagTester.StaticEffects(); len(se) > 0 {
 		t.Fatalf("dag context menu static effects: %v", se)
+	}
+}
+
+func TestSplitDoubleClickResetKeyboardAndListNav(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "split-list-book",
+		Title: "原生组件联动测试",
+		Roots: []string{"g1", "g2"},
+		Notes: []notebook.Note{
+			{ID: "g1", Title: "分组甲", Body: "第一部分", Children: []string{"c1"}},
+			{ID: "c1", Title: "子项一", Body: "详细推导"},
+			{ID: "g2", Title: "分组乙", Body: "第二部分"},
+		},
+		Documents: []notebook.Document{{ID: "doc1", Title: "教材"}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.expanded = map[string]bool{"g1": true}
+	pageImg := image.NewRGBA(image.Rect(0, 0, 450, 600))
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {light: bmp, night: bmp, count: 2},
+	}
+	app.setMode(splitMode)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. ui.SplitPercent: drag -> debounced persistence -> keyboard resize -> double-click reset.
+	grip, ok := tester.Find("Divider")
+	if !ok {
+		t.Fatal("expected Divider in split mode")
+	}
+	initRatio := app.splitRatio
+	gx, gy := grip.X+grip.W/2, grip.Y+grip.H/2
+	tester.Drag(ui.Point{X: gx, Y: gy}, ui.Point{X: gx + 90, Y: gy})
+	tester.Frame()
+	if app.splitRatio <= initRatio+0.04 {
+		t.Fatalf("expected splitRatio to grow after drag: before=%g after=%g", initRatio, app.splitRatio)
+	}
+	if !app.splitDragging {
+		t.Fatal("expected splitDragging=true before debounce settles")
+	}
+	tester.Advance(250 * time.Millisecond)
+	tester.Frame()
+	if app.splitDragging {
+		t.Fatal("expected splitDragging=false after debounce")
+	}
+	if math.Abs(float64(app.settings.SplitRatioH-app.splitRatio)) > 0.002 {
+		t.Fatalf("expected persisted SplitRatioH=%g, got %g", app.splitRatio, app.settings.SplitRatioH)
+	}
+
+	if err := tester.Focus("Divider"); err != nil {
+		t.Fatalf("focus split Divider: %v", err)
+	}
+	ratioBeforeKey := app.splitRatio
+	tester.Key(0, ui.KeyRight)
+	tester.Frame()
+	if app.splitRatio <= ratioBeforeKey {
+		t.Fatalf("expected KeyRight on Divider to grow splitRatio: before=%g after=%g", ratioBeforeKey, app.splitRatio)
+	}
+	tester.Advance(250 * time.Millisecond)
+	tester.Frame()
+
+	gripNow, ok := tester.Find("Divider")
+	if !ok {
+		t.Fatal("expected Divider before double-click reset")
+	}
+	tester.ClickCount(gripNow.Center(), 2)
+	tester.Frame()
+	tester.Advance(250 * time.Millisecond)
+	tester.Frame()
+	if math.Abs(float64(app.splitRatio-0.425)) > 0.005 {
+		t.Fatalf("expected double-click on Divider to reset ratio to 0.425, got %g", app.splitRatio)
+	}
+
+	// 2. ui.CollapsibleBase in Settings toggles via keyboard Space when focused.
+	app.openPreferences()
+	tester.Frame()
+	if tester.HasText("缩放画布 / PDF") {
+		t.Fatal("expected shortcut collapsible details closed initially")
+	}
+	if err := tester.Focus("展开或折叠快捷键设置"); err != nil {
+		t.Fatalf("focus shortcuts toggle: %v", err)
+	}
+	tester.Key(0, ui.KeySpace)
+	tester.Frame()
+	if !tester.HasText("缩放画布 / PDF") {
+		t.Fatalf("expected Space on CollapsibleBase trigger to expand shortcut details; texts=%v", tester.Texts())
+	}
+	app.preferencesOpen = false
+	app.notify()
+	tester.Frame()
+
+	// 3. Sidebar & Outline ui.List keyboard navigation + Enter OnActivate.
+	if err := tester.Focus("侧边栏分组列表"); err != nil {
+		t.Fatalf("focus sidebar list: %v", err)
+	}
+	tester.Key(0, ui.KeyDown)
+	tester.Frame()
+	if app.scope != "g1" {
+		t.Fatalf("expected KeyDown on sidebar list to select scope g1, got %q", app.scope)
+	}
+	app.selectScope("")
+	tester.Frame()
+
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.setNote("g1")
+	app.notifyAll()
+	tester.Frame()
+	if err := tester.Focus("大纲笔记列表"); err != nil {
+		t.Fatalf("focus outline list: %v", err)
+	}
+	tester.Key(0, ui.KeyDown)
+	tester.Frame()
+	if app.selected != "c1" {
+		t.Fatalf("expected KeyDown on outline list to move selection to c1, got %q", app.selected)
+	}
+	tester.Key(0, ui.KeyEnter)
+	tester.Frame()
+	if app.page != detail || app.selected != "c1" {
+		t.Fatalf("expected KeyEnter on outline list to open detail for c1, page=%v sel=%q", app.page, app.selected)
+	}
+
+	// 4. Switching away from splitMode within <220ms still flushes SplitRatioH, and wide SplitLimits clamp at 20%.
+	app.page = browse
+	app.setMode(splitMode)
+	app.notify()
+	tester.Frame()
+	gripQuick, ok := tester.Find("Divider")
+	if !ok {
+		t.Fatal("expected Divider before quick mode switch")
+	}
+	tester.Drag(gripQuick.Center(), ui.Point{X: 50, Y: gripQuick.Y}) // push far left toward 20% bound in >1000dp pane
+	tester.Frame()
+	draggedRatio := app.splitRatio
+	if draggedRatio < 0.199 || draggedRatio > 0.25 {
+		t.Fatalf("expected wide SplitLimits clamp around 0.20, got %g", draggedRatio)
+	}
+	app.setMode(pdfMode)
+	tester.Frame()
+	if math.Abs(float64(app.settings.SplitRatioH-draggedRatio)) > 0.002 {
+		t.Fatalf("expected quick mode switch within debounce to flush SplitRatioH=%g, got %g", draggedRatio, app.settings.SplitRatioH)
+	}
+
+	// 5. Narrow standalone libraryScreen (<700dp): arrow keys highlight only until Enter confirms navigation.
+	narrowApp := &workspace{store: store}
+	narrowApp.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	narrowApp.page = libraryScreen
+	narrowTester := ui.NewTester(narrowApp.view, 500, 800)
+	narrowTester.Frame()
+	if err := narrowTester.Focus("侧边栏分组列表"); err != nil {
+		t.Fatalf("focus narrow sidebar list: %v", err)
+	}
+	narrowTester.Key(0, ui.KeyDown)
+	narrowTester.Frame()
+	if narrowApp.page != libraryScreen || narrowApp.scope != "" {
+		t.Fatalf("expected arrow key in narrow libraryScreen not to navigate immediately, page=%v scope=%q", narrowApp.page, narrowApp.scope)
+	}
+	narrowTester.Key(0, ui.KeyEnter)
+	narrowTester.Frame()
+	if narrowApp.page != browse || narrowApp.scope != "g1" {
+		t.Fatalf("expected Enter in narrow libraryScreen to enter g1 browse, page=%v scope=%q", narrowApp.page, narrowApp.scope)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("split/collapsible/list untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("split/collapsible/list owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("split/collapsible/list static effects: %v", se)
+	}
+	if u := narrowTester.Untracked(); len(u) > 0 {
+		t.Fatalf("narrow list untracked reads: %v", u)
+	}
+	if ow := narrowTester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("narrow list owned writes: %v", ow)
+	}
+	if se := narrowTester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("narrow list static effects: %v", se)
 	}
 }

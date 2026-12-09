@@ -256,14 +256,36 @@ func (a *workspace) outlineView(p palette, width, height float32) {
 				})
 			})
 		}, func() {
+			outlineSelSig := ui.NewSignal("")
+			ui.Watch(selectedMemo.Get, func(id, _ string) {
+				if outlineSelSig.Peek() != id {
+					outlineSelSig.Set(id)
+				}
+			})
+			ui.Watch(outlineSelSig.Get, func(id, prev string) {
+				if id == "" || prev == "" || a.editing() || id == a.selected {
+					return
+				}
+				a.setNoteAt(id, nil, false)
+				a.notify()
+			})
 			list := ui.List(itemsMemo, func(it outlineRowItem) string { return it.id }, func(it outlineRowItem, _ ui.ListRow) {
 				a.outlineCard(p, outlineItem{id: it.id, depth: it.depth}, streamW, it.animate, isSelected)
 			}).
 				EstimatedRowHeight(110).
 				Overscan(4).
 				RowStyle(s.Of(s.Align(s.Center), s.Padding(0, padX, 10, padX))).
+				Select(outlineSelSig).
+				MenuKeepsSelection().
+				SelectionColor(s.RGBA(0, 0, 0, 0)).
+				SelectionTextColor(p.ink).
+				OnActivate(func(it outlineRowItem) {
+					if !a.editing() {
+						a.openNote(it.id)
+					}
+				}).
 				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
-			list.Key("outline-list").TrackScroll(a.outlineScroll)
+			list.Key("outline-list").Label("大纲笔记列表").TrackScroll(a.outlineScroll)
 			ui.Watch(func() uint64 {
 				a.trackUI()
 				return a.outlineFocusRev
@@ -377,7 +399,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 					ui.Box().Style(s.Width(7), s.Height(7), s.Radius(99), s.Background(ct.accent), s.Margin(0, 2, 0, 4), s.NoShrink(true))
 				}
 
-				ui.ButtonBase().Key("open-"+item.id).Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Label(title).
+				ui.ButtonBase().Key("open-"+item.id).Group().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Label(title).
 					Disabled(a.editing()).FocusRingColor(p.accent).
 					OnClick(func() {
 						a.openNote(item.id)
@@ -393,7 +415,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 					if rawTitle == "" && len(imgs) > 0 {
 						displayTitle = "手写 / 附图笔记"
 					}
-					ui.Text(displayTitle).Style(s.FontSize(14.5), s.FontWeight(650), s.LetterSpacing(-0.15), s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+					ui.Text(displayTitle).Style(s.FontSize(14.5), s.FontWeight(650), s.LetterSpacing(-0.15), s.TextColor(titleColor), s.GroupHover(s.TextColor(p.accent)), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
 				})
 				if n.Page != nil && *n.Page > 0 {
 					pageLabel := fmt.Sprintf("第 %d 页", *n.Page)

@@ -101,44 +101,44 @@ type workspace struct {
 	outlineScroll  *ui.ScrollState
 	settingsScroll *ui.ScrollState
 
-	uiCtx                                              *ui.Context
-	rev                                                *ui.Signal[uint64]
-	canvasRev                                          *ui.Signal[uint64]
-	pdfRev                                             *ui.Signal[uint64]
-	inkRev                                             *ui.Signal[uint64]
-	sigBookChoice                                      *ui.Signal[string]
-	sigQuery                                           *ui.Signal[string]
-	sigFilterPopover                                   *ui.Signal[bool]
-	sigDraftTitle                                      *ui.Signal[string]
-	sigDraftBody                                       *ui.Signal[string]
-	sigDraftTagList                                    *ui.Signal[[]string]
-	sigDraftTagQuery                                   *ui.Signal[string]
-	sigPDFTOC                                          *ui.Signal[bool]
-	sigPDFJump                                         *ui.Signal[string]
-	sigPDFSearch                                       *ui.Signal[string]
-	sigWebDAVURL                                       *ui.Signal[string]
-	sigWebDAVUser                                      *ui.Signal[string]
-	sigWebDAVPass                                      *ui.Signal[string]
-	sigShortcuts                                       map[string]*ui.Signal[ui.KeyShortcut]
-	shortcutRev                                        uint64
-	expanded                                           map[string]bool
-	scale, panX, panY                                  float32
-	lastZoomX, lastZoomY                               float32
-	lastZoomAt                                         time.Time
-	recenter, focusSelected, canvasReady               bool
-	canvasPointer                                      canvasPointer
-	drawing                                            drawingState
-	drawingWrites                                      drawingWriter
-	pdf                                                pdfState
-	pdfDensity                                         float32
-	mode                                               workspaceMode
-	splitRatio, splitStart, splitPointerX, marginStart float32
-	splitDragging, marginDragging, minimapDragging     bool
-	canvasWidth, canvasHeight                          float32
-	lastViewW                                          float32
-	lastViewWide, lastViewSidebar                      bool
-	sidebarHiddenForSplit                              bool
-	forceTouchUI                                       bool
+	uiCtx                                          *ui.Context
+	rev                                            *ui.Signal[uint64]
+	canvasRev                                      *ui.Signal[uint64]
+	pdfRev                                         *ui.Signal[uint64]
+	inkRev                                         *ui.Signal[uint64]
+	sigBookChoice                                  *ui.Signal[string]
+	sigQuery                                       *ui.Signal[string]
+	sigFilterPopover                               *ui.Signal[bool]
+	sigDraftTitle                                  *ui.Signal[string]
+	sigDraftBody                                   *ui.Signal[string]
+	sigDraftTagList                                *ui.Signal[[]string]
+	sigDraftTagQuery                               *ui.Signal[string]
+	sigPDFTOC                                      *ui.Signal[bool]
+	sigPDFJump                                     *ui.Signal[string]
+	sigPDFSearch                                   *ui.Signal[string]
+	sigWebDAVURL                                   *ui.Signal[string]
+	sigWebDAVUser                                  *ui.Signal[string]
+	sigWebDAVPass                                  *ui.Signal[string]
+	sigShortcuts                                   map[string]*ui.Signal[ui.KeyShortcut]
+	shortcutRev                                    uint64
+	expanded                                       map[string]bool
+	scale, panX, panY                              float32
+	lastZoomX, lastZoomY                           float32
+	lastZoomAt                                     time.Time
+	recenter, focusSelected, canvasReady           bool
+	canvasPointer                                  canvasPointer
+	drawing                                        drawingState
+	drawingWrites                                  drawingWriter
+	pdf                                            pdfState
+	pdfDensity                                     float32
+	mode                                           workspaceMode
+	splitRatio, marginStart                        float32
+	splitDragging, marginDragging, minimapDragging bool
+	canvasWidth, canvasHeight                      float32
+	lastViewW                                      float32
+	lastViewWide, lastViewSidebar                  bool
+	sidebarHiddenForSplit                          bool
+	forceTouchUI                                   bool
 
 	pdfHighlightNoteID string
 	pdfTOCOpen         bool
@@ -210,6 +210,11 @@ type workspace struct {
 		bookID string
 		docID  string
 		page   int
+	}
+	pendingSplitSave struct {
+		valid    bool
+		vertical bool
+		ratio    float32
 	}
 }
 

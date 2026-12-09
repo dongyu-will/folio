@@ -956,7 +956,12 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 			}
 			return "kid-" + a.scope
 		})
+		sidebarSelSig := ui.NewSignal("")
 		isRowSelected := ui.NewSelector(activeRowMemo)
+		if !showBrandBar {
+			// Standalone narrow library screen keeps arrow keys purely visual until Enter activates.
+			isRowSelected = ui.NewSelector(sidebarSelSig)
+		}
 
 		ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
 			ui.Dynamic(func() {
@@ -978,6 +983,27 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 				})
 			})
 		}, func() {
+			ui.Watch(activeRowMemo.Get, func(k, _ string) {
+				if sidebarSelSig.Peek() != k {
+					sidebarSelSig.Set(k)
+				}
+			})
+			ui.Watch(sidebarSelSig.Get, func(k, prev string) {
+				if !showBrandBar || k == "" || prev == "" || a.editing() || k == ui.Untrack(activeRowMemo.Get) {
+					return
+				}
+				for _, it := range ui.Untrack(rowsMemo.Get) {
+					if it.key == k {
+						if it.isSearch {
+							a.setNote(it.targetID)
+							a.notify()
+						} else {
+							a.selectScope(it.targetID)
+						}
+						break
+					}
+				}
+			})
 			list := ui.List(rowsMemo, func(it sidebarRowItem) string { return it.key }, func(it sidebarRowItem, _ ui.ListRow) {
 				row := a.sidebarRow(p, it.key, it.label, it.subtitle, it.icon, it.count, func() bool {
 					return isRowSelected.Is(it.key)
@@ -1003,8 +1029,23 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 				EstimatedRowHeight(38).
 				Overscan(4).
 				RowStyle(s.Padding(0, 0, 2, 0)).
+				Select(sidebarSelSig).
+				MenuKeepsSelection().
+				SelectionColor(s.RGBA(0, 0, 0, 0)).
+				SelectionTextColor(p.ink).
+				OnActivate(func(it sidebarRowItem) {
+					if a.editing() {
+						return
+					}
+					if it.isSearch {
+						a.openNote(it.targetID)
+						a.notify()
+						return
+					}
+					a.selectScope(it.targetID)
+				}).
 				Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill))
-			list.Key("sidebar-scroll")
+			list.Key("sidebar-scroll").Label("侧边栏分组列表")
 		})
 		horizontalRule(p)
 		ui.ButtonBase().Style(
@@ -1071,7 +1112,7 @@ func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.
 		}
 		return s.FontWeight(s.Weight(500))
 	})
-	row := ui.ButtonBase().Key(key).Style(
+	row := ui.ButtonBase().Key(key).Group().Style(
 		s.Width(s.Fill), s.Align(s.Center), s.Radius(8),
 		layoutAttr,
 		s.BorderWidth(1),
@@ -1081,15 +1122,15 @@ func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.
 	row.Children(func() {
 		if subtitle != "" {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-				ui.Text(label).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(13), weightAttr, s.LetterSpacing(-0.1), s.TextColor(fg)).TooltipTruncated()
+				ui.Text(label).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(13), weightAttr, s.LetterSpacing(-0.1), s.TextColor(fg), s.GroupHover(s.TextColor(p.ink))).TooltipTruncated()
 				ui.Text(subtitle).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(11), s.TextColor(p.quiet))
 			})
 			return
 		}
 		if icon != nil {
-			ui.Icon(icon).Style(s.Width(14), s.Height(14), s.TextColor(icColor), s.NoShrink(true))
+			ui.Icon(icon).Style(s.Width(14), s.Height(14), s.TextColor(icColor), s.GroupHover(s.TextColor(p.ink)), s.NoShrink(true))
 		}
-		ui.Text(label).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(13), weightAttr, s.LetterSpacing(-0.1), s.TextColor(fg), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
+		ui.Text(label).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(13), weightAttr, s.LetterSpacing(-0.1), s.TextColor(fg), s.GroupHover(s.TextColor(p.ink)), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
 		if count != "" {
 			ui.Text(count).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true)).ContentTransition(ctNumeric(false))
 		}

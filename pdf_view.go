@@ -28,6 +28,11 @@ const (
 	splitMode
 )
 
+const (
+	defaultSplitPctH float32 = 42.5
+	defaultSplitPctV float32 = 48
+)
+
 type pdfState struct {
 	document       string
 	page           int
@@ -439,6 +444,27 @@ func (a *workspace) flushPendingPDFPageSave() {
 	}
 }
 
+func (a *workspace) flushPendingSplitSave() {
+	if !a.pendingSplitSave.valid {
+		return
+	}
+	pending := a.pendingSplitSave
+	a.pendingSplitSave.valid = false
+	next := a.settings
+	if pending.vertical {
+		if next.SplitRatioV == pending.ratio {
+			return
+		}
+		next.SplitRatioV = pending.ratio
+	} else {
+		if next.SplitRatioH == pending.ratio {
+			return
+		}
+		next.SplitRatioH = pending.ratio
+	}
+	a.saveSettings(next)
+}
+
 func (a *workspace) setPDFDocument(id string) {
 	a.flushPendingPDFPageSave()
 	if a.pdf.document != id {
@@ -471,6 +497,10 @@ func (a *workspace) setMode(mode workspaceMode) {
 		return
 	}
 	prev := a.mode
+	if prev == splitMode && mode != splitMode {
+		a.splitDragging = false
+		a.flushPendingSplitSave()
+	}
 	if mode == splitMode {
 		a.enterSplitMode()
 	} else {
@@ -519,65 +549,108 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 				vertical: a.mode == splitMode && verticalSplit,
 			}
 		})
-		splitSig := ui.NewSignal(a.splitRatio)
+		c := ui.Current()
+		stopSplitSave := func() {}
+		ui.OnCleanup(func() {
+			stopSplitSave()
+			a.splitDragging = false
+			if a.pendingSplitSave.valid {
+				c.Post(func() { a.flushPendingSplitSave() })
+			}
+		})
 		ui.Dynamic(func() {
 			k := bodyKey.Get()
 			if k.mode == canvasMode {
+				stopSplitSave()
+				a.splitDragging = false
 				showNotesPane(width, bodyHeight)
 				return
 			}
-			if k.vertical {
-				minPane := min(float32(180), max(90, (bodyHeight-gripSize)*.3))
-				calcPDFH := func() float32 {
-					r := splitSig.Get()
-					if r == 0 {
-						r = a.defaultSplitRatio(true)
-					}
-					return clamp((bodyHeight-gripSize)*r, minPane, max(minPane, bodyHeight-gripSize-minPane))
-				}
-				ui.Box().Style(
-					s.Width(s.Fill),
-					s.NoShrink(true),
-					s.Height(func() s.Length { return s.Px(calcPDFH()) }),
-				).Children(func() {
-					a.pdfPane(p, func() float32 { return width }, calcPDFH)
-				})
-				a.splitGrip(p, true, bodyHeight, gripSize, splitSig)
-				ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-					ui.Dynamic(func() {
-						showNotesPane(width, max(1, bodyHeight-calcPDFH()-gripSize))
-					})
+			if k.mode == pdfMode {
+				stopSplitSave()
+				a.splitDragging = false
+				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					a.pdfPane(p, func() float32 { return width }, func() float32 { return bodyHeight })
 				})
 				return
 			}
-			minPane := min(float32(195), max(120, (width-gripSize)*.3))
-			calcPDFW := func() float32 {
-				if k.mode != splitMode {
-					return width
-				}
-				r := splitSig.Get()
-				if r == 0 {
-					r = a.defaultSplitRatio(false)
-				}
-				return clamp((width-gripSize)*r, minPane, max(minPane, width-gripSize-minPane))
+
+			var minPane, totalRoom, resetPct float32
+			if k.vertical {
+				totalRoom = bodyHeight
+				minPane = min(float32(180), max(90, (bodyHeight-gripSize)*.3))
+				resetPct = defaultSplitPctV
+			} else {
+				totalRoom = width
+				minPane = min(float32(195), max(120, (width-gripSize)*.3))
+				resetPct = defaultSplitPctH
 			}
-			ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-				ui.Box().Style(
-					s.Height(s.Fill),
-					s.NoShrink(true),
-					s.Width(func() s.Length { return s.Px(calcPDFW()) }),
-				).Children(func() {
-					a.pdfPane(p, calcPDFW, func() float32 { return bodyHeight })
-				})
-				if k.mode == splitMode {
-					a.splitGrip(p, false, width, gripSize, splitSig)
-					ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
-						ui.Dynamic(func() {
-							showNotesPane(max(1, width-calcPDFW()-gripSize), bodyHeight)
-						})
-					})
+			avail := max(1, totalRoom-gripSize)
+			limitMin := min(avail*0.5, max(minPane, avail*0.2))
+			minR := clamp(limitMin/avail, 0.05, 0.5)
+			maxR := 1 - minR
+			initRatio := a.splitRatio
+			if initRatio == 0 {
+				initRatio = a.defaultSplitRatio(k.vertical)
+			}
+			initRatio = clamp(initRatio, minR, maxR)
+			pctSig := ui.NewSignal(initRatio * 100)
+			ui.Watch(pctSig.Get, func(pct, prev float32) {
+				if prev == 0 {
+					return
 				}
+				ratio := clamp(pct/100, minR, maxR)
+				a.splitRatio = ratio
+				a.splitDragging = true
+				a.pendingSplitSave = struct {
+					valid    bool
+					vertical bool
+					ratio    float32
+				}{valid: true, vertical: k.vertical, ratio: ratio}
+				stopSplitSave()
+				stopSplitSave = c.After(splitSaveDebounce, func() {
+					a.splitDragging = false
+					a.flushPendingSplitSave()
+					a.notifyPDF()
+				})
 			})
+			calcFirstDim := func() float32 {
+				r := clamp(pctSig.Get()/100, minR, maxR)
+				return clamp(avail*r, limitMin, max(limitMin, avail-limitMin))
+			}
+
+			firstPane := func() {
+				if k.vertical {
+					a.pdfPane(p, func() float32 { return width }, calcFirstDim)
+				} else {
+					a.pdfPane(p, calcFirstDim, func() float32 { return bodyHeight })
+				}
+			}
+			secondPane := func() {
+				ui.Dynamic(func() {
+					if k.vertical {
+						showNotesPane(width, max(1, bodyHeight-calcFirstDim()-gripSize))
+					} else {
+						showNotesPane(max(1, width-calcFirstDim()-gripSize), bodyHeight)
+					}
+				})
+			}
+
+			if k.vertical {
+				ui.SplitVerticalPercent(pctSig, firstPane, secondPane).
+					Gap(gripSize).
+					Limits(ui.SplitLimits{FirstMin: limitMin, SecondMin: limitMin}).
+					Reset(resetPct).
+					Key("split-v").
+					Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(p.shell))
+			} else {
+				ui.SplitPercent(pctSig, firstPane, secondPane).
+					Gap(gripSize).
+					Limits(ui.SplitLimits{FirstMin: limitMin, SecondMin: limitMin}).
+					Reset(resetPct).
+					Key("split-h").
+					Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(p.shell))
+			}
 		})
 	})
 }
@@ -966,99 +1039,6 @@ func (a *workspace) defaultSplitRatio(vertical bool) float32 {
 		return a.settings.SplitRatioH
 	}
 	return .425
-}
-
-func (a *workspace) splitGrip(p palette, vertical bool, total, gripSize float32, splitSig *ui.Signal[float32]) {
-	avail := max(1, total-gripSize)
-	maxMin, floorMin := float32(195), float32(120)
-	key, pillKey, label, axis := "split-grip", "split-grip-pill", "拖动调整分屏宽度", s.Horizontal
-	handleW, handleH := float32(3), float32(38)
-	if a.touchUI() {
-		handleW, handleH = 4, 44
-	}
-	if vertical {
-		maxMin, floorMin = 180, 90
-		key, pillKey, label, axis = "split-grip-v", "split-grip-v-pill", "拖动调整分屏高度", s.Vertical
-		handleW, handleH = 44, 4
-	}
-	minPane := min(maxMin, max(floorMin, avail*.3))
-	minR, maxR := minPane/avail, max(minPane, avail-minPane)/avail
-
-	hovered := ui.NewSignal(false)
-	dragging := ui.NewSignal(false)
-
-	sizeAttr := s.Of(s.Width(gripSize), s.Height(s.Fill))
-	if vertical {
-		sizeAttr = s.Of(s.Width(s.Fill), s.Height(gripSize))
-	}
-
-	grip := ui.Box().Key(key).Style(sizeAttr, s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center), s.Background(p.shell)).
-		Label(label).Role(ui.RoleSeparator).
-		Draggable(nil, ui.DraggableOptions{Axis: axis, Bounds: &ui.Rect{}, Rigid: true}).
-		OnHover(hovered.Set).
-		OnPointer(func(ev ui.PointerEvent) {
-			coord := ev.Window.X
-			if vertical {
-				coord = ev.Window.Y
-			}
-			switch ev.Kind {
-			case ui.PointerPress:
-				if ev.Button == 0 {
-					a.splitDragging = true
-					if a.splitRatio == 0 {
-						a.splitRatio = a.defaultSplitRatio(vertical)
-					}
-					a.splitStart, a.splitPointerX = a.splitRatio, coord
-					dragging.Set(true)
-				}
-			case ui.PointerMove:
-				if a.splitDragging {
-					a.splitRatio = clamp(a.splitStart+(coord-a.splitPointerX)/avail, minR, maxR)
-					splitSig.Set(a.splitRatio)
-				}
-			case ui.PointerRelease, ui.PointerCancel:
-				if a.splitDragging {
-					a.splitDragging = false
-					dragging.Set(false)
-					if ev.Kind == ui.PointerCancel {
-						a.splitRatio = a.splitStart
-						splitSig.Set(a.splitRatio)
-					} else {
-						next := a.settings
-						if vertical {
-							next.SplitRatioV = a.splitRatio
-						} else {
-							next.SplitRatioH = a.splitRatio
-						}
-						a.saveSettings(next)
-					}
-				}
-			}
-		})
-	grip.Children(func() {
-		ui.Box().Key(pillKey).Style(
-			s.Width(handleW), s.Height(handleH), s.Radius(min(handleW, handleH)/2),
-			s.Background(func() s.Color {
-				if dragging.Get() {
-					return p.accent
-				}
-				if hovered.Get() {
-					return p.secondary
-				}
-				return p.border
-			}),
-			s.Dynamic(func() s.Attr {
-				if dragging.Get() {
-					return s.Scale(1.35)
-				}
-				if hovered.Get() {
-					return s.Scale(1.15)
-				}
-				return s.Scale(1)
-			}),
-			ui.Animate(&ui.Transition{Animation: animControl, Colors: true, Pose: true}),
-		)
-	})
 }
 
 func (a *workspace) setPDFZoom(zoom float32) {

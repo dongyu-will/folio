@@ -478,15 +478,15 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 		})
 	}
 	settingGroup(p, "快捷键与手势", func() {
+		var co *ui.CollapsibleParts
 		ui.Row().Style(style.MinHeight(57), style.Width(style.Fill), style.NoShrink(true), style.Padding(8, 16), style.Gap(10), style.Align(style.Center)).Children(func() {
-			ui.ButtonBase().Key("shortcuts-toggle").Style(
+			co = ui.CollapsibleBase(expanded)
+			co.Trigger.Key("shortcuts-toggle").Style(
 				style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(8),
 				style.Padding(4, 6), style.Radius(8),
 				style.Hover(style.Background(p.hover)),
 				pressPoseAttr(false),
-			).Label("展开或折叠快捷键设置").Expanded(expanded).FocusRingColor(p.accent).OnClick(func() {
-				expanded.Update(func(v bool) bool { return !v })
-			}).Children(func() {
+			).Label("展开或折叠快捷键设置").FocusRingColor(p.accent).Children(func() {
 				ui.Icon(icChevronRight).Style(
 					style.Width(12), style.Height(12), style.TextColor(p.secondary), style.NoShrink(true),
 					chevronPoseAttr(expanded.Get),
@@ -506,73 +506,72 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 				})
 			})
 		})
-		ui.Show(expanded.Get, func() {
-			ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), trPanelSlideV).Children(func() {
-				horizontalRule(p)
-				settingRow(p, compact, "横向移动画布 / 窗口", "按住修饰键配合鼠标滚轮上下滚动，左右平移画布或放大的 PDF", func() {
-					ui.Dynamic(func() {
-						a.trackUI()
-						segmentsSizedLabeled(p, touch, "横向移动：", []segment[string]{
-							{wheelModLabel(wheelModShift), wheelModShift},
-							{wheelModLabel(wheelModAlt), wheelModAlt},
-							{wheelModLabel(wheelModCtrl), wheelModCtrl},
-							{"关闭", wheelModOff},
-						}, a.wheelPanMod(), func(value string) {
-							a.setWheelPanMod(value)
-						})
-					})
-				})
-				horizontalRule(p)
-				settingRow(p, compact, "缩放画布 / PDF", "按住修饰键配合鼠标滚轮上下滚动，以指针位置为中心缩放", func() {
-					ui.Dynamic(func() {
-						a.trackUI()
-						segmentsSizedLabeled(p, touch, "缩放：", []segment[string]{
-							{wheelModLabel(wheelModCtrl), wheelModCtrl},
-							{wheelModLabel(wheelModAlt), wheelModAlt},
-							{wheelModLabel(wheelModShift), wheelModShift},
-							{"关闭", wheelModOff},
-						}, a.wheelZoomMod(), func(value string) {
-							a.setWheelZoomMod(value)
-						})
-					})
-				})
-				horizontalRule(p)
-				settingRow(p, compact, "PDF 上一页 / 下一页", "分屏或 PDF 模式下翻页（PageUp / PageDown 无需修饰键）", func() {
-					ui.Dynamic(func() {
-						a.trackUI()
-						cur := a.pdfPagePreset()
-						opts := []segment[string]{
-							{pdfPagePresetLabel(pdfPagePresetDefault), pdfPagePresetDefault},
-							{pdfPagePresetLabel(pdfPagePresetAltArrows), pdfPagePresetAltArrows},
-							{pdfPagePresetLabel(pdfPagePresetOff), pdfPagePresetOff},
-						}
-						if cur == "" {
-							opts = append(opts, segment[string]{"自定义", ""})
-						}
-						segmentsSizedLabeled(p, touch, "PDF 翻页：", opts, cur, func(value string) {
-							if value != "" {
-								a.setPDFPagePreset(value)
-							}
-						})
-					})
-				})
-				ui.Show(func() bool {
+		co.Panel(func(panel ui.Element) {
+			panel.Style(style.Width(style.Fill), trPanelSlideV)
+			horizontalRule(p)
+			settingRow(p, compact, "横向移动画布 / 窗口", "按住修饰键配合鼠标滚轮上下滚动，左右平移画布或放大的 PDF", func() {
+				ui.Dynamic(func() {
 					a.trackUI()
-					return a.pdfPagePreset() == ""
-				}, func() {
-					for _, id := range []string{scPrevPage, scNextPage} {
-						if spec, ok := shortcutSpecOf(id); ok {
-							renderRecorderRow(spec)
-						}
-					}
+					segmentsSizedLabeled(p, touch, "横向移动：", []segment[string]{
+						{wheelModLabel(wheelModShift), wheelModShift},
+						{wheelModLabel(wheelModAlt), wheelModAlt},
+						{wheelModLabel(wheelModCtrl), wheelModCtrl},
+						{"关闭", wheelModOff},
+					}, a.wheelPanMod(), func(value string) {
+						a.setWheelPanMod(value)
+					})
 				})
-				for _, spec := range shortcutCatalog {
-					if spec.ID == scPrevPage || spec.ID == scNextPage {
-						continue
+			})
+			horizontalRule(p)
+			settingRow(p, compact, "缩放画布 / PDF", "按住修饰键配合鼠标滚轮上下滚动，以指针位置为中心缩放", func() {
+				ui.Dynamic(func() {
+					a.trackUI()
+					segmentsSizedLabeled(p, touch, "缩放：", []segment[string]{
+						{wheelModLabel(wheelModCtrl), wheelModCtrl},
+						{wheelModLabel(wheelModAlt), wheelModAlt},
+						{wheelModLabel(wheelModShift), wheelModShift},
+						{"关闭", wheelModOff},
+					}, a.wheelZoomMod(), func(value string) {
+						a.setWheelZoomMod(value)
+					})
+				})
+			})
+			horizontalRule(p)
+			settingRow(p, compact, "PDF 上一页 / 下一页", "分屏或 PDF 模式下翻页（PageUp / PageDown 无需修饰键）", func() {
+				ui.Dynamic(func() {
+					a.trackUI()
+					cur := a.pdfPagePreset()
+					opts := []segment[string]{
+						{pdfPagePresetLabel(pdfPagePresetDefault), pdfPagePresetDefault},
+						{pdfPagePresetLabel(pdfPagePresetAltArrows), pdfPagePresetAltArrows},
+						{pdfPagePresetLabel(pdfPagePresetOff), pdfPagePresetOff},
 					}
-					renderRecorderRow(spec)
+					if cur == "" {
+						opts = append(opts, segment[string]{"自定义", ""})
+					}
+					segmentsSizedLabeled(p, touch, "PDF 翻页：", opts, cur, func(value string) {
+						if value != "" {
+							a.setPDFPagePreset(value)
+						}
+					})
+				})
+			})
+			ui.Show(func() bool {
+				a.trackUI()
+				return a.pdfPagePreset() == ""
+			}, func() {
+				for _, id := range []string{scPrevPage, scNextPage} {
+					if spec, ok := shortcutSpecOf(id); ok {
+						renderRecorderRow(spec)
+					}
 				}
 			})
+			for _, spec := range shortcutCatalog {
+				if spec.ID == scPrevPage || spec.ID == scNextPage {
+					continue
+				}
+				renderRecorderRow(spec)
+			}
 		})
 	})
 }

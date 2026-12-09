@@ -116,6 +116,7 @@ func main() {
 
 	mygo.App.OnQuit(func() {
 		app.flushPendingPDFPageSave()
+		app.flushPendingSplitSave()
 		closePDFRendererCache()
 		if err := app.drawingWrites.flush(store); err != nil {
 			log.Print(err)
