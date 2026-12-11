@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/ui"
 	"math"
@@ -228,9 +229,135 @@ type cardMeasure struct {
 	imageHeight []float32
 }
 
+func measureMathParagraphHeight(runs []mathfmt.InlineRun, maxW, baseFontSize float32) float32 {
+	if maxW <= 8 {
+		return 0
+	}
+	baseLineH := float32(19.6)
+	var total float32
+	var lineW float32
+	lineH := baseLineH
+	flushLine := func() {
+		total += lineH
+		lineW = 0
+		lineH = baseLineH
+	}
+	for _, run := range runs {
+		if run.Kind == mathfmt.InlineMath {
+			availW := max(24, maxW-4)
+			var w, h float32
+			if layout, ok := mathfmt.PeekMathCache(run.Latex, false, baseFontSize); ok && layout.OK && layout.Width > 0 {
+				w = float32(layout.Width) + 2
+				h = max(baseLineH, float32(layout.Ascent+layout.Descent)+3)
+			} else {
+				ew, eh := mathfmt.EstimateMathSize(run.Latex, false, baseFontSize)
+				w = ew + 2
+				h = max(baseLineH, eh+3)
+			}
+			if w > availW {
+				sc := availW / w
+				w = availW
+				h = max(baseLineH, h*sc)
+			}
+			if lineW > 0 && lineW+w > maxW {
+				flushLine()
+			}
+			lineW += w
+			if h > lineH {
+				lineH = h
+			}
+			continue
+		}
+		parts := strings.Split(run.Text, "\n")
+		for pi, part := range parts {
+			if pi > 0 {
+				flushLine()
+			}
+			if part == "" {
+				continue
+			}
+			pw := estimateTextWidth(part, baseFontSize)
+			if lineW+pw <= maxW {
+				lineW += pw
+				continue
+			}
+			if lineW > 0 {
+				avail := maxW - lineW
+				if pw <= avail {
+					lineW += pw
+					continue
+				}
+				rem := pw - avail
+				flushLine()
+				extraLines := int(math.Floor(float64(rem / maxW)))
+				total += float32(extraLines) * baseLineH
+				lineW = rem - float32(extraLines)*maxW
+			} else {
+				extraLines := int(math.Floor(float64(pw / maxW)))
+				total += float32(extraLines) * baseLineH
+				lineW = pw - float32(extraLines)*maxW
+			}
+		}
+	}
+	if lineW > 0 || total == 0 {
+		total += lineH
+	}
+	return total
+}
+
+func measureMathRichBlocks(text string, maxW, baseFontSize float32) float32 {
+	blocks := mathfmt.ParseBlocks(text)
+	if len(blocks) == 0 {
+		return 0
+	}
+	var total float32
+	for bi, blk := range blocks {
+		if bi > 0 {
+			total += 6
+		}
+		switch blk.Kind {
+		case mathfmt.BlockFigra:
+			// Use fast DSL `size W H` scan rather than invoking WASM during off-screen
+			// card tree measurement; full rendering runs only for visible cards.
+			fw, fh := mathfmt.EstimateFigraSize(blk.Source)
+			drawW := max(24, maxW-12)
+			drawH := clamp(drawW*float32(fh)/max(1, float32(fw)), 48, 140)
+			total += drawH + 12
+		case mathfmt.BlockDisplayMath:
+			var w, h float32
+			if layout, ok := mathfmt.PeekMathCache(blk.Latex, true, baseFontSize*1.12); ok && layout.OK && layout.Ascent+layout.Descent > 0 {
+				w = float32(layout.Width)
+				h = float32(layout.Ascent + layout.Descent)
+			} else {
+				w, h = mathfmt.EstimateMathSize(blk.Latex, true, baseFontSize*1.12)
+			}
+			if h > 0 {
+				sc := float32(1)
+				if maxW > 24 && w > maxW-16 {
+					sc = (maxW - 16) / w
+				}
+				total += h*sc + 8
+			} else {
+				total += 44
+			}
+		case mathfmt.BlockParagraph:
+			total += measureMathParagraphHeight(blk.Inlines, maxW, baseFontSize)
+		}
+	}
+	return total + 4
+}
+
 func measureRichTextBlock(blk notebook.ContentBlock, fallbackTxt string, maxW, baseFontSize float32) float32 {
+	cleaned := cleanCardBody(fallbackTxt)
+	if cleaned == "" && len(blk.Spans) > 0 {
+		cleaned = cleanCardBody(blockPlainText(blk))
+	}
+	if mathfmt.ContainsActiveMathOrFigra(cleaned) {
+		if h := measureMathRichBlocks(cleaned, maxW, baseFontSize); h > 0 {
+			return h
+		}
+	}
 	if len(blk.Spans) == 0 {
-		cleaned := cleanCardBody(fallbackTxt)
 		if cleaned == "" {
 			return 0
 		}

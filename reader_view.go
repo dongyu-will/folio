@@ -369,8 +369,9 @@ func (a *workspace) noteContent(p palette, n notebook.Note, width float32) {
 		copyText(p, n.Excerpt)
 	}
 	useBlocks := n.BlocksCoverBody(text)
+	opts := richRenderOpts{maxWidth: width, onOpenFigra: a.openFigraPreview, onCopy: a.copyText}
 	if !useBlocks {
-		copyText(p, text)
+		renderNoteRichText(p, text, 14.5, 1.68, true, opts)
 	}
 	renderedBlocks := 0
 	for bi, b := range n.Blocks {
@@ -392,7 +393,7 @@ func (a *workspace) noteContent(p palette, n notebook.Note, width float32) {
 		if renderedBlocks > 0 && len(n.Blocks) > 1 {
 			ui.Box().Key(fmt.Sprintf("ndiv-%d", bi)).Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(p.rule))
 		}
-		renderRichBlock(p, b, b.Text, 14.5, 1.68, true)
+		renderNoteRichBlock(p, b, b.Text, 14.5, 1.68, true, opts)
 		renderedBlocks++
 	}
 }

@@ -1,0 +1,575 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/dongyu-will/folio/internal/mathfmt"
+	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/ui"
+)
+
+func TestMathGlyphShapingWithKaTeXFonts(t *testing.T) {
+	ensureMathFontsRegistered()
+
+	samples := []struct {
+		latex string
+	}{
+		{`\int_0^\pi \sin x\,dx`},
+		{`\sum_{i=1}^n i`},
+		{`\theta + \alpha`},
+		{`\sqrt{x^2+1}`},
+		{`\left(\frac{a}{b}\right)`},
+	}
+	for _, tc := range samples {
+		layout := mathfmt.RenderMath(tc.latex, true, 16)
+		if !layout.OK {
+			t.Fatalf("RenderMath(%q) failed: %s", tc.latex, layout.Error)
+		}
+		glyphChecked := 0
+		for _, it := range layout.Items {
+			if it.Kind != "glyph" || it.Text == "" {
+				continue
+			}
+			family := mathfmt.MapRatexFont(it.Font)
+			sz := float32(layout.FontSize * it.Scale)
+			gs := shapeMathGlyph(family, it.Text, sz)
+			if len(gs) == 0 {
+				t.Fatalf("shapeMathGlyph(%q, %q, %v) returned empty glyphs for %q", family, it.Text, sz, tc.latex)
+			}
+			glyphChecked++
+		}
+		if glyphChecked == 0 {
+			t.Fatalf("expected at least 1 glyph item for %q", tc.latex)
+		}
+	}
+}
+
+func TestMathAndFigraRenderInLightAndDarkModes(t *testing.T) {
+	body := strings.Join([]string{
+		"欧拉公式是 $e^{i\\pi}+1=0$，价格是 $100。",
+		"",
+		"$$",
+		`\int_0^\pi \sin x\,dx = 2`,
+		"$$",
+		"",
+		"```figra",
+		"size 540 360",
+		"range x 0..3*pi y auto",
+		`axes grid=true x="x" y="y"`,
+		`f(x) = e^{-x}\sin x on 0..3*pi, color=primary_curve, label="y=e^{-x}\\sin x"`,
+		"```",
+	}, "\n")
+
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "math-book",
+		Title: "微积分笔记",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{ID: "n1", Title: "欧拉公式与衰减正弦", Body: body},
+		},
+	}
+
+	app := &workspace{store: store}
+	app.settings.Appearance = "light"
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	if !tester.HasText("欧拉公式与衰减正弦") {
+		t.Fatalf("expected note title visible; texts=%v", tester.Texts())
+	}
+	if tester.HasText("Figra 图表语法有误") {
+		t.Fatalf("did not expect figra syntax error; texts=%v", tester.Texts())
+	}
+
+	// Click the inline Figra block to open the full vector preview overlay.
+	if err := tester.Click("放大 Figra 图表"); err != nil {
+		t.Fatalf("click 放大 Figra 图表: %v", err)
+	}
+	if app.figraPreview == "" || !tester.HasText("Figra 图表") {
+		t.Fatalf("expected figra preview overlay open; figraPreview=%q texts=%v", app.figraPreview, tester.Texts())
+	}
+
+	// Switch to dark mode while preview is open and ensure clean render.
+	app.settings.Appearance = "dark"
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("Figra 图表") {
+		t.Fatalf("expected figra preview overlay visible in dark mode; texts=%v", tester.Texts())
+	}
+
+	// Escape closes figra preview overlay cleanly.
+	tester.Key(0, ui.KeyEscape)
+	if app.figraPreview != "" {
+		t.Fatalf("expected figra preview closed on Escape, got %q", app.figraPreview)
+	}
+
+	// Check mindmap card mode and outline mode with math/figra content.
+	app.page = browse
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.notify()
+	tester.Frame()
+
+	app.settings.GraphLayout = notebook.LayoutCards
+	app.notify()
+	tester.Frame()
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestInvalidFigraDSLRendersErrorCardSafely(t *testing.T) {
+	body := strings.Join([]string{
+		"```figra",
+		"size 400 300",
+		"segment s = A -- B",
+		"```",
+	}, "\n")
+
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "err-figra-book",
+		Title: "错误提示测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{ID: "n1", Title: "语法错误", Body: body},
+		},
+	}
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	if !tester.HasText("Figra 图表语法有误") {
+		t.Fatalf("expected Figra syntax error card; texts=%v", tester.Texts())
+	}
+}
+
+func TestBookMarkdownPreservesMathAndFigra(t *testing.T) {
+	body := "公式 $e^{i\\pi}+1=0$。\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n\n```figra\nrange x -2..2 y -1..4\nf(x) = x^2\n```"
+	book := notebook.Book{
+		ID:    "md-book",
+		Title: "数学导论",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{ID: "n1", Title: "微积分", Body: body},
+		},
+	}
+
+	md := string(book.Markdown())
+	for _, want := range []string{
+		"$e^{i\\pi}+1=0$",
+		"\\int_0^1 x^2\\,dx = \\frac{1}{3}",
+		"```figra",
+		"f(x) = x^2",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("exported markdown missing %q:\n%s", want, md)
+		}
+	}
+}
+
+func TestCurrencyRichSpansPreserveFormattingAndTallMathMeasure(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	blk := notebook.ContentBlock{
+		Text: "费用 $100",
+		Spans: []notebook.TextSpan{
+			{Text: "费用 ", Bold: true},
+			{Text: "$100", Bold: true, Color: "#d9383a"},
+		},
+	}
+	book := notebook.Book{
+		ID:    "span-book",
+		Title: "富文本保留测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{
+				ID:     "n1",
+				Title:  "价格卡片",
+				Body:   "费用 $100",
+				Blocks: []notebook.ContentBlock{blk},
+			},
+		},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	if !tester.HasText("费用 $100") {
+		t.Fatalf("expected styled currency text preserved; texts=%v", tester.Texts())
+	}
+
+	// Tall nested fraction inside mindmap card must reserve more height than a plain 1-line row.
+	plainH := measureRichTextBlock(notebook.ContentBlock{}, "x", 280, 12.2)
+	tallH := measureRichTextBlock(notebook.ContentBlock{}, `$\frac{1}{\frac{1}{\frac{1}{2}}}$`, 280, 12.2)
+	if tallH <= plainH {
+		t.Fatalf("expected tall nested fraction height (%v) > single line height (%v)", tallH, plainH)
+	}
+}
+
+func TestInteractiveFigraSessionOverlayControls(t *testing.T) {
+	body := strings.Join([]string{
+		"交互函数与教学分步演示：",
+		"",
+		"```figra",
+		"size 600 400",
+		"range x -4..4 y -4..4",
+		"param k = 1.5 in 0.5..3 step 0.5",
+		"f(x) = k * x",
+		"point P = (1, 1), interactive",
+		`step 1 "作图" focus=f`,
+		`step 2 "点" focus=P`,
+		"```",
+	}, "\n")
+
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "interactive-figra-book",
+		Title: "Figra 交互测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{ID: "n1", Title: "参数与分步", Body: body},
+		},
+	}
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	if !tester.HasText("参数与分步 · 点击交互") {
+		t.Fatalf("expected interactive inline hint on Figra card; texts=%v", tester.Texts())
+	}
+
+	if err := tester.Click("放大 Figra 图表"); err != nil {
+		t.Fatalf("click 放大 Figra 图表: %v", err)
+	}
+	tester.Frame()
+
+	for _, want := range []string{
+		"Figra 图表",
+		"拖拽点或画布 · 滚轮缩放",
+		"参数 k",
+		"全部",
+		"重置视角",
+	} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected %q in interactive Figra overlay; texts=%v", want, tester.Texts())
+		}
+	}
+
+	// Step navigation forward via control button.
+	if err := tester.Click("下一步"); err != nil {
+		t.Fatalf("click 下一步 (1): %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("步骤 1 / 2 · 作图") {
+		t.Fatalf("expected step 1 active; texts=%v", tester.Texts())
+	}
+
+	if err := tester.Click("下一步"); err != nil {
+		t.Fatalf("click 下一步 (2): %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("步骤 2 / 2 · 点") {
+		t.Fatalf("expected step 2 active; texts=%v", tester.Texts())
+	}
+
+	// Return to showing all steps.
+	if err := tester.Click("全部显示"); err != nil {
+		t.Fatalf("click 全部显示: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("全部") {
+		t.Fatalf("expected step filter cleared back to 全部; texts=%v", tester.Texts())
+	}
+
+	// Zoom in and reset viewport.
+	if err := tester.Click("放大图表"); err != nil {
+		t.Fatalf("click 放大图表: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("重置视角"); err != nil {
+		t.Fatalf("click 重置视角: %v", err)
+	}
+	tester.Frame()
+
+	// Toggle Dark theme while overlay stays open (session preserves state).
+	app.settings.Appearance = "dark"
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("Figra 图表") {
+		t.Fatalf("expected Figra overlay to remain open after theme switch; texts=%v", tester.Texts())
+	}
+
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if app.figraPreview != "" {
+		t.Fatalf("expected Escape to close Figra overlay, got %q", app.figraPreview)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestInteractiveFigra3DOverlayZoomAndReset(t *testing.T) {
+	body := strings.Join([]string{
+		"三维曲面交互示例：",
+		"",
+		"```figra",
+		"size 600 400",
+		"camera auto",
+		"surface3d z = x^2 - y^2 on x=-2..2, y=-2..2",
+		"```",
+	}, "\n")
+
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "figra-3d-book",
+		Title: "3D 测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{ID: "n1", Title: "马鞍面", Body: body},
+		},
+	}
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	if !tester.HasText("3D · 点击交互") {
+		t.Fatalf("expected 3D inline hint on Figra card; texts=%v", tester.Texts())
+	}
+
+	if err := tester.Click("放大 Figra 图表"); err != nil {
+		t.Fatalf("click 放大 Figra 图表: %v", err)
+	}
+	tester.Frame()
+
+	if !tester.HasText("拖拽旋转 · 滚轮缩放") {
+		t.Fatalf("expected 3D orbit hint in overlay; texts=%v", tester.Texts())
+	}
+
+	if err := tester.Click("放大图表"); err != nil {
+		t.Fatalf("click 放大图表: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("重置视角"); err != nil {
+		t.Fatalf("click 重置视角: %v", err)
+	}
+	tester.Frame()
+
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if app.figraPreview != "" {
+		t.Fatalf("expected Escape to close 3D Figra overlay, got %q", app.figraPreview)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestStyledSpansWithMathAndDisplayCopyAndOffscreenCache(t *testing.T) {
+	mathfmt.ClearCaches()
+
+	// 1. Off-screen measureRichTextBlock must not populate mathfmt WASM cache.
+	uncachedLatex := `\frac{a+b+c+d+e+f}{g+h+i+j}`
+	_ = measureRichTextBlock(notebook.ContentBlock{}, `$$`+"\n"+uncachedLatex+"\n"+`$$`, 280, 12.2)
+	if _, ok := mathfmt.PeekMathCache(uncachedLatex, true, 12.2*1.12); ok {
+		t.Fatalf("expected measureRichTextBlock to avoid synchronous WASM call on cache miss")
+	}
+
+	// 2. Imported ContentBlock with styled spans + inline math + display math + wide inline math.
+	blk := notebook.ContentBlock{
+		Text: "重点提示：公式 $x^2+1=0$，价格 $100。",
+		Spans: []notebook.TextSpan{
+			{Text: "重点提示：", Bold: true, Color: "#d9383a", Bg: "#fef08a"},
+			{Text: "公式 $x^2+1=0$，价格 $100。", Italic: true},
+		},
+	}
+	displayBody := "公式推导：\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n\n超宽行内公式：$a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+r+s+t+u+v+w+x+y+z$"
+	store := notebook.NewStore(t.TempDir())
+	var copied string
+	book := notebook.Book{
+		ID:    "styled-copy-book",
+		Title: "样式与复制测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{
+				ID:    "n1",
+				Title: "混合公式与样式",
+				Body:  blk.Text + "\n\n" + displayBody,
+				Blocks: []notebook.ContentBlock{
+					blk,
+					{Text: displayBody},
+				},
+			},
+		},
+	}
+
+	app := &workspace{
+		store: store,
+		writeClipboardFn: func(s string) {
+			copied = s
+		},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	for _, want := range []string{"重点提示：", "，价格 $100。", "复制 LaTeX"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected %q in rendered styled math note; texts=%v", want, tester.Texts())
+		}
+	}
+
+	if err := tester.Click("复制 LaTeX"); err != nil {
+		t.Fatalf("click 复制 LaTeX: %v", err)
+	}
+	tester.Frame()
+	if !strings.Contains(copied, `\int_0^1 x^2\,dx = \frac{1}{3}`) || !strings.HasPrefix(copied, "$$") {
+		t.Fatalf("unexpected copied display LaTeX: %q", copied)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestFigraOverlayInitialResetDisabledAndNarrowMobileLayout(t *testing.T) {
+	body := strings.Join([]string{
+		"```figra",
+		"size 560 400",
+		"range x -4..4 y -4..4",
+		"param a = 1.5 in -2..3 step 0.5",
+		"param b = 0.5 in -2..3 step 0.5",
+		"param c = 1 in 0..4 step 0.5",
+		"param d = 2 in 0..5 step 0.5",
+		"f(x) = a * x + b",
+		"```",
+	}, "\n")
+
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "mobile-figra-book",
+		Title: "多参数窄屏测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{
+			{ID: "n1", Title: "四参数", Body: body},
+		},
+	}
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	// Narrow mobile viewport (390x600) forces controls bar wrapping + scrolling.
+	tester := ui.NewTester(app.view, 390, 600)
+	tester.Frame()
+
+	if err := tester.Click("放大 Figra 图表"); err != nil {
+		t.Fatalf("click 放大 Figra 图表: %v", err)
+	}
+	tester.Frame()
+
+	// On initial open (with non-zero initial param values), Reset must stay disabled
+	// (no spurious ui.Watch writeback marking session dirty).
+	info, ok := tester.AccessNamed("重置视角")
+	if !ok || !info.Disabled {
+		t.Fatalf("expected 重置视角 disabled on initial open; ok=%v info=%+v", ok, info)
+	}
+
+	// Dragging slider mutates session -> Reset becomes enabled; click Reset -> returns disabled after settle.
+	slInfo, ok := tester.AccessByRole(ui.RoleSlider, "参数 a")
+	if !ok || slInfo.Bounds.W <= 0 || slInfo.Bounds.Y+slInfo.Bounds.H > 600 {
+		t.Fatalf("expected visible bounded slider 参数 a within 390x600 viewport; ok=%v info=%+v", ok, slInfo)
+	}
+	tester.Drag(
+		ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.5, Y: slInfo.Bounds.Y + slInfo.Bounds.H*0.5},
+		ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.9, Y: slInfo.Bounds.Y + slInfo.Bounds.H*0.5},
+	)
+	tester.Frame()
+	if info, ok = tester.AccessNamed("重置视角"); !ok || info.Disabled {
+		t.Fatalf("expected 重置视角 enabled after slider drag; ok=%v preview=%q info=%+v", ok, app.figraPreview, info)
+	}
+
+	if err := tester.Click("重置视角"); err != nil {
+		t.Fatalf("click 重置视角 after slider drag: %v", err)
+	}
+	tester.Frame()
+	if info, ok = tester.AccessNamed("重置视角"); !ok || !info.Disabled {
+		t.Fatalf("expected 重置视角 disabled again after reset settled (no watcher writeback); ok=%v info=%+v", ok, info)
+	}
+
+	for _, want := range []string{"参数 a", "参数 b", "参数 c", "参数 d"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected %q in mobile scrollable controls bar; texts=%v", want, tester.Texts())
+		}
+	}
+
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if app.figraPreview != "" {
+		t.Fatalf("expected Escape to close mobile overlay, got %q", app.figraPreview)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}

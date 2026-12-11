@@ -323,7 +323,10 @@ func (a *workspace) richGraphNode(
 						if cleaned == "" {
 							return
 						}
-						renderRichBlock(p, blk, cleaned, 12.2, 1.48, false)
+						renderNoteRichBlock(p, blk, cleaned, 12.2, 1.48, false, richRenderOpts{
+							maxWidth: innerW,
+							compact:  true,
+						})
 					}
 
 					forEachCardBlock(

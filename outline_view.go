@@ -496,8 +496,9 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 						renderOutlineImg(n.Clip)
 					}
 					useBlocks := n.BlocksCoverBody(bodyText)
+					opts := richRenderOpts{maxWidth: imgMaxW, onOpenFigra: a.openFigraPreview, onCopy: a.copyText}
 					if !useBlocks && bodyText != "" {
-						renderPlainRichText(p, bodyText, 13.5, 1.62, true)
+						renderNoteRichText(p, bodyText, 13.5, 1.62, true, opts)
 					}
 					renderedBlocks := 0
 					addBlockDivider := func(bi int) {
@@ -515,7 +516,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 							}
 						} else if useBlocks && blockPlainText(blk) != "" {
 							addBlockDivider(bi)
-							renderRichBlock(p, blk, blk.Text, 13.5, 1.62, true)
+							renderNoteRichBlock(p, blk, blk.Text, 13.5, 1.62, true, opts)
 							renderedBlocks++
 						}
 					}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"runtime"
 	"strconv"
@@ -758,7 +759,40 @@ func buildUISpans(p palette, spans []notebook.TextSpan, baseFontSize float32) []
 	return out
 }
 
-func renderPlainRichText(p palette, text string, fontSize, lineHeight float32, selectable bool) {
+func figraPalette(p palette) map[string]string {
+	if p.dark {
+		return map[string]string{
+			"canvas_bg":       "#16171c",
+			"axis":            "#b4b8c5",
+			"grid":            "#262834",
+			"primary_curve":   "#3b8bff",
+			"secondary_curve": "#2dd4bf",
+			"tertiary_curve":  "#a78bfa",
+			"accent":          "#f06466",
+			"auxiliary":       "#7b8090",
+			"shaded_fill":     "#3b8bff",
+			"point_fill":      "#559bff",
+			"point_stroke":    "#16171c",
+			"label_text":      "#f2f3f5",
+		}
+	}
+	return map[string]string{
+		"canvas_bg":       "#ffffff",
+		"axis":            "#474c59",
+		"grid":            "#e6e8ee",
+		"primary_curve":   "#0a66ff",
+		"secondary_curve": "#0f766e",
+		"tertiary_curve":  "#7c3aed",
+		"accent":          "#d9383a",
+		"auxiliary":       "#787f90",
+		"shaded_fill":     "#0a66ff",
+		"point_fill":      "#0a66ff",
+		"point_stroke":    "#ffffff",
+		"label_text":      "#111216",
+	}
+}
+
+func renderPlainTextOnly(p palette, text string, fontSize, lineHeight float32, selectable bool) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
@@ -786,7 +820,31 @@ func renderPlainRichText(p palette, text string, fontSize, lineHeight float32, s
 	}
 }
 
+func renderPlainRichText(p palette, text string, fontSize, lineHeight float32, selectable bool) {
+	renderNoteRichText(p, text, fontSize, lineHeight, selectable, richRenderOpts{})
+}
+
+func renderNoteRichText(p palette, text string, fontSize, lineHeight float32, selectable bool, opts richRenderOpts) {
+	renderRichContent(p, text, fontSize, lineHeight, selectable, opts)
+}
+
 func renderRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool) {
+	renderNoteRichBlock(p, blk, fallbackText, fontSize, lineHeight, selectable, richRenderOpts{})
+}
+
+func renderNoteRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool, opts richRenderOpts) {
+	txt := fallbackText
+	if txt == "" {
+		txt = blk.Text
+	}
+	if mathfmt.ContainsActiveMathOrFigra(txt) {
+		if len(blk.Spans) > 0 && (fallbackText == "" || fallbackText == blk.Text || fallbackText == strings.TrimSpace(blk.Text) || fallbackText == blockPlainText(blk)) {
+			renderStyledRichContent(p, blk, fontSize, lineHeight, selectable, opts)
+			return
+		}
+		renderRichContent(p, txt, fontSize, lineHeight, selectable, opts)
+		return
+	}
 	if len(blk.Spans) > 0 {
 		if uiSpans := buildUISpans(p, blk.Spans, fontSize); len(uiSpans) > 0 {
 			el := ui.Spans(uiSpans).
@@ -797,9 +855,5 @@ func renderRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, 
 			return
 		}
 	}
-	txt := fallbackText
-	if txt == "" {
-		txt = blk.Text
-	}
-	renderPlainRichText(p, txt, fontSize, lineHeight, selectable)
+	renderPlainTextOnly(p, txt, fontSize, lineHeight, selectable)
 }

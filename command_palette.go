@@ -12,7 +12,7 @@ import (
 )
 
 func (a *workspace) openCommandPalette() {
-	if a.editing() || a.preview != "" || a.preferencesOpen {
+	if a.editing() || a.preview != "" || a.figraPreview != "" || a.preferencesOpen {
 		return
 	}
 	if !a.lastViewWide && a.page == libraryScreen {
@@ -59,7 +59,7 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 
 	ui.Watch(func() bool {
 		a.trackUI()
-		return a.commandPaletteOpen && !a.editing() && a.preview == "" && !a.preferencesOpen
+		return a.commandPaletteOpen && !a.editing() && a.preview == "" && a.figraPreview == "" && !a.preferencesOpen
 	}, func(want, _ bool) {
 		if pal.Open.Peek() != want {
 			pal.Open.Set(want)

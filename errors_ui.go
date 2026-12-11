@@ -50,6 +50,8 @@ func friendlyError(err error) string {
 		strings.Contains(low, "connection refused") || strings.Contains(low, "network is unreachable") ||
 		strings.Contains(low, "eof") || strings.Contains(low, "timeout") || strings.Contains(low, "http "):
 		return "网络连接异常，请检查网络或代理设置后重试"
+	case strings.Contains(low, "figra_abi") || strings.Contains(low, "wasm"):
+		return "图表渲染引擎初始化失败，请重启应用后重试"
 	case strings.Contains(raw, "手写日志"):
 		return "手写批注记录读取异常，请点击重试"
 	case strings.Contains(low, "pdfkit") || strings.Contains(low, "pdfrenderer") || strings.Contains(raw, "无法渲染 PDF") || strings.Contains(raw, "PDF 渲染支持"):

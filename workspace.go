@@ -67,6 +67,7 @@ type workspace struct {
 	discardPrompt                  bool
 	preview                        string
 	previewZoom                    float32
+	figraPreview                   string
 	focusSearch                    bool
 	filterColorSet                 bool
 	filterColor                    int
@@ -755,6 +756,19 @@ func (a *workspace) searchNotes() []string {
 	return ids
 }
 
+func (a *workspace) openFigraPreview(dsl string) {
+	a.figraPreview = dsl
+	a.notify()
+}
+
+func (a *workspace) closeFigraPreview() {
+	if a.figraPreview == "" {
+		return
+	}
+	a.figraPreview = ""
+	a.notify()
+}
+
 func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 	a.books = library.Books
 	a.invalidateSearch()
@@ -773,6 +787,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.pdfHighlightNoteID = ""
 		a.pdfTOCOpen = false
 		a.preview = ""
+		a.figraPreview = ""
 		a.tree = noteTree{}
 		a.loadDrawing("")
 		a.resetPDF(nil)
@@ -793,6 +808,8 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.cardMenuOpen = false
 		a.pdfHighlightNoteID = ""
 		a.pdfTOCOpen = false
+		a.preview = ""
+		a.figraPreview = ""
 		if a.outlineScroll != nil {
 			a.outlineScroll.ScrollTo(0, 0)
 		}

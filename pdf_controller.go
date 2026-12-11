@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/ui"
 	"image"
@@ -173,6 +174,8 @@ func (a *workspace) releaseMemoryCaches() {
 	a.secTitleCacheGen = 0
 	a.outlineCache = outlineRowCache{}
 	a.clearMediaCache()
+	mathfmt.ClearCaches()
+	clearMathGlyphCache()
 }
 
 type pdfRequest uint8

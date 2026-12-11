@@ -23,7 +23,7 @@ func (a *workspace) view() {
 	})
 	ui.Watch(func() bool {
 		a.trackUI()
-		return a.preview == ""
+		return a.preview == "" && a.figraPreview == ""
 	}, func(empty, _ bool) {
 		if empty {
 			a.media.original = mediaOriginal{}
@@ -138,20 +138,21 @@ func (a *workspace) view() {
 		})
 
 		type shortcutKey struct {
-			preview     bool
-			prefs       bool
-			paletteOpen bool
-			editing     bool
-			pdfTOC      bool
-			page        screen
-			hasLasso    bool
-			drawActive  bool
-			cardMenu    bool
-			hasBook     bool
-			wide        bool
-			mode        workspaceMode
-			layout      string
-			shortcutRev uint64
+			preview      bool
+			figraPreview bool
+			prefs        bool
+			paletteOpen  bool
+			editing      bool
+			pdfTOC       bool
+			page         screen
+			hasLasso     bool
+			drawActive   bool
+			cardMenu     bool
+			hasBook      bool
+			wide         bool
+			mode         workspaceMode
+			layout       string
+			shortcutRev  uint64
 		}
 		scKey := ui.NewMemo(func() shortcutKey {
 			a.trackUI()
@@ -159,20 +160,21 @@ func (a *workspace) view() {
 			a.trackPDF()
 			_, _, _, _, wide, _ := getMetrics()
 			return shortcutKey{
-				preview:     a.preview != "",
-				prefs:       a.preferencesOpen,
-				paletteOpen: a.commandPaletteOpen,
-				editing:     a.editing(),
-				pdfTOC:      a.pdfTOCOpen,
-				page:        a.page,
-				hasLasso:    len(a.drawing.selected) > 0 || len(a.drawing.lasso) > 0,
-				drawActive:  a.drawing.tool != panTool,
-				cardMenu:    a.cardMenuOpen,
-				hasBook:     a.bookID != "",
-				wide:        wide,
-				mode:        a.mode,
-				layout:      a.settings.LayoutMode(),
-				shortcutRev: a.shortcutRev,
+				preview:      a.preview != "",
+				figraPreview: a.figraPreview != "",
+				prefs:        a.preferencesOpen,
+				paletteOpen:  a.commandPaletteOpen,
+				editing:      a.editing(),
+				pdfTOC:       a.pdfTOCOpen,
+				page:         a.page,
+				hasLasso:     len(a.drawing.selected) > 0 || len(a.drawing.lasso) > 0,
+				drawActive:   a.drawing.tool != panTool,
+				cardMenu:     a.cardMenuOpen,
+				hasBook:      a.bookID != "",
+				wide:         wide,
+				mode:         a.mode,
+				layout:       a.settings.LayoutMode(),
+				shortcutRev:  a.shortcutRev,
 			}
 		})
 		ui.Dynamic(func() {
@@ -193,6 +195,9 @@ func (a *workspace) view() {
 				ui.Shortcut(0, ui.KeyEscape, closePreview)
 				ui.Shortcut(0, ui.KeyLeft, func() { a.stepPreviewImage(-1); a.notify() })
 				ui.Shortcut(0, ui.KeyRight, func() { a.stepPreviewImage(1); a.notify() })
+			case k.figraPreview:
+				ui.Shortcut(0, ui.KeyBack, a.closeFigraPreview)
+				ui.Shortcut(0, ui.KeyEscape, a.closeFigraPreview)
 			case k.prefs:
 				closeSettings := func() {
 					a.preferencesOpen = false
@@ -658,6 +663,39 @@ func (a *workspace) view() {
 							}
 							a.imageView(p, dk.width, dk.height)
 						})
+					})
+			})
+		})
+
+		figraOpenMemo := ui.NewMemo(func() bool {
+			a.trackUI()
+			return a.figraPreview != ""
+		})
+		ui.Show(figraOpenMemo, func() {
+			getDims := func() (float32, float32, bool) {
+				dk := dimsKey.Get()
+				return dk.width, dk.height, dk.dark
+			}
+			var stepPrev, stepNext func()
+			ui.Overlay(func() {
+				ui.Box().Key("figra-modal-host").Style(s.Dynamic(func() s.Attr {
+					in := safe.Get()
+					return s.Of(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Padding(in.Top, in.Right, in.Bottom, in.Left))
+				})).Modal().
+					OverlayShortcut(0, ui.KeyEscape, a.closeFigraPreview).
+					OverlayShortcut(0, ui.KeyBack, a.closeFigraPreview).
+					OverlayShortcut(0, ui.KeyLeft, func() {
+						if stepPrev != nil {
+							stepPrev()
+						}
+					}).
+					OverlayShortcut(0, ui.KeyRight, func() {
+						if stepNext != nil {
+							stepNext()
+						}
+					}).
+					Children(func() {
+						stepPrev, stepNext = a.figraPreviewView(getDims, ui.Untrack(func() string { return a.figraPreview }), a.closeFigraPreview)
 					})
 			})
 		})
