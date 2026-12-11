@@ -42,7 +42,7 @@ var folioFallbackVersion = func() string {
 			return v
 		}
 	}
-	return "0.3.7"
+	return "0.4.0"
 }()
 
 const (
