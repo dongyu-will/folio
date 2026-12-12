@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FIGRA_DIR="${FIGRA_DIR:-/Users/dongyu/Documents/figra}"
+FIGRA_DIR="${FIGRA_DIR:-$(cd "$ROOT_DIR/.." && pwd)/figra}"
 
 if [ ! -d "$FIGRA_DIR" ]; then
-  echo "figra repo not found at $FIGRA_DIR (set FIGRA_DIR to override)" >&2
+  echo "figra repo not found at $FIGRA_DIR (clone figra alongside folio or set FIGRA_DIR=/path/to/figra)" >&2
   exit 1
 fi
 

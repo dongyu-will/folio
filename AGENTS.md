@@ -55,6 +55,7 @@ Also:
 
 - Local MyGo docs (`go list -m -f '{{.Dir}}' github.com/egoist/mygo`): `docs/ui/views.md`, `docs/ui/testing.md`, `docs/ui/motion.md`, `docs/ui/transitions.md`, `docs/ui/overlays.md`, `docs/ui/performance.md`, and `AGENTS.md`.
 - Folio reactive hub (`workspace.go`): `ensureReactive`, `syncSignals`, `trackUI` / `trackCanvas` / `trackPDF` / `trackInk`, `notify` / `notifyCanvas` / `notifyPDF` / `notifyInk` / `notifyAll`, and `updateUI`.
+- Math & Figra subsystem: `internal/mathfmt` (embedded wazero RaTeX/Figra WASM + KaTeX fonts, bounded LRU caches), `math_render.go` (vector math & viewport-clamped pattern fills), `math_view.go` (rich math & interactive Figra session overlay), and `figraPalette` (`theme.go`).
 
 ## Project Docs (Read On Demand)
 
@@ -65,7 +66,7 @@ Also:
 
 Before building a custom widget or helper, check MyGo `ui` primitives (`ui.List`, `ui.PopoverBase`, `ui.Menu`, `ui.SelectBase`, `PopoverMenuButton`, `ui.TokenField`, `ui.ScrubOptions`) and Folio's shared builders (`theme.go`, `settings_view.go`, `motion.go`) — **always prefer existing primitives over duplicating UI logic**.
 
-- **Codify Mechanical Invariants in Tests**: Encode reactive hygiene (`Untracked()`, `OwnedWrites()`, `StaticEffects()`), virtualization (`Stats().Made`), theme/root parity, motion/reduce-motion settling, shortcuts, AST token/motion/JSON checks (`invariants_test.go`), and persistence invariants in `workspace_interaction_test.go`, `motion_test.go`, `motion_bench_test.go`, and `internal/notebook/*_test.go` using `ui.NewTester`'s deterministic virtual clock (`tt.Frame()`, `tt.Advance(d)`) for UI timing.
+- **Codify Mechanical Invariants in Tests**: Encode reactive hygiene (`Untracked()`, `OwnedWrites()`, `StaticEffects()`), virtualization (`Stats().Made`), theme/root parity, motion/reduce-motion settling, shortcuts, AST token/motion/JSON checks (`invariants_test.go`), math/Figra rendering (`math_view_test.go`, `math_render_test.go`, `internal/mathfmt/*_test.go`), and persistence invariants in `workspace_interaction_test.go`, `motion_test.go`, `motion_bench_test.go`, and `internal/notebook/*_test.go` using `ui.NewTester`'s deterministic virtual clock (`tt.Frame()`, `tt.Advance(d)`) for UI timing.
 - **Scoped Reactive Channels & Main-Thread Discipline**: Marshal background work through `a.updateUI` / `c.Post` / `win.Update`, wire every new `sig*` in both `ensureReactive` and `syncSignals`, and notify only the narrowest channel (`notify`, `notifyCanvas`, `notifyPDF`, `notifyInk`).
 - **Friendly Errors & Local Data Integrity**: Sanitize all user-facing errors through `friendlyError` (`errors_ui.go`); persist files atomically via `notebook.WriteFile`, ink strokes via `drawingWriter` journal, and WebDAV passwords exclusively in `mygo.Secrets`.
 - **Repo & Comment Hygiene**: Delete dead code, unused `resources/figma/*.svg` assets, and stale comments whenever a feature or layout changes; keep code comments focused on concise "why" invariants.
@@ -74,6 +75,7 @@ Before building a custom widget or helper, check MyGo `ui` primitives (`ui.List`
 ## Verification & Local Dev Workflow
 
 - **macOS Native Helpers**: Before first `dev` or after editing `scripts/render-*.swift`, run `sh scripts/build-ink.sh` (`go tool mygo build` runs `mygo.json`'s `buildCommand` automatically).
+- **Figra WASM Rebuild (Optional)**: When updating `internal/mathfmt/figra_abi.wasm` from a sibling `figra` checkout (or `FIGRA_DIR=/path/to/figra`), run `sh scripts/build-figra.sh`.
 - **Local Dev & Builds**: `go tool mygo dev` (macOS hot reload), `go tool mygo dev -platform android`, `go tool mygo build` (macOS `.app`/`.dmg`), `go tool mygo build -platform android/arm64` (Android arm64 APK); use `MGNOTE_DATA_DIR` to isolate local data during testing.
 - **Formatting & Static Gate**: Run `gofmt -w .` after Go edits, then run `make check` (`gofmt -l .`, `go vet ./...`, `go tool mygo vet`, `go test -count=1 ./...`) before handoff.
 - **Hot-Path Perf Gate**: After mindmap, outline, modal, or motion changes, run `go test -bench=. -benchmem -run=^$ .` (`motion_bench_test.go`) to verify pan, selection, modal, and idle allocations.

@@ -10,7 +10,7 @@
 
 ## 2. Scale & Domain Rules
 
-- **Large-Notebook & Long-PDF Scale**: Virtualize sidebar lists, `大纲流` outline streams, PDF thumbnails, and uncapped PDF search hits via `ui.List` + O(1) `ui.NewSelector`; viewport-cull mindmap nodes; bound decoded images/thumbnails with byte-budget LRU caches (`media_view.go`, `releaseMemoryCaches`).
+- **Large-Notebook & Long-PDF Scale**: Virtualize sidebar lists, `大纲流` outline streams, PDF thumbnails, and uncapped PDF search hits via `ui.List` + O(1) `ui.NewSelector`; viewport-cull mindmap nodes; bound decoded images/thumbnails (`media_view.go`, `releaseMemoryCaches`) and compiled math/Figra layouts (`internal/mathfmt`, `math_render.go`) with LRU caches.
 - **Non-Destructive Incremental Import**: Support `.marginpkg`, `.marginnotes`, and `.pdf` (including extensionless magic-byte detection and >512 MB PDFs); render readable note cards before heavy attachments complete; preserve local edits, `user-*` notes, and deduplicated media across re-imports; decouple SQLite cursors from slow PencilKit ink rasterization.
 - **Canonical Taxonomy & Terminology**:
   - 3 Layout Styles (`GraphLayout`): `卡片树` (`cards`), `专题框架` (`board`), `大纲流` (`outline`).
@@ -31,3 +31,4 @@
 - **PDF & Split**: Draggable horizontal/vertical split with persisted `SplitRatioH`/`SplitRatioV`, adjustable ink margin (`PDFMarginOpen`/`PDFMargin`), smart night inversion (`PDFNight`), pure-Go text search with virtualized hits, TOC popover, thumbnail strip, and fast page turns retaining the previous page frame while loading.
 - **Ink & Stylus**: Pressure-sensitive vector strokes, undo/redo, hold-to-snap shape regularization, lasso recolor/delete, PDF box excerpt to note, and Android stylus/pen-zone exclusion so UI chrome never triggers stray ink.
 - **Reader & Editor**: Note detail/editor modal with calibrated Cocoa-HTML rich spans, inline image lightbox, `TokenField` tags, and top-layer `statusToast` above all modals.
+- **Math & Interactive Figra Diagrams**: Render offline LaTeX (`$...$` inline with verbatim source selection, `$$...$$` display with copy action) and fenced `figra` vector diagrams across reader, mindmap cards, and outline via embedded `internal/mathfmt` WASM + KaTeX fonts, with fullscreen 2D/3D pan/zoom/orbit, interactive points, parameter sliders, step-by-step playback, and non-blocking syntax/runtime error cards.

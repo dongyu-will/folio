@@ -267,33 +267,174 @@ func figraFittedRect(rect ui.Rect, fig mathfmt.FigraRender) (ox, oy, sc, drawW, 
 	return ox, oy, sc, drawW, drawH
 }
 
-func paintFigraPatternFill(p *ui.Painter, path *ui.Path, fill *mathfmt.FigraFill, fillColor style.Color, sc float32) {
-	if fill.BackgroundOpacity > 0 {
-		p.FillPath(path, fillColor.Alpha(float32(fill.BackgroundOpacity)))
+func clampPatternBounds(raw, clip ui.Rect) ui.Rect {
+	if raw.Empty() || clip.Empty() {
+		return ui.Rect{}
 	}
-	bounds := path.Bounds()
-	if bounds.W <= 0 || bounds.H <= 0 {
+	b := raw.Intersect(clip)
+	if b.Empty() ||
+		math.IsNaN(float64(b.X)) || math.IsNaN(float64(b.Y)) ||
+		math.IsNaN(float64(b.W)) || math.IsNaN(float64(b.H)) ||
+		math.IsInf(float64(b.X), 0) || math.IsInf(float64(b.Y), 0) ||
+		math.IsInf(float64(b.W), 0) || math.IsInf(float64(b.H), 0) {
+		return ui.Rect{}
+	}
+	return b
+}
+
+func patternGridStart(rawMin, clipMin, margin, spacing float32) float32 {
+	base := float64(rawMin) + float64(spacing)/2
+	limit := float64(clipMin - margin)
+	if limit <= base {
+		return float32(base)
+	}
+	sp := float64(spacing)
+	if math.IsNaN(base) || math.IsInf(base, 0) || (limit-base)/sp > 1e12 {
+		return clipMin
+	}
+	k := math.Floor((limit - base) / sp)
+	return float32(base + k*sp)
+}
+
+func buildDotPatternPath(raw, bounds ui.Rect, spacing, radius float32) (ui.Path, int) {
+	var dots ui.Path
+	if bounds.Empty() || spacing <= 0 || radius <= 0 ||
+		math.IsNaN(float64(spacing)) || math.IsInf(float64(spacing), 0) ||
+		math.IsNaN(float64(radius)) || math.IsInf(float64(radius), 0) {
+		return dots, 0
+	}
+	// Cap the boundary search margin by spacing: any dot with radius >= spacing*sqrt(2)/2
+	// already covers the entire cell, so scanning farther than 1 spacing adds only redundant circles.
+	margin := min(radius, spacing)
+	startX := patternGridStart(raw.X, bounds.X, margin, spacing)
+	startY := patternGridStart(raw.Y, bounds.Y, margin, spacing)
+	endX := bounds.X + bounds.W + margin
+	endY := bounds.Y + bounds.H + margin
+	if bounds.X+bounds.W == raw.X+raw.W {
+		endX = max(endX, bounds.X+bounds.W+spacing)
+	}
+	if bounds.Y+bounds.H == raw.Y+raw.H {
+		endY = max(endY, bounds.Y+bounds.H+spacing)
+	}
+	count := 0
+	for yi := 0; ; yi++ {
+		y := startY + float32(yi)*spacing
+		if y > endY {
+			break
+		}
+		for xi := 0; ; xi++ {
+			x := startX + float32(xi)*spacing
+			if x > endX {
+				break
+			}
+			dots.Circle(x, y, radius)
+			count++
+		}
+	}
+	return dots, count
+}
+
+func buildHatchLinesPath(raw, bounds ui.Rect, angleDeg, spacing, strokeW float32) (ui.Path, int) {
+	var lines ui.Path
+	if bounds.Empty() || spacing <= 0 ||
+		math.IsNaN(float64(spacing)) || math.IsInf(float64(spacing), 0) ||
+		math.IsNaN(float64(angleDeg)) || math.IsInf(float64(angleDeg), 0) {
+		return lines, 0
+	}
+	rad := float64(angleDeg) * math.Pi / 180.0
+	dx := math.Cos(rad)
+	dy := math.Sin(rad)
+	nx, ny := -dy, dx
+
+	corners := [4][2]float64{
+		{float64(bounds.X), float64(bounds.Y)},
+		{float64(bounds.X + bounds.W), float64(bounds.Y)},
+		{float64(bounds.X), float64(bounds.Y + bounds.H)},
+		{float64(bounds.X + bounds.W), float64(bounds.Y + bounds.H)},
+	}
+	pMin, pMax := math.Inf(1), math.Inf(-1)
+	tMin, tMax := math.Inf(1), math.Inf(-1)
+	for _, c := range corners {
+		p := c[0]*nx + c[1]*ny
+		t := c[0]*dx + c[1]*dy
+		pMin = min(pMin, p)
+		pMax = max(pMax, p)
+		tMin = min(tMin, t)
+		tMax = max(tMax, t)
+	}
+	sp := float64(spacing)
+	pad := 0.0
+	if strokeW > 0 && !math.IsNaN(float64(strokeW)) && !math.IsInf(float64(strokeW), 0) {
+		pad = min(float64(strokeW)/2, sp)
+	}
+	pLo := pMin - pad
+	pHi := pMax + pad
+
+	// Anchor phase to raw bounds center so clipping never shifts visible hatch lines.
+	rawCx := float64(raw.X) + float64(raw.W)/2
+	rawCy := float64(raw.Y) + float64(raw.H)/2
+	p0 := rawCx*nx + rawCy*ny
+	if math.IsNaN(p0) || math.IsInf(p0, 0) || math.Abs(pLo-p0)/sp > 1e12 {
+		p0 = pLo
+	}
+
+	kStart := int64(math.Ceil((pLo - p0) / sp))
+	kEnd := int64(math.Floor((pHi - p0) / sp))
+	if kEnd < kStart {
+		return lines, 0
+	}
+	count := 0
+	for k := kStart; k <= kEnd; k++ {
+		p := p0 + float64(k)*sp
+		x0 := float32(p*nx + tMin*dx)
+		y0 := float32(p*ny + tMin*dy)
+		x1 := float32(p*nx + tMax*dx)
+		y1 := float32(p*ny + tMax*dy)
+		lines.MoveTo(x0, y0).LineTo(x1, y1)
+		count++
+	}
+	return lines, count
+}
+
+func paintFigraPatternFill(p *ui.Painter, path *ui.Path, clip ui.Rect, fill *mathfmt.FigraFill, fillColor style.Color, sc float32) {
+	rawBounds := path.Bounds()
+	bounds := clampPatternBounds(rawBounds, clip)
+	if bounds.Empty() {
 		return
 	}
-	patColor := fillColor.Alpha(float32(clamp(float32(fill.Opacity), 0, 1)))
-	spacing := max(float32(3), float32(fill.Pattern.SpacingPx)*sc)
+	if fill.BackgroundOpacity > 0 {
+		p.FillPath(path, fillColor.Alpha(clamp(float32(fill.BackgroundOpacity), 0, 1)))
+	}
+	patColor := fillColor.Alpha(clamp(float32(fill.Opacity), 0, 1))
+	spacing := float32(fill.Pattern.SpacingPx) * sc
+	if math.IsNaN(float64(spacing)) || math.IsInf(float64(spacing), 0) || spacing < 3 {
+		spacing = 3
+	}
 
 	p.ClipPath(path, func() {
 		switch fill.Pattern.Kind {
 		case "dots":
-			r := max(float32(0.8), float32(fill.Pattern.RadiusPx)*sc)
-			var dots ui.Path
-			for y := bounds.Y + spacing/2; y <= bounds.Y+bounds.H+spacing; y += spacing {
-				for x := bounds.X + spacing/2; x <= bounds.X+bounds.W+spacing; x += spacing {
-					dots.Circle(x, y, r)
-				}
+			r := float32(fill.Pattern.RadiusPx) * sc
+			if math.IsNaN(float64(r)) || r < 0.8 {
+				r = 0.8
 			}
-			p.FillPath(&dots, patColor)
+			// A square grid of spacing s is completely covered when r >= s*sqrt(2)/2.
+			if math.IsInf(float64(r), 1) || float64(r) >= float64(spacing)*math.Sqrt2/2 {
+				p.FillPath(path, patColor)
+				return
+			}
+			dots, count := buildDotPatternPath(rawBounds, bounds, spacing, r)
+			if count > 0 {
+				p.FillPath(&dots, patColor)
+			}
 		case "hatch", "crosshatch":
-			sw := max(float32(0.8), float32(fill.Pattern.StrokeWidth)*sc)
-			paintHatchLines(p, bounds, float32(fill.Pattern.AngleDeg), spacing, sw, patColor)
+			sw := float32(fill.Pattern.StrokeWidth) * sc
+			if math.IsNaN(float64(sw)) || math.IsInf(float64(sw), 0) || sw < 0.8 {
+				sw = 0.8
+			}
+			paintHatchLines(p, rawBounds, bounds, float32(fill.Pattern.AngleDeg), spacing, sw, patColor)
 			if fill.Pattern.Kind == "crosshatch" {
-				paintHatchLines(p, bounds, float32(fill.Pattern.AngleDeg)+90, spacing, sw, patColor)
+				paintHatchLines(p, rawBounds, bounds, float32(fill.Pattern.AngleDeg)+90, spacing, sw, patColor)
 			}
 		default:
 			p.FillPath(path, patColor)
@@ -301,20 +442,10 @@ func paintFigraPatternFill(p *ui.Painter, path *ui.Path, fill *mathfmt.FigraFill
 	})
 }
 
-func paintHatchLines(p *ui.Painter, bounds ui.Rect, angleDeg, spacing, strokeW float32, col style.Color) {
-	rad := float64(angleDeg) * math.Pi / 180.0
-	dx := float32(math.Cos(rad))
-	dy := float32(math.Sin(rad))
-	nx, ny := -dy, dx
-
-	cx := bounds.X + bounds.W/2
-	cy := bounds.Y + bounds.H/2
-	halfDiag := float32(math.Hypot(float64(bounds.W), float64(bounds.H))) / 2
-	var lines ui.Path
-	for off := -halfDiag; off <= halfDiag; off += spacing {
-		px := cx + nx*off
-		py := cy + ny*off
-		lines.MoveTo(px-dx*halfDiag, py-dy*halfDiag).LineTo(px+dx*halfDiag, py+dy*halfDiag)
+func paintHatchLines(p *ui.Painter, raw, bounds ui.Rect, angleDeg, spacing, strokeW float32, col style.Color) {
+	lines, count := buildHatchLinesPath(raw, bounds, angleDeg, spacing, strokeW)
+	if count == 0 {
+		return
 	}
 	p.StrokePath(&lines, strokeW, col)
 }
@@ -336,7 +467,7 @@ func applyDash(path *ui.Path, dash mathfmt.FigraDash, sc float32) {
 	}
 }
 
-func paintFigraItem(p *ui.Painter, ox, oy, sc float32, bgHex string, defaultInk style.Color, item mathfmt.FigraItem) {
+func paintFigraItem(p *ui.Painter, ox, oy, sc float32, clip ui.Rect, bgHex string, defaultInk style.Color, item mathfmt.FigraItem) {
 	switch item.Kind {
 	case "fill":
 		if item.FillSpec == nil {
@@ -351,7 +482,7 @@ func paintFigraItem(p *ui.Painter, ox, oy, sc float32, bgHex string, defaultInk 
 		if item.FillSpec.Pattern.Kind == "" || item.FillSpec.Pattern.Kind == "solid" {
 			p.FillPath(path, col.Alpha(clamp(float32(item.FillSpec.Opacity), 0, 1)))
 		} else {
-			paintFigraPatternFill(p, path, item.FillSpec, col, sc)
+			paintFigraPatternFill(p, path, clip, item.FillSpec, col, sc)
 		}
 	case "path":
 		if item.Stroke == nil {
@@ -496,9 +627,10 @@ func paintFigraDiagram(p *ui.Painter, rect ui.Rect, fig mathfmt.FigraRender, def
 	if sc <= 0 {
 		return
 	}
+	diagramRect := ui.Rect{X: ox, Y: oy, W: drawW, H: drawH}
 	if fig.Background != "" {
 		bg := decodeHexColor(fig.Background, defaultInk)
-		p.Fill(ui.Rect{X: ox, Y: oy, W: drawW, H: drawH}, bg, 0)
+		p.Fill(diagramRect, bg, 0)
 	}
 
 	var clipRect ui.Rect
@@ -520,14 +652,15 @@ func paintFigraDiagram(p *ui.Painter, rect ui.Rect, fig mathfmt.FigraRender, def
 			for i < len(fig.Items) && fig.Items[i].Clipped {
 				i++
 			}
+			clippedVisible := diagramRect.Intersect(clipRect)
 			p.Clip(clipRect, 0, func() {
 				for j := start; j < i; j++ {
-					paintFigraItem(p, ox, oy, sc, fig.Background, defaultInk, fig.Items[j])
+					paintFigraItem(p, ox, oy, sc, clippedVisible, fig.Background, defaultInk, fig.Items[j])
 				}
 			})
 			continue
 		}
-		paintFigraItem(p, ox, oy, sc, fig.Background, defaultInk, fig.Items[i])
+		paintFigraItem(p, ox, oy, sc, diagramRect, fig.Background, defaultInk, fig.Items[i])
 		i++
 	}
 }

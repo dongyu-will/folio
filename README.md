@@ -18,6 +18,7 @@
 - **3 种脑图与大纲视图 & 背诵遮罩**：提供卡片树、专题框架、大纲流三种形态，支持全文搜索、自动显隐导航缩略图、卡片—PDF 双向跳页，以及画布卡片、大纲、详情页与 PDF 遮罩联动的统一背诵模式。
 - **PDF 分屏与框选摘录**：支持横/竖屏自适应分屏、目录跳转、深色模式夜间智能反色、可调页边留白批注；框选摘录可直接生成带剪裁图片与页码定位的笔记卡片。
 - **压感手写与触控笔适配**：内置压感钢笔、荧光笔、整笔/局部橡皮、套索改色与删除及图形自动规整，支持 Android 触控笔低延迟采样与防误触。
+- **离线 LaTeX 公式与交互式 Figra 图表**：内置纯 Go WASM 排版引擎（`internal/mathfmt`）与 KaTeX 字体，支持行内/块级 LaTeX 公式原生渲染与源码复制，以及支持 2D/3D 平移缩放旋转、交互点拖拽、参数滑块与分步演示的 `figra` 矢量图表。
 - **主题、导出与更新**：提供浅色 / 深色 / 跟随系统主题、带图 Markdown（`.zip`）导出、WebDAV 增量同步，以及应用内自动更新检查与安装。
 
 ## 平台支持
@@ -68,18 +69,18 @@ go tool mygo build -platform android
 ### 运行测试
 
 ```sh
-go test ./...
-go vet ./...
+make check   # 运行 gofmt 检查、go vet、go tool mygo vet 与 go test -count=1 ./...
 ```
 
 ## 核心目录
 
 ```text
 .
-├── *.go                  # 应用入口、脑图/大纲/PDF 视图、手写墨迹与更新逻辑
+├── *.go                  # 应用入口、脑图/大纲/PDF 视图、公式/Figra 渲染、手写墨迹与更新逻辑
+├── internal/mathfmt/     # 内嵌 RaTeX + Figra WASM 引擎与 KaTeX 字体资源
 ├── internal/notebook/    # .marginpkg/.marginnotes 解析、PencilKit 光栅化、分片存储与导出
 ├── internal/androidopen/ # Android 原生插件（PdfRenderer、触控笔桥接、Intent 与启动遮罩）
-├── scripts/              # macOS PDFKit / PencilKit Swift 渲染器与编译脚本
+├── scripts/              # macOS PDFKit / PencilKit Swift 渲染器、Windows PDF 助手与 Figra WASM 编译脚本（build-figra.sh）
 ├── resources/            # 应用图标与内嵌 SVG 图标资源
 └── mygo.json             # MyGo 应用配置、文件关联与自动更新配置
 ```

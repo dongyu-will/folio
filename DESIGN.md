@@ -9,6 +9,7 @@
 - **Text & Hairlines**: `ink` (primary), `secondary` (body/muted), `quiet` (meta/placeholders); crisp dividers `rule`, `border`, `edge`.
 - **Accent & Semantic Roles**: Signature blue `accent` (`#0a66ff` / `#3b8bff`) with top-to-bottom gradient (`accentTop` → `accentBot`), `onAccent`, `tint` / `tintBorder`; destructive `danger` + `dangerWash`.
 - **MarginNote Content Calibration**: Map note colors `0..15` via `cardThemeFor` (`mnCardLight` / `mnCardDark`) and normalize imported HTML highlight inks via `richTextColor` / `richBgColor` for WCAG-clean contrast in both Light and Dark modes.
+- **Figra Diagram Tokens**: Source all Figra semantic colors (`canvas_bg`, `axis`, `grid`, curves, fills, point markers, labels) from `figraPalette(p)` in `theme.go` so inline diagrams and interactive overlays track Light/Dark modes seamlessly.
 
 ## 2. Native Materials, Surfaces & Controls (`theme.go`, `settings_view.go`)
 
@@ -16,10 +17,10 @@
 - **Controls**: `primaryButton` / `accentButton` render `accentTop → accentBot` vertical gradient with `1px` inset top specular bevel and `pressPoseAttr`; `pillButton`, `iconButton`, and `settingButton` use `p.elevated` + `p.border` + `p.specular` inset bevel when elevated (ghost on hover/press otherwise, `dangerWash`/`danger` for destructive); `segmentsSized` builds on `ui.SegmentedBase` with `p.inputBg` tracks and shared-geometry sliding `trSegmentPill`; `settingSwitch` wraps `mobile.Switch`.
 - **Modals & Settings Groups**: Compute modal sizing via `modalDimensions(...)` (`Radius(16)`, `p.modalShadow`, `p.scrim`, `trScrim` + `trModalCard`); group Settings rows inside `settingGroup` (`Radius(12)`, `p.canvas`, `p.rule`) separated by `horizontalRule(p)`.
 
-## 3. Layout Rhythm, Breakpoints & Z-Index Layering (`native_view.go`, `sidebar_view.go`, `reader_view.go`, `mindmap_canvas_view.go`, `mindmap_card_view.go`, `ink_view.go`, `pdf_view.go`)
+## 3. Layout Rhythm, Breakpoints & Z-Index Layering (`native_view.go`, `sidebar_view.go`, `reader_view.go`, `math_view.go`, `mindmap_canvas_view.go`, `mindmap_card_view.go`, `ink_view.go`, `pdf_view.go`)
 
 - **Breakpoints & Touch Targets**: `wide := width >= 700` toggles `240px` desktop sidebar vs `55px` mobile header; respect `c.SafeArea()` insets; `pillButton`/`iconButton` use `34px` desktop / `38px` mobile (`isMobilePlatform()`), while `settingButtonHeight(a.touchUI())` uses `30px` desktop / `36px` touch.
-- **Predictable Z-Index Ladder**: `0–1` base canvas/preview media, `2` desktop sidebar / graph nodes / preview header, `3` PDF loading pill / node badges, `4` ink dock, `5` minimap & bottom-left controls, `6–7` floating card bars; persistent desktop overlay hosts (`IgnoreInput` when closed): `10–11` note modal, `20–21` settings modal; top-layer `ui.Overlay` hosts: narrow `mobile.Drawer` / `mobile.Sheet`, image lightbox (`25`), and `statusToast` (`ui.ToastViewportBase` on MyGo's `layerTop` with `.KeepFocus()`, always above settings/modals/sheets/palette).
+- **Predictable Z-Index Ladder**: `0–1` base canvas/preview media, `2` desktop sidebar / graph nodes / preview header, `3` PDF loading pill / node badges, `4` ink dock, `5` minimap & bottom-left controls, `6–7` floating card bars; persistent desktop overlay hosts (`IgnoreInput` when closed): `10–11` note modal, `20–21` settings modal; top-layer `ui.Overlay` hosts: narrow `mobile.Drawer` / `mobile.Sheet`, image lightbox (`25`), interactive `figra-modal-host`, command palette, and `statusToast` (`ui.ToastViewportBase` on MyGo's `layerTop` with `.KeepFocus()`, always above settings/modals/sheets/palette).
 
 ## 4. Typography & Radius Ladder (`theme.go`, `settings_view.go`, `native_view.go`)
 
