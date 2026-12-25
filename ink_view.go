@@ -141,7 +141,18 @@ func (d *drawingState) strokes(key string) []inkStroke {
 	return d.data.Pages[key]
 }
 
+func (a *workspace) drawingSyncBlocked() bool {
+	if !a.webdavBusy {
+		return false
+	}
+	a.showMessage("正在同步云端笔记，请稍候再修改手写批注", false)
+	return true
+}
+
 func (a *workspace) saveDrawing(next notebook.Drawing) bool {
+	if a.drawingSyncBlocked() || a.busy {
+		return false
+	}
 	if err := a.drawing.loadErr; err != nil {
 		a.showError(err)
 		return false
@@ -178,7 +189,7 @@ func pushDrawing(stack []notebook.Drawing, data notebook.Drawing) []notebook.Dra
 }
 
 func (a *workspace) commitDrawing(next notebook.Drawing) bool {
-	if a.busy || a.bookID == "" {
+	if a.drawingSyncBlocked() || a.busy || a.bookID == "" {
 		return false
 	}
 	if !a.saveDrawing(next) {
@@ -211,7 +222,7 @@ func (a *workspace) commitStrokes(key string, next []inkStroke) {
 }
 
 func (a *workspace) stepDrawing(undo bool) {
-	if a.busy {
+	if a.drawingSyncBlocked() || a.busy {
 		return
 	}
 	d := &a.drawing
@@ -301,17 +312,26 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 			return false
 		}
 		tool := d.tool
+		autoPen := false
 		if isPenEraser {
 			if tool != partialEraser {
 				tool = strokeEraser
 			}
 		} else if tool == panTool && ev.Pointer == ui.PointerPen && a.stylusAutoDraw() {
 			tool = penTool
-			d.tool = penTool
+			autoPen = true
 		}
 		if tool == panTool || ev.Pointer == ui.PointerTouch && tool != excerptTool && tool != lassoTool ||
 			key != "" && tool == lassoTool || key == "" && tool == excerptTool {
 			return false
+		}
+		if a.webdavBusy {
+			a.drawingSyncBlocked()
+			a.notify()
+			return false
+		}
+		if autoPen {
+			d.tool = penTool
 		}
 		width := d.penWidth
 		if width == 0 {
@@ -634,7 +654,14 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 			s.Align(s.Center), s.Gap(10), trFloatingBarStatic,
 		).Children(func() {
 			if d.loadErr != nil {
-				inkRetryPill(p, "ink-load-retry", "手写读取异常 · 重试", func() { a.loadDrawing(a.bookID); a.notifyAll() })
+				inkRetryPill(p, "ink-load-retry", "手写读取异常 · 重试", func() {
+					if a.drawingSyncBlocked() || a.busy {
+						a.notify()
+						return
+					}
+					a.loadDrawing(a.bookID)
+					a.notifyAll()
+				})
 			} else if d.saveFailed {
 				inkRetryPill(p, "ink-save-retry", "有未保存笔迹 · 重试", func() { a.saveDrawing(d.data); a.notify() })
 			}

@@ -1006,6 +1006,7 @@ func (s *Store) DeleteBook(bookID string) (Library, error) {
 	}
 	_ = os.Remove(filepath.Join(s.booksDir(), removedFile))
 	s.deleteDrawing(bookID)
+	s.clearWebDAVDrawingBaselineLocked(drawingFileName(bookID))
 	s.gcMedia(library.Books)
 	s.gcDocuments(library.Books)
 	return library, nil

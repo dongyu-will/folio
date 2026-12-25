@@ -530,6 +530,7 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		return failWithRollback(fmt.Errorf("无法读取备份设置：%w", err))
 	}
 	_ = os.Remove(s.legacyPath())
+	_ = os.Remove(filepath.Join(s.dir, webdavSyncStateFile))
 	_ = os.RemoveAll(backupOldDir)
 	return lib, settings, nil
 }

@@ -1122,3 +1122,100 @@ func TestWebDAVSecretScopingClearRestoreAndSessionFallback(t *testing.T) {
 		t.Fatalf("expected session password not leaked to different endpoint, got %q", got)
 	}
 }
+
+func TestDrawingWritesBlockedWhileWebDAVSyncBusy(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "ink-sync-guard",
+		Title: "同步护栏",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "笔记", Body: "正文"}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	s1 := inkStroke{Color: "#111111", Width: 2, Points: []inkPoint{{X: 1, Y: 1}, {X: 5, Y: 5}}}
+	dNext := notebook.Drawing{Ink: []inkStroke{s1}}
+	const wantMsg = "正在同步云端笔记，请稍候再修改手写批注"
+
+	app.webdavBusy = true
+	app.drawing.undo = []notebook.Drawing{dNext}
+	app.drawing.dockOpen = true
+	app.drawing.saveFailed = true
+	app.drawing.tool = penTool
+
+	if app.saveDrawing(dNext) {
+		t.Fatal("expected saveDrawing blocked while webdavBusy=true")
+	}
+	if app.message != wantMsg {
+		t.Fatalf("expected sync-block toast %q after saveDrawing, got %q", wantMsg, app.message)
+	}
+	app.message = ""
+	if app.commitDrawing(dNext) {
+		t.Fatal("expected commitDrawing blocked while webdavBusy=true")
+	}
+	if app.message != wantMsg || len(app.drawing.data.Ink) != 0 {
+		t.Fatalf("expected commitDrawing rejected cleanly, msg=%q ink=%+v", app.message, app.drawing.data.Ink)
+	}
+	app.message = ""
+	app.stepDrawing(true)
+	if app.message != wantMsg || len(app.drawing.undo) != 1 {
+		t.Fatalf("expected stepDrawing rejected cleanly, msg=%q undo=%d", app.message, len(app.drawing.undo))
+	}
+	app.message = ""
+	pressEv := ui.PointerEvent{Kind: ui.PointerPress, Pointer: ui.PointerMouse, Button: 0}
+	if app.inkInput(pressEv, time.Now(), "", inkPoint{X: 10, Y: 10}, 1, true) {
+		t.Fatal("expected penTool inkInput press blocked while webdavBusy=true")
+	}
+	if app.message != wantMsg || len(app.drawing.gesture.stroke.Points) != 0 {
+		t.Fatalf("expected penTool press rejected cleanly, msg=%q pts=%d", app.message, len(app.drawing.gesture.stroke.Points))
+	}
+
+	// Pan browsing press must remain unblocked without emitting the sync toast.
+	app.message = ""
+	app.drawing.tool = panTool
+	if app.inkInput(pressEv, time.Now(), "", inkPoint{X: 10, Y: 10}, 1, true) {
+		t.Fatal("expected panTool press to return false for normal scrolling")
+	}
+	if app.message != "" {
+		t.Fatalf("expected panTool press not to show sync-block toast, got %q", app.message)
+	}
+
+	// Retry pill click while webdavBusy=true must not enqueue SaveDrawingChange.
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	if err := tester.Click("有未保存笔迹 · 重试"); err != nil {
+		t.Fatalf("click ink-save-retry: %v", err)
+	}
+	if app.message != wantMsg {
+		t.Fatalf("expected ink-save-retry blocked while webdavBusy=true, got %q", app.message)
+	}
+	if _, pending := app.drawingWrites.latest(book.ID); pending {
+		t.Fatal("expected no drawingSave job enqueued while webdavBusy=true")
+	}
+
+	// syncWebDAVWithConfig keeps webdavBusy=true until completion callback finishes loading drawings.
+	app.webdavBusy = false
+	app.drawing.saveFailed = false
+	uiCh := make(chan func(), 16)
+	app.postUI = func(fn func()) { uiCh <- fn }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	app.syncWebDAVWithConfig(notebook.WebDAVConfig{BaseURL: srv.URL + "/dav"})
+	if !app.webdavBusy {
+		t.Fatal("expected webdavBusy=true while sync is running")
+	}
+	select {
+	case fn := <-uiCh:
+		if !app.webdavBusy {
+			t.Fatal("expected webdavBusy still true right before UI completion runs")
+		}
+		fn()
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sync completion callback")
+	}
+	if app.webdavBusy {
+		t.Fatal("expected webdavBusy=false after sync completion callback returned")
+	}
+}

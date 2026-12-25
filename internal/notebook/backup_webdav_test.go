@@ -995,3 +995,318 @@ func TestWebDAVURLValidationRedirectGuardAndBoundedReads(t *testing.T) {
 		t.Fatalf("unexpected on-disk restored settings: %+v err=%v", parsedOnDisk, err)
 	}
 }
+
+func TestWebDAVDrawingSyncBaselineClearsAndStrokeUnion(t *testing.T) {
+	srv, _ := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+	ctx := context.Background()
+
+	storeA, book, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	s1 := Stroke{Color: "#111111", Width: 2, Points: []InkPoint{{X: 1, Y: 1}, {X: 2, Y: 2}}}
+	s2 := Stroke{Color: "#222222", Width: 2, Points: []InkPoint{{X: 3, Y: 3}, {X: 4, Y: 4}}}
+	s3 := Stroke{Color: "#333333", Width: 2, Points: []InkPoint{{X: 5, Y: 5}, {X: 6, Y: 6}}}
+	p1 := Stroke{Color: "#aa0000", Width: 3, Points: []InkPoint{{X: 0.1, Y: 0.1}}}
+	p2 := Stroke{Color: "#00aa00", Width: 3, Points: []InkPoint{{X: 0.2, Y: 0.2}}}
+	p3 := Stroke{Color: "#0000aa", Width: 3, Points: []InkPoint{{X: 0.3, Y: 0.3}}}
+
+	// 1. Two-device sequential update: untouched Device B pulls A's newer drawing with 0 uploads.
+	if err := storeA.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	storeB := NewStore(t.TempDir())
+	if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeA.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s1, s2}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	resB, err := storeB.SyncWebDAV(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resB.UploadedFiles != 0 || resB.DownloadedFiles != 1 {
+		t.Fatalf("expected untouched storeB to download newer drawing with 0 uploads, got %+v", resB)
+	}
+	gotB, err := storeB.ReadDrawing(book.ID)
+	if err != nil || len(gotB.Ink) != 2 {
+		t.Fatalf("expected storeB to hold 2 strokes after pull, got %+v err=%v", gotB, err)
+	}
+
+	// 2. Bidirectional intentional clears.
+	if err := storeA.SaveDrawing(book.ID, Drawing{}); err != nil {
+		t.Fatal(err)
+	}
+	resClearA, err := storeA.SyncWebDAV(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resClearA.UploadedFiles != 1 {
+		t.Fatalf("expected intentional clear on storeA to upload, got %+v", resClearA)
+	}
+	resPullClearB, err := storeB.SyncWebDAV(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotClearedB, err := storeB.ReadDrawing(book.ID)
+	if err != nil || resPullClearB.DownloadedFiles != 1 || !isEmptyDrawing(gotClearedB) {
+		t.Fatalf("expected storeB cleared after pulling storeA clear, res=%+v got=%+v err=%v", resPullClearB, gotClearedB, err)
+	}
+	// Reverse direction: B adds s3, A pulls s3, B clears, A becomes empty.
+	if err := storeB.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s3}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeB.SaveDrawing(book.ID, Drawing{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if gotClearedA, err := storeA.ReadDrawing(book.ID); err != nil || !isEmptyDrawing(gotClearedA) {
+		t.Fatalf("expected storeA cleared after reverse clear sync, got=%+v err=%v", gotClearedA, err)
+	}
+
+	// 3. Concurrent canvas + PDF page stroke-union merge without duplicates.
+	baseDrawing := Drawing{Ink: []Stroke{s1}, Pages: map[string][]Stroke{"doc:0": {p1}}}
+	if err := storeA.SaveDrawing(book.ID, baseDrawing); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeA.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s1, s2}, Pages: map[string][]Stroke{"doc:0": {p1, p2}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeB.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s1, s3, s1}, Pages: map[string][]Stroke{"doc:0": {p1, p3}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for label, st := range map[string]*Store{"storeA": storeA, "storeB": storeB} {
+		got, err := st.ReadDrawing(book.ID)
+		if err != nil {
+			t.Fatalf("%s ReadDrawing: %v", label, err)
+		}
+		if len(got.Ink) != 3 || !slices.ContainsFunc(got.Ink, func(x Stroke) bool { return sameStroke(x, s1) }) ||
+			!slices.ContainsFunc(got.Ink, func(x Stroke) bool { return sameStroke(x, s2) }) ||
+			!slices.ContainsFunc(got.Ink, func(x Stroke) bool { return sameStroke(x, s3) }) {
+			t.Fatalf("%s expected canvas union {s1,s2,s3} without dupes, got %+v", label, got.Ink)
+		}
+		pg := got.Pages["doc:0"]
+		if len(pg) != 3 || !slices.ContainsFunc(pg, func(x Stroke) bool { return sameStroke(x, p1) }) ||
+			!slices.ContainsFunc(pg, func(x Stroke) bool { return sameStroke(x, p2) }) ||
+			!slices.ContainsFunc(pg, func(x Stroke) bool { return sameStroke(x, p3) }) {
+			t.Fatalf("%s expected page union {p1,p2,p3}, got %+v", label, pg)
+		}
+	}
+
+	// 4. Backup isolation: webdav-sync-state.json excluded from ExportBackupZIP and cleared on RestoreBackupZIP.
+	var zipBuf bytes.Buffer
+	if err := storeA.ExportBackupZIP(&zipBuf); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range zr.File {
+		if f.Name == webdavSyncStateFile {
+			t.Fatalf("ExportBackupZIP must not contain %s", webdavSyncStateFile)
+		}
+	}
+	backupFile := filepath.Join(t.TempDir(), "backup.zip")
+	if err := os.WriteFile(backupFile, zipBuf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(storeB.dir, webdavSyncStateFile)
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("expected %s present before restore: %v", webdavSyncStateFile, err)
+	}
+	if _, _, err := storeB.RestoreBackupZIP(backupFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s removed after restore, err=%v", webdavSyncStateFile, err)
+	}
+}
+
+func TestWebDAVDrawingSyncSafetyGuards(t *testing.T) {
+	ctx := context.Background()
+	s1 := Stroke{Color: "#111111", Width: 2, Points: []InkPoint{{X: 1, Y: 1}, {X: 2, Y: 2}}}
+	s2 := Stroke{Color: "#222222", Width: 2, Points: []InkPoint{{X: 3, Y: 3}, {X: 4, Y: 4}}}
+
+	// 1. Local ReadDrawingWithRecovery error must abort sync without wiping remote or baseline.
+	srv, dav := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+	storeA, book, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	if err := storeA.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s1, s2}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	drawPath := storeA.canvasPath(book.ID)
+	drawBackup, err := os.ReadFile(drawPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(drawPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(drawPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err == nil {
+		t.Fatal("expected SyncWebDAV to fail when local drawing read errors")
+	}
+	fileKey := drawingFileName(book.ID)
+	dav.mu.Lock()
+	remoteAfterErr := slices.Clone(dav.files["/dav/FolioSync/drawings/"+fileKey])
+	dav.mu.Unlock()
+	var parsedRemote Drawing
+	if err := json.Unmarshal(remoteAfterErr, &parsedRemote); err != nil || len(parsedRemote.Ink) != 2 {
+		t.Fatalf("expected remote drawing preserved on local read error, got %s err=%v", remoteAfterErr, err)
+	}
+	if err := os.Remove(drawPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(drawPath, drawBackup, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Deleting a book locally clears baseline and re-pulling keeps intact remote drawing.
+	srvKeyAlice := webdavServerKey(srv.URL+"/dav/FolioSync", "alice")
+	if _, err := storeA.DeleteBook(book.ID); err != nil {
+		t.Fatal(err)
+	}
+	if base := storeA.readWebDAVDrawingBaseline(srvKeyAlice); base[fileKey] != "" {
+		t.Fatalf("expected DeleteBook to remove baseline key %q, got %v", fileKey, base)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	gotRepulled, err := storeA.ReadDrawing(book.ID)
+	if err != nil || len(gotRepulled.Ink) != 2 {
+		t.Fatalf("expected re-pulled book to retain 2 remote strokes, got %+v err=%v", gotRepulled, err)
+	}
+	// Also cover stale baseline entry left over from an older client on remote-only re-pull.
+	storeC := NewStore(t.TempDir())
+	if err := storeC.writeWebDAVDrawingBaseline(srvKeyAlice, map[string]string{fileKey: sha256Hex(remoteAfterErr)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeC.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if gotC, err := storeC.ReadDrawing(book.ID); err != nil || len(gotC.Ink) != 2 {
+		t.Fatalf("expected remote-only book to ignore stale baseline and pull 2 strokes, got %+v err=%v", gotC, err)
+	}
+
+	// 3. Invalid remote drawing payloads (null, unknown fields) must not wipe local drawing.
+	for _, badPayload := range []string{"null", `{"unexpected":true}`} {
+		dav.mu.Lock()
+		dav.files["/dav/FolioSync/drawings/"+fileKey] = []byte(badPayload)
+		dav.mu.Unlock()
+		if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatalf("expected invalid remote payload %s skipped without failing sync, got %v", badPayload, err)
+		}
+		gotLocal, err := storeA.ReadDrawing(book.ID)
+		if err != nil || len(gotLocal.Ink) != 2 {
+			t.Fatalf("expected local drawing preserved against invalid payload %s, got %+v err=%v", badPayload, gotLocal, err)
+		}
+	}
+
+	// 4. Same-URL WebDAV account switch must isolate drawing sync baselines by username.
+	var acctMu sync.Mutex
+	acctFiles := map[string]map[string][]byte{
+		"alice": {},
+		"bob":   {},
+	}
+	acctSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || pass != "secret" || (user != "alice" && user != "bob") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		acctMu.Lock()
+		defer acctMu.Unlock()
+		bucket := acctFiles[user]
+		switch r.Method {
+		case "MKCOL":
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodHead:
+			if _, exists := bucket[r.URL.Path]; exists {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case http.MethodGet:
+			data, exists := bucket[r.URL.Path]
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			bucket[r.URL.Path] = body
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer acctSrv.Close()
+
+	storeSwitch, switchBook, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	if err := storeSwitch.SaveDrawing(switchBook.ID, Drawing{Ink: []Stroke{s1}}); err != nil {
+		t.Fatal(err)
+	}
+	cfgAlice := WebDAVConfig{BaseURL: acctSrv.URL + "/dav", Username: "alice", Password: "secret", Client: acctSrv.Client()}
+	cfgBob := WebDAVConfig{BaseURL: acctSrv.URL + "/dav", Username: "bob", Password: "secret", Client: acctSrv.Client()}
+	if _, err := storeSwitch.SyncWebDAV(ctx, cfgAlice); err != nil {
+		t.Fatal(err)
+	}
+	// Seed Bob's remote storage with the same book carrying s2 (different from Alice's s1).
+	bobIdx, _ := json.Marshal(makeIndex([]Book{switchBook}))
+	bobBook, _ := json.Marshal(switchBook)
+	bobDraw, _ := json.Marshal(Drawing{Ink: []Stroke{s2}})
+	acctMu.Lock()
+	acctFiles["bob"]["/dav/FolioSync/index.json"] = bobIdx
+	acctFiles["bob"]["/dav/FolioSync/books/"+bookFileName(switchBook.ID)] = bobBook
+	acctFiles["bob"]["/dav/FolioSync/drawings/"+drawingFileName(switchBook.ID)] = bobDraw
+	acctMu.Unlock()
+
+	if _, err := storeSwitch.SyncWebDAV(ctx, cfgBob); err != nil {
+		t.Fatal(err)
+	}
+	gotSwitch, err := storeSwitch.ReadDrawing(switchBook.ID)
+	if err != nil || len(gotSwitch.Ink) != 2 {
+		t.Fatalf("expected same-URL account switch to merge {s1,s2} without reusing Alice's baseline, got %+v err=%v", gotSwitch, err)
+	}
+}

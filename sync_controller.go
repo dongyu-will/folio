@@ -352,6 +352,7 @@ func (a *workspace) syncWebDAVWithConfig(cfg notebook.WebDAVConfig) {
 		return
 	}
 	a.webdavBusy = true
+	a.drawing.gesture = inkGesture{}
 	a.webdavStatus = "正在与 WebDAV 双向同步…"
 	a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.showProgress("正在与 WebDAV 同步…")
@@ -361,7 +362,7 @@ func (a *workspace) syncWebDAVWithConfig(cfg notebook.WebDAVConfig) {
 		defer cancel()
 		res, err := a.store.SyncWebDAV(ctx, cfg)
 		return func() {
-			a.webdavBusy = false
+			defer func() { a.webdavBusy = false }()
 			if err != nil {
 				a.webdavStatus = friendlyError(err)
 				a.showError(err)
