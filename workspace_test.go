@@ -180,7 +180,7 @@ func TestResolveImportArgsAndEnqueueDedup(t *testing.T) {
 		t.Fatalf("resolveImportArgs mismatch:\n got=%v\nwant=%v", got, want)
 	}
 
-	// Regular registered files go through mygo.App.OnOpenFile; directories and
+	// Regular registered files go through mygo.App.OnOpenFiles; directories and
 	// unregistered paths still go through enqueueManualImportArgs without duplication.
 	bundleDir := filepath.Join(wd, "unpacked.marginpkg")
 	regularPDF := filepath.Join(wd, "handled.pdf")

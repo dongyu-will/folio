@@ -262,6 +262,9 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 					}
 					a.selectScope(it.targetID)
 				})
+				if it.isSearch {
+					row.HighlightText(a.newSearchHighlight(p))
+				}
 				if it.targetID != "" {
 					targetID := it.targetID
 					kind := noteMenuSidebarGroup
@@ -364,6 +367,7 @@ func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.
 		layoutAttr,
 		s.BorderWidth(1),
 		selStateAttr,
+		s.Checked(s.Background(p.selectedBg), s.BorderColor(p.rule), s.TextColor(p.ink)),
 		pressPoseAttr(a.editing()),
 	).Label(label).Disabled(a.editing()).Selected(selected).FocusRingColor(p.accent).OnClick(onClick)
 	row.Children(func() {

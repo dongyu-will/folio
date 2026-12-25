@@ -178,7 +178,7 @@ func (a *workspace) richGraphNode(
 
 	buildCardContent := func() {
 		btn := ui.ButtonBase().Key("card-body").Style(style.Width(style.Fill), style.Height(style.Fill), style.Direction(style.Vertical), style.Align(style.Stretch)).
-			Label(title).Disabled(editingMemo).FocusRingColor(p.accent).
+			Label(title).HighlightText(a.newSearchHighlight(p)).Disabled(editingMemo).FocusRingColor(p.accent).
 			OnClick(func() {
 				if a.drawing.strokeConsumed {
 					a.drawing.strokeConsumed = false
@@ -372,7 +372,7 @@ func (a *workspace) richGraphNode(
 					style.Padding(padY, padX), style.Background(p.tint.Alpha(.7)),
 					trCrossfadePress,
 				).Children(func() {
-					ui.Text("点击揭晓内容").Style(
+					ui.Text("点击揭晓内容").Unselectable().Style(
 						style.FontSize(12), style.FontWeight(600),
 						style.TextColor(p.accent), style.SingleLine(true),
 					)

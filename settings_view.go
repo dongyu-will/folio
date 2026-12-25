@@ -110,6 +110,7 @@ func designToolbarButton(p palette, icon *ui.SVG, label string, size float32, fr
 		style.Hover(style.Background(p.hover), style.TextColor(p.ink)),
 		style.Pressed(style.Background(p.pressed), style.TextColor(p.ink)),
 		style.Disabled(style.TextColor(p.quiet.Alpha(.4))),
+		touchHitSlop(isMobilePlatform(), size, size),
 		pressPoseAttr(disabled),
 	).Label(label).Tooltip(label).Disabled(disabled).FocusRingColor(p.accent).OnClick(action)
 	b.Children(func() {
@@ -134,6 +135,7 @@ func (a *workspace) transferButton(p palette) {
 		style.Hover(style.Background(p.hover), style.TextColor(p.ink)),
 		style.Pressed(style.Background(p.pressed), style.TextColor(p.ink)),
 		style.Disabled(style.TextColor(p.quiet.Alpha(.4))),
+		touchHitSlop(a.touchUI(), sz, sz),
 		pressPoseAttr(false),
 	).Disabled(disabled).FocusRingColor(p.accent)
 	b.Children(func() {
@@ -387,7 +389,8 @@ func (a *workspace) settingsContent(p palette, cardW float32, closeCard func(), 
 	ui.Row().Style(style.Height(headerH), style.NoShrink(true), style.Width(style.Fill), style.Padding(0, 14, 0, 20), style.Gap(8), style.Align(style.Center)).Children(func() {
 		ui.Icon(icSettings).Style(style.Width(15), style.Height(15), style.TextColor(p.secondary))
 		ui.Text("设置").Style(style.Grow(1), style.FontSize(15), style.FontWeight(700), style.TextColor(p.ink))
-		designToolbarButton(p, icClose, "关闭设置", 30, false, false, closeCard)
+		designToolbarButton(p, icClose, "关闭设置", 30, false, false, closeCard).
+			Style(touchHitSlop(inSheet || a.touchUI(), 30, 30))
 	})
 	horizontalRule(p)
 	ui.ScrollView().Key("settings-body").Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(bodyPadV, bodyPadH), style.Gap(16)).TrackScroll(a.settingsScroll).
@@ -641,21 +644,21 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 func (a *workspace) webdavSettings(p palette, compact bool) {
 	settingGroup(p, "云端同步（WebDAV）", func() {
 		settingRow(p, compact, "服务器地址", "例如 https://dav.jianguoyun.com/dav/", func() {
-			ui.TextInput(a.sigWebDAVURL).
+			ui.TextInput(a.sigWebDAVURL).InputMethod(false).
 				Placeholder("https://dav.example.com/dav/").Key("webdav-url").
 				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
 				Label("WebDAV 服务器地址")
 		})
 		horizontalRule(p)
 		settingRow(p, compact, "账户名", "用于基础身份认证的用户名或邮箱", func() {
-			ui.TextInput(a.sigWebDAVUser).
+			ui.TextInput(a.sigWebDAVUser).InputMethod(false).
 				Placeholder("用户名").Key("webdav-user").
 				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
 				Label("WebDAV 用户名")
 		})
 		horizontalRule(p)
 		settingRow(p, compact, "应用密码", "密码加密保存在系统凭据库，不会明文写入设置文件", func() {
-			ui.TextInput(a.sigWebDAVPass).Password(true).
+			ui.TextInput(a.sigWebDAVPass).Password(true).InputMethod(false).
 				Placeholder("应用授权密码").Key("webdav-password").
 				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
 				Label("WebDAV 密码")

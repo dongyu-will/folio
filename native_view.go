@@ -96,7 +96,8 @@ func (a *workspace) view() {
 		applyTheme(sp.appearance, sp.prefs)
 	})
 
-	ui.Box().Style(
+	fileDragOver := ui.NewSignal(false)
+	rootBox := ui.Box().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(func() s.Color {
@@ -115,7 +116,13 @@ func (a *workspace) view() {
 				c.Post(func() { a.notifyPDF() })
 			}
 		}
-	}).Children(func() {
+	})
+	if !isMobilePlatform() {
+		rootBox.OnFileDragHover(func(over bool) {
+			fileDragOver.Set(over)
+		})
+	}
+	rootBox.Children(func() {
 		a.disablePenZones()
 
 		getMetrics := func() (w, h, width, height float32, wide, side bool) {
@@ -497,7 +504,8 @@ func (a *workspace) view() {
 							ui.Row().Style(s.Height(42), s.Width(s.Fill), s.NoShrink(true), s.Padding(4, 12, 0, 14), s.Gap(8), s.Align(s.Center)).Children(func() {
 								brandMark(p, 18)
 								ui.Text("笔记库").Style(s.FontSize(14), s.FontWeight(700), s.TextColor(p.ink), s.Grow(1), s.SingleLine(true))
-								designToolbarButton(p, icClose, "关闭笔记库", 32, false, false, closeDrawer)
+								designToolbarButton(p, icClose, "关闭笔记库", 32, false, false, closeDrawer).
+									Style(touchHitSlop(a.touchUI(), 32, 32))
 							})
 							ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
 								a.sidebar(p, max(180, 300-sideInset), false)
@@ -702,6 +710,43 @@ func (a *workspace) view() {
 
 		a.mountCommandPalette()
 
+		if !isMobilePlatform() {
+			ui.Show(fileDragOver.Get, func() {
+				p := light
+				if darkMemo.Peek() {
+					p = dark
+				}
+				ui.Box().Key("file-drop-overlay").Style(
+					s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.ZIndex(30),
+					s.Align(s.Center), s.Justify(s.Center), s.Padding(24),
+					s.Background(p.scrim), trScrim,
+				).IgnoreInput(true).Children(func() {
+					ui.Column().Key("file-drop-card").Style(
+						s.MaxWidth(420), s.Padding(28, 34), s.Gap(10), s.Radius(16),
+						s.Align(s.Center), s.Justify(s.Center),
+						s.Background(p.elevated), s.BorderWidth(2), s.BorderColor(p.accent),
+						s.Shadow(
+							s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+							s.BoxShadow{X: 0, Y: 20, Blur: 48, Spread: -12, Color: p.modalShadow},
+						),
+						trModalCard,
+					).IgnoreInput(true).Children(func() {
+						ui.Box().Style(
+							s.Width(44), s.Height(44), s.Radius(12),
+							s.Align(s.Center), s.Justify(s.Center),
+							s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+						).Children(func() {
+							ui.Icon(icImport).Style(s.Width(22), s.Height(22), s.TextColor(p.accent))
+						})
+						ui.Text("松开即可导入").Style(s.FontSize(16), s.FontWeight(700), s.TextColor(p.ink))
+						ui.Text("支持 .marginpkg、.marginnotes 笔记包与 .pdf 文档（可批量拖入）").Style(
+							s.FontSize(12.5), s.LineHeight(1.45), s.TextColor(p.secondary),
+						)
+					})
+				})
+			})
+		}
+
 		a.statusToast(getMetrics, darkMemo)
 	})
 }
@@ -878,6 +923,7 @@ func (a *workspace) statusToast(getMetrics func() (w, h, width, height float32, 
 					s.TextColor(p.quiet),
 					s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
 					s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+					touchHitSlop(a.touchUI(), 24, 24),
 					pressPoseAttr(false),
 				).Label("关闭提示").Tooltip("关闭提示").FocusRingColor(p.accent).Children(func() {
 					ui.Icon(icClose).Style(s.Width(15), s.Height(15))
@@ -1032,13 +1078,16 @@ func (a *workspace) mobileHeader(p palette, side bool) {
 			a.trackUI()
 			if a.bookID != "" && !side {
 				if a.page == detail && a.editing() {
-					pillButton(p, "返回", icArrowLeft, false, true, func() {})
+					pillButton(p, "返回", icArrowLeft, false, a.busy, func() {
+						a.requestCancelEdit()
+						a.notify()
+					}).Style(touchHitSlop(a.touchUI(), 44, 38))
 				} else {
 					pillButton(p, "笔记库", icSidebar, false, a.editing(), func() {
 						a.pageDir = 1
 						a.page = libraryScreen
 						a.notify()
-					}).Label("笔记本与搜索")
+					}).Label("笔记本与搜索").Style(touchHitSlop(a.touchUI(), 44, 38))
 				}
 			}
 		})
@@ -1056,12 +1105,13 @@ func (a *workspace) mobileSettingsButton(p palette) {
 	ui.Dynamic(func() {
 		a.trackUI()
 		disabled := a.editing()
-		ui.ButtonBase().Label("设置").Style(
+		ui.ButtonBase().Label("设置").Tooltip("设置").Style(
 			s.Width(34), s.Height(34), s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 			s.TextColor(p.quiet),
 			s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
 			s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
 			s.Disabled(s.TextColor(p.quiet.Alpha(.4))),
+			touchHitSlop(a.touchUI(), 34, 34),
 			pressPoseAttr(disabled),
 		).Disabled(disabled).FocusRingColor(p.accent).OnClick(a.openPreferences).Children(func() {
 			ui.Icon(icSettings).Style(s.Width(15), s.Height(15))

@@ -771,6 +771,20 @@ func (a *workspace) searchNotes() []string {
 	return ids
 }
 
+func (a *workspace) queryTerms() []string {
+	if a.sigQuery == nil {
+		return nil
+	}
+	return strings.Fields(a.sigQuery.Get())
+}
+
+func (a *workspace) newSearchHighlight(p palette) *ui.TextHighlight {
+	return &ui.TextHighlight{
+		Terms: a.queryTerms,
+		Color: p.searchHit,
+	}
+}
+
 func (a *workspace) openFigraPreview(dsl string) {
 	a.figraPreview = dsl
 	a.notify()

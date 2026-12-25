@@ -188,7 +188,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 			ui.ScrollView().Key("reader-scroll").Style(
 				s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(18), s.Padding(26, padX, 36),
 				trCrossfade,
-			).TrackScroll(a.readerScroll).Children(func() {
+			).HighlightText(a.newSearchHighlight(p)).TrackScroll(a.readerScroll).Children(func() {
 				hasPage := n.Page != nil && *n.Page > 0
 				bookTitle := strings.TrimSpace(n.BookTitle)
 				if hasPage || bookTitle != "" {
@@ -343,7 +343,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 				}
 				if timeMeta != "" {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.NoShrink(true), s.Padding(4, 2, 0)).Children(func() {
-						ui.Text(timeMeta).Style(s.FontSize(11), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.SingleLine(true))
+						ui.Text(timeMeta).Unselectable().Style(s.FontSize(11), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.SingleLine(true))
 					})
 				}
 				if extraBottom != nil {

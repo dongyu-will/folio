@@ -701,7 +701,7 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 					}
 					d.toolPrefs, d.tool = false, panTool
 					a.notify()
-				})
+				}).Style(touchHitSlop(a.touchUI(), closeSize, closeSize))
 			})
 		})
 	})
@@ -741,7 +741,7 @@ func (a *workspace) inkButtonTip(p palette, size, height float32, icon *ui.SVG, 
 	ui.ButtonBase().Key(label).Style(
 		s.Width(size), s.Height(height),
 		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true), s.Radius(8),
-		activeAttr, hoverAttr, pressPoseAttr(disabled),
+		activeAttr, hoverAttr, touchHitSlop(a.touchUI(), size, height), pressPoseAttr(disabled),
 	).Label(label).Tooltip(tip).FocusRingColor(p.accent).Selected(active).Disabled(disabled).OnClick(action).Children(func() {
 		ui.Icon(icon).Style(s.Width(icSize), s.Height(icSize), s.TextColor(fg))
 	})
@@ -789,8 +789,9 @@ func (a *workspace) penOptions(p palette) {
 				s.Width(swBtnW), s.Height(swBtnH),
 				s.Align(s.Center), s.Justify(s.Center),
 				s.Checked(s.Background(s.Color{})),
+				touchHitSlop(touch, swBtnW, swBtnH),
 				selectScalePoseAttr(func() bool { return selected }),
-			).Label(label).Selected(selected).OnClick(func() {
+			).Label(label).Tooltip(label).FocusRingColor(p.accent).Selected(selected).OnClick(func() {
 				d.color = i
 				a.notify()
 			}).Children(func() {
@@ -825,8 +826,8 @@ func (a *workspace) penOptions(p palette) {
 			ui.ButtonBase().Key(width).Style(
 				s.Width(wBtnW), s.Height(wBtnH),
 				s.Radius(7), s.Align(s.Center), s.Justify(s.Center),
-				activeAttr, hoverAttr, selectScalePoseAttr(func() bool { return selected }),
-			).Label(penWidthLabels[i]).Selected(selected).OnClick(func() {
+				activeAttr, hoverAttr, touchHitSlop(touch, wBtnW, wBtnH), selectScalePoseAttr(func() bool { return selected }),
+			).Label(penWidthLabels[i]).Tooltip("粗细：" + penWidthLabels[i]).FocusRingColor(p.accent).Selected(selected).OnClick(func() {
 				d.penWidth = width
 				a.notify()
 			}).Children(func() {
@@ -845,7 +846,7 @@ func (a *workspace) penOptions(p palette) {
 			settingButtonWithHeight(p, shapeH, "图形吸附", nil, false, false, func() {
 				d.shapeOff = !d.shapeOff
 				a.notify()
-			}).Style(shapeActive, pressPoseAttr(false)).Tooltip("画完停顿自动规整直线与几何图形")
+			}).Style(shapeActive, touchHitSlop(touch, 44, shapeH), pressPoseAttr(false)).Tooltip("画完停顿自动规整直线与几何图形")
 		}
 	})
 }

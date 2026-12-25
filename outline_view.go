@@ -404,6 +404,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 				}
 
 				ui.ButtonBase().Key("open-"+item.id).Group().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Label(title).
+					HighlightText(a.newSearchHighlight(p)).
 					Disabled(a.editing()).FocusRingColor(p.accent).
 					OnClick(func() {
 						a.openNote(item.id)
@@ -467,7 +468,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 					return
 				}
 				imgMaxW := max(140, cardW-44)
-				ui.Column().Key("obody-"+item.id).Style(s.Width(s.Fill), s.Gap(10), s.Padding(12, 16, 14), trCrossfade).Children(func() {
+				ui.Column().Key("obody-"+item.id).Style(s.Width(s.Fill), s.Gap(10), s.Padding(12, 16, 14), trCrossfade).HighlightText(a.newSearchHighlight(p)).Children(func() {
 					renderOutlineImg := func(ref string) bool {
 						if ref == "" {
 							return false

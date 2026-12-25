@@ -49,6 +49,7 @@ type palette struct {
 	pdfMargin     style.Color
 	pdfNightPaper style.Color
 	reciteMask    style.Color
+	searchHit     style.Color
 }
 
 var light = palette{
@@ -87,6 +88,7 @@ var light = palette{
 	pdfMargin:     style.Hex("#f6f7fb"),
 	pdfNightPaper: style.Hex("#181818"),
 	reciteMask:    style.Hex("#f59e0b"),
+	searchHit:     style.Hex("#fde047").Alpha(.48),
 }
 
 var dark = palette{
@@ -125,6 +127,7 @@ var dark = palette{
 	pdfMargin:     style.Hex("#f6f7fb"),
 	pdfNightPaper: style.Hex("#181818"),
 	reciteMask:    style.Hex("#b45309"),
+	searchHit:     style.Hex("#f59e0b").Alpha(.32),
 }
 
 func svgIcon(body string) *ui.SVG {
@@ -259,6 +262,20 @@ func colorSwatchDot(p palette, key, label string, size, dotSize float32, borderW
 	})
 }
 
+// touchHitSlop expands compact controls on touch devices to a 44x44pt minimum
+// hit target without changing visual layout bounds.
+func touchHitSlop(touch bool, w, h float32) style.Attr {
+	if !touch {
+		return style.Attr{}
+	}
+	sx := max(float32(0), (44-w)/2)
+	sy := max(float32(0), (44-h)/2)
+	if sx == 0 && sy == 0 {
+		return style.Attr{}
+	}
+	return style.HitSlop(sy, sx)
+}
+
 // pillButton renders an Apple/Linear secondary or ghost pill button with optional icon.
 func pillButton(p palette, label string, icon *ui.SVG, elevated, disabled bool, pressed func()) ui.Element {
 	minH := float32(34)
@@ -286,6 +303,7 @@ func pillButton(p palette, label string, icon *ui.SVG, elevated, disabled bool, 
 		style.Hover(style.Background(p.hover), style.TextColor(p.ink)),
 		style.Pressed(style.Background(p.pressed), style.TextColor(p.ink)),
 		style.Disabled(style.TextColor(p.quiet.Alpha(.45))),
+		touchHitSlop(isMobilePlatform(), 44, minH),
 		pressPoseAttr(disabled),
 	).Disabled(disabled).FocusRingColor(p.accent).OnClick(pressed)
 	b.Children(func() {
@@ -312,6 +330,7 @@ func dangerPillButton(p palette, label string, icon *ui.SVG, disabled bool, pres
 		style.Hover(style.Background(p.danger.Alpha(.16)), style.TextColor(p.danger)),
 		style.Pressed(style.Background(p.danger.Alpha(.24)), style.TextColor(p.danger)),
 		style.Disabled(style.TextColor(p.quiet.Alpha(.45))),
+		touchHitSlop(isMobilePlatform(), 44, minH),
 		pressPoseAttr(disabled),
 	).Disabled(disabled).FocusRingColor(p.danger).OnClick(pressed)
 	b.Children(func() {
@@ -342,6 +361,7 @@ func iconButton(p palette, icon *ui.SVG, label string, danger, disabled bool, pr
 		hoverAttr,
 		pressAttr,
 		style.Disabled(style.TextColor(p.quiet.Alpha(.4))),
+		touchHitSlop(isMobilePlatform(), sz, sz),
 		pressPoseAttr(disabled),
 	).Disabled(disabled).FocusRingColor(p.accent).OnClick(pressed)
 	b.Children(func() {

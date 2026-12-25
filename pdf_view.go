@@ -861,14 +861,15 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		ui.Dynamic(func() {
 			a.trackPDF()
 			designToolbarButton(p, icChevronLeft, "上一页", navBtnSz, false, a.pdf.page == 0, func() { a.setPDFPage(a.pdf.page - 1) }).
-				Tooltip(a.tooltipFuncWithShortcutID("上一页", scPrevPage))
+				Tooltip(a.tooltipFuncWithShortcutID("上一页", scPrevPage)).
+				Style(touchHitSlop(a.touchUI(), navBtnSz, navBtnSz))
 		})
 		if a.pdf.jumpPageText == "" {
 			jump := strconv.Itoa(a.pdf.page + 1)
 			a.pdf.jumpPageText = jump
 			ui.Current().Post(func() { a.syncPDFJump(jump) })
 		}
-		ui.TextInput(a.sigPDFJump).OnSubmit(func() {
+		ui.TextInput(a.sigPDFJump).InputMethod(false).OnSubmit(func() {
 			raw := a.sigPDFJump.Get()
 			a.pdf.jumpPageText = raw
 			c := getCount()
@@ -891,7 +892,8 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		ui.Dynamic(func() {
 			k := rightKey.Get()
 			designToolbarButton(p, icChevronRight, "下一页", navBtnSz, false, k.count == 0 || k.page+1 >= k.count, func() { a.setPDFPage(a.pdf.page + 1) }).
-				Tooltip(a.tooltipFuncWithShortcutID("下一页", scNextPage))
+				Tooltip(a.tooltipFuncWithShortcutID("下一页", scNextPage)).
+				Style(touchHitSlop(a.touchUI(), navBtnSz, navBtnSz))
 			ui.Box().Style(s.Grow(1), s.MinWidth(0))
 			if k.widthTier&1 != 0 {
 				designToolbarButton(p, icSidebar, "缩略图", navBtnSz, k.thumbsOpen, k.count == 0, func() {

@@ -159,8 +159,11 @@ func main() {
 		enqueueManualImportArgs(app, args, workingDir)
 		app.focusWindow()
 	})
-	mygo.App.OnOpenFile(func(path string) {
-		app.enqueueImport(path)
+	mygo.App.OnOpenFiles(func(paths []string) {
+		if len(paths) == 0 {
+			return
+		}
+		app.enqueueImport(paths...)
 		app.focusWindow()
 	})
 	mygo.App.OnSaveState(app.marshalSessionState)
