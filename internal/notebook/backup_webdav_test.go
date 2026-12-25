@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +18,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func seedStoreForBackupTest(t *testing.T, dir string) (*Store, Book, string, string) {
@@ -199,12 +202,29 @@ func TestRestoreBackupZIPRejectsZipSlip(t *testing.T) {
 }
 
 type mockWebDAVServer struct {
-	mu       sync.Mutex
-	dirs     map[string]bool
-	files    map[string][]byte
-	putCount map[string]int
-	onGet    func(path string)
-	onDelete func(path string) int
+	mu        sync.Mutex
+	dirs      map[string]bool
+	files     map[string][]byte
+	putCount  map[string]int
+	reqCount  map[string]int
+	totalReqs int
+	latency   time.Duration
+	onGet     func(path string)
+	onPut     func(path string) int
+	onDelete  func(path string) int
+}
+
+func (m *mockWebDAVServer) resetCounts() {
+	m.mu.Lock()
+	m.reqCount = map[string]int{}
+	m.totalReqs = 0
+	m.mu.Unlock()
+}
+
+func (m *mockWebDAVServer) setLatency(d time.Duration) {
+	m.mu.Lock()
+	m.latency = d
+	m.mu.Unlock()
 }
 
 func newMockWebDAVServer() (*httptest.Server, *mockWebDAVServer) {
@@ -212,6 +232,7 @@ func newMockWebDAVServer() (*httptest.Server, *mockWebDAVServer) {
 		dirs:     map[string]bool{"/dav/": true},
 		files:    map[string][]byte{},
 		putCount: map[string]int{},
+		reqCount: map[string]int{},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
@@ -221,8 +242,14 @@ func newMockWebDAVServer() (*httptest.Server, *mockWebDAVServer) {
 			return
 		}
 		state.mu.Lock()
+		delay := state.latency
 		hook := state.onGet
+		state.totalReqs++
+		state.reqCount[r.Method]++
 		state.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 		if r.Method == http.MethodGet && hook != nil {
 			hook(r.URL.Path)
 		}
@@ -251,6 +278,12 @@ func newMockWebDAVServer() (*httptest.Server, *mockWebDAVServer) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)
 		case http.MethodPut:
+			if state.onPut != nil {
+				if code := state.onPut(p); code > 0 {
+					http.Error(w, "injected put error", code)
+					return
+				}
+			}
 			var buf bytes.Buffer
 			_, _ = buf.ReadFrom(r.Body)
 			state.files[p] = buf.Bytes()
@@ -1238,6 +1271,17 @@ func TestWebDAVDrawingSyncSafetyGuards(t *testing.T) {
 	for _, badPayload := range []string{"null", `{"unexpected":true}`} {
 		dav.mu.Lock()
 		dav.files["/dav/FolioSync/drawings/"+fileKey] = []byte(badPayload)
+		var m webdavManifest
+		if json.Unmarshal(dav.files["/dav/FolioSync/sync-manifest.json"], &m) == nil {
+			if m.Drawings == nil {
+				m.Drawings = map[string]string{}
+			}
+			// Mark manifest hash stale so hash-skip does not bypass GET + decodeRemoteDrawing.
+			m.Drawings[fileKey] = "stale-hash"
+			if raw, err := json.Marshal(m); err == nil {
+				dav.files["/dav/FolioSync/sync-manifest.json"] = raw
+			}
+		}
 		dav.mu.Unlock()
 		if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
 			t.Fatalf("expected invalid remote payload %s skipped without failing sync, got %v", badPayload, err)
@@ -1443,7 +1487,7 @@ func TestWebDAVTombstonesReparentingAndConcurrentWrites(t *testing.T) {
 	bookPath := "/dav/FolioSync/books/" + bookFileName(book.ID)
 	dav.mu.Lock()
 	dav.onGet = func(p string) {
-		if p == bookPath {
+		if p == "/dav/FolioSync/index.json" {
 			once.Do(func() {
 				close(started)
 				<-release
@@ -1672,4 +1716,469 @@ func TestWebDAVTombstoneConflictAndCrashRecovery(t *testing.T) {
 		t.Fatalf("expected PendingDeletes cleared and remote drawing removed, pending=%v draw=%v",
 			finalManifest.PendingDeletes, drawAfterRetry)
 	}
+}
+
+func TestWebDAVIdleSyncUsesTwoRequests(t *testing.T) {
+	srv, dav := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+	ctx := context.Background()
+
+	storeA, _, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	book2 := Book{ID: "book-2", Title: "第二本", Roots: []string{"n2"}, Notes: []Note{{ID: "n2", Title: "节点", UpdatedAt: 1700000200}}}
+	storeA.mu.Lock()
+	if err := storeA.writeBook(book2); err != nil {
+		storeA.mu.Unlock()
+		t.Fatal(err)
+	}
+	lib, err := storeA.read()
+	if err == nil {
+		lib.Books = append(lib.Books, book2)
+		err = storeA.writeIndex(makeIndex(lib.Books))
+	}
+	storeA.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeA.SaveDrawing(book2.ID, Drawing{Ink: []Stroke{{Color: "#123456", Width: 2, Points: []InkPoint{{X: 1, Y: 2}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	dav.resetCounts()
+	res, err := storeA.SyncWebDAV(ctx, cfg)
+	if err != nil {
+		t.Fatalf("idle sync failed: %v", err)
+	}
+	if res.UploadedBooks != 0 || res.DownloadedBooks != 0 || res.UploadedFiles != 0 || res.DownloadedFiles != 0 {
+		t.Fatalf("expected zero transfers on idle sync, got %+v", res)
+	}
+	dav.mu.Lock()
+	total, gets, mkcols, heads, puts, deletes := dav.totalReqs, dav.reqCount[http.MethodGet], dav.reqCount["MKCOL"], dav.reqCount[http.MethodHead], dav.reqCount[http.MethodPut], dav.reqCount[http.MethodDelete]
+	dav.mu.Unlock()
+	if total != 2 || gets != 2 || mkcols != 0 || heads != 0 || puts != 0 || deletes != 0 {
+		t.Fatalf("expected exactly 2 GET requests on idle sync, got total=%d GET=%d MKCOL=%d HEAD=%d PUT=%d DELETE=%d",
+			total, gets, mkcols, heads, puts, deletes)
+	}
+}
+
+func TestWebDAVV1ManifestUpgradeCompatibility(t *testing.T) {
+	srv, dav := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+	ctx := context.Background()
+
+	storeA, book, mediaFile, docID := seedStoreForBackupTest(t, t.TempDir())
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Replace remote manifest with a legacy v1 manifest omitting book Hash, Media, and Documents.
+	v1 := webdavManifest{
+		Version:   1,
+		UpdatedAt: 1700000100,
+		Books: map[string]webdavBookMeta{
+			book.ID: {ID: book.ID, Title: book.Title, UpdatedAt: bookMaxUpdatedAt(book)},
+		},
+	}
+	v1Bytes, _ := json.Marshal(v1)
+	dav.mu.Lock()
+	dav.files["/dav/FolioSync/sync-manifest.json"] = v1Bytes
+	dav.mu.Unlock()
+
+	dav.resetCounts()
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatalf("v1 manifest upgrade sync failed: %v", err)
+	}
+	dav.mu.Lock()
+	heads := dav.reqCount[http.MethodHead]
+	var upgraded webdavManifest
+	if err := json.Unmarshal(dav.files["/dav/FolioSync/sync-manifest.json"], &upgraded); err != nil {
+		dav.mu.Unlock()
+		t.Fatal(err)
+	}
+	dav.mu.Unlock()
+	if heads < 2 {
+		t.Fatalf("expected fallback HEAD checks for v1 manifest missing inventories, got %d", heads)
+	}
+	if upgraded.Books[book.ID].Hash == "" || !slices.Contains(upgraded.Media, mediaFile) || !slices.Contains(upgraded.Documents, docID) {
+		t.Fatalf("expected upgraded manifest with hash and inventories, got %+v", upgraded)
+	}
+
+	// Next idle sync after upgrade drops straight to 2 requests.
+	dav.resetCounts()
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	dav.mu.Lock()
+	total := dav.totalReqs
+	dav.mu.Unlock()
+	if total != 2 {
+		t.Fatalf("expected 2 requests after v1 manifest upgrade, got %d", total)
+	}
+}
+
+func TestWebDAVKeepAliveReusesSingleConnection(t *testing.T) {
+	var newConns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("missing body payload"))
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("deleted body payload"))
+		default:
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("ok body payload"))
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	client := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: sharedWebDAVClient.Transport,
+	}
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: client}
+	_, c, err := cfg.normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := TestWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ensureDir(ctx, c, srv.URL+"/dav/FolioSync"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.headExists(ctx, c, srv.URL+"/dav/FolioSync/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.putBytes(ctx, c, srv.URL+"/dav/FolioSync/x", []byte("hi"), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cfg.getBytes(ctx, c, srv.URL+"/dav/FolioSync/missing", 1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.deleteResource(ctx, c, srv.URL+"/dav/FolioSync/x"); err != nil {
+		t.Fatal(err)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused TCP connection across drained WebDAV ops, got %d", got)
+	}
+}
+
+func seedLargeWebDAVStore(tb testing.TB) (*Store, []Book, []string) {
+	tb.Helper()
+	dir := tb.TempDir()
+	st := NewStore(dir)
+	if err := os.MkdirAll(st.mediaDir(), 0700); err != nil {
+		tb.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "documents"), 0700); err != nil {
+		tb.Fatal(err)
+	}
+	mediaFiles := make([]string, 500)
+	for i := range 500 {
+		name := sha256Hex([]byte(fmt.Sprintf("media-%d", i))) + ".png"
+		mediaFiles[i] = name
+		if err := os.WriteFile(st.MediaPath(name), []byte{0x89, 'P', 'N', 'G', byte(i)}, 0600); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	docIDs := make([]string, 50)
+	for i := range 50 {
+		id := sha256Hex([]byte(fmt.Sprintf("doc-%d", i)))
+		docIDs[i] = id
+		if err := os.WriteFile(st.DocumentPath(id), []byte("%PDF-1.4\n"), 0600); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	books := make([]Book, 50)
+	for i := range 50 {
+		notes := make([]Note, 10)
+		roots := make([]string, 10)
+		for j := range 10 {
+			nid := fmt.Sprintf("n-%d-%d", i, j)
+			roots[j] = nid
+			notes[j] = Note{
+				ID:        nid,
+				Title:     fmt.Sprintf("笔记 %d-%d", i, j),
+				Clip:      mediaFiles[i*10+j],
+				UpdatedAt: 1700000100,
+			}
+		}
+		books[i] = Book{
+			ID:        fmt.Sprintf("large-book-%d", i),
+			Title:     fmt.Sprintf("大库笔记本 %d", i),
+			Roots:     roots,
+			Notes:     notes,
+			Documents: []Document{{ID: docIDs[i], Title: fmt.Sprintf("doc-%d.pdf", i)}},
+		}
+	}
+	st.mu.Lock()
+	err := st.writeAllShards(Library{Books: books}, nil)
+	st.mu.Unlock()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return st, books, mediaFiles
+}
+
+func TestWebDAVIncrementalSync50Books500Media50PDFsUnder1s(t *testing.T) {
+	srv, dav := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+	ctx := context.Background()
+
+	store, books, _ := seedLargeWebDAVStore(t)
+	if _, err := store.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatalf("initial large sync failed: %v", err)
+	}
+
+	// Idle repeat sync with 150ms per-request RTT must use 2 requests and finish well under 1s.
+	dav.setLatency(150 * time.Millisecond)
+	dav.resetCounts()
+	start := time.Now()
+	if _, err := store.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatalf("idle large sync failed: %v", err)
+	}
+	idleElapsed := time.Since(start)
+	dav.mu.Lock()
+	idleReqs := dav.totalReqs
+	dav.mu.Unlock()
+	if idleReqs != 2 || idleElapsed >= time.Second {
+		t.Fatalf("expected idle sync 2 reqs in <1s at 150ms RTT, got reqs=%d elapsed=%v", idleReqs, idleElapsed)
+	}
+
+	// Dirty sync: edit 1 book and attach 12 new media files; verify bounded concurrency speeds up transfers.
+	dav.setLatency(40 * time.Millisecond)
+	for i := range 12 {
+		name := sha256Hex([]byte(fmt.Sprintf("new-media-%d", i))) + ".png"
+		if err := os.WriteFile(store.MediaPath(name), []byte{1, 2, 3, byte(i)}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		nid := fmt.Sprintf("new-note-%d", i)
+		books[0].Roots = append(books[0].Roots, nid)
+		books[0].Notes = append(books[0].Notes, Note{ID: nid, Title: "新增", Clip: name, UpdatedAt: 1700000500})
+	}
+	store.mu.Lock()
+	err := store.writeBook(books[0])
+	store.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dav.resetCounts()
+	dirtyStart := time.Now()
+	resDirty, err := store.SyncWebDAV(ctx, cfg)
+	dirtyElapsed := time.Since(dirtyStart)
+	if err != nil {
+		t.Fatalf("dirty large sync failed: %v", err)
+	}
+	if resDirty.UploadedBooks != 1 || resDirty.UploadedFiles != 12 {
+		t.Fatalf("expected 1 book + 12 media uploaded on dirty sync, got %+v", resDirty)
+	}
+	// Serial 12 HEAD + 12 PUT + overhead at 40ms/req would exceed 1100ms; concurrency 6 finishes much faster.
+	if dirtyElapsed >= 850*time.Millisecond {
+		t.Fatalf("expected concurrent dirty sync faster than serial (<850ms at 40ms RTT), got %v", dirtyElapsed)
+	}
+}
+
+func BenchmarkWebDAVSync50Books500Media50PDFs(b *testing.B) {
+	srv, dav := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+	ctx := context.Background()
+
+	store, books, _ := seedLargeWebDAVStore(b)
+	if _, err := store.SyncWebDAV(ctx, cfg); err != nil {
+		b.Fatal(err)
+	}
+	dav.setLatency(2 * time.Millisecond)
+
+	b.Run("idle", func(b *testing.B) {
+		dav.resetCounts()
+		b.ResetTimer()
+		for range b.N {
+			if _, err := store.SyncWebDAV(ctx, cfg); err != nil {
+				b.Fatal(err)
+			}
+		}
+		dav.mu.Lock()
+		reqs := dav.totalReqs
+		dav.mu.Unlock()
+		b.ReportMetric(float64(reqs)/float64(b.N), "reqs/op")
+	})
+
+	b.Run("dirty", func(b *testing.B) {
+		dav.resetCounts()
+		b.ResetTimer()
+		for i := range b.N {
+			books[0].Notes[0].Title = fmt.Sprintf("编辑 %d", i)
+			books[0].Notes[0].UpdatedAt = int64(1700001000 + i)
+			store.mu.Lock()
+			err := store.writeBook(books[0])
+			store.mu.Unlock()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := store.SyncWebDAV(ctx, cfg); err != nil {
+				b.Fatal(err)
+			}
+		}
+		dav.mu.Lock()
+		reqs := dav.totalReqs
+		dav.mu.Unlock()
+		b.ReportMetric(float64(reqs)/float64(b.N), "reqs/op")
+	})
+}
+
+func TestWebDAVManifestWriteAheadRecoveryOnInterruptedCommit(t *testing.T) {
+	ctx := context.Background()
+	s1 := Stroke{Color: "#111111", Width: 2, Points: []InkPoint{{X: 1, Y: 1}, {X: 2, Y: 2}}}
+
+	t.Run("interrupted-book-commit", func(t *testing.T) {
+		srv, dav := newMockWebDAVServer()
+		defer srv.Close()
+		cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+
+		storeA, book, _, _ := seedStoreForBackupTest(t, t.TempDir())
+		if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		storeB := NewStore(t.TempDir())
+		if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		// Edit book note on storeA, then fail the 2nd PUT to sync-manifest.json (final commit).
+		if _, err := storeA.SaveNoteWithMeta(book.ID, "n1", "中断后新标题", "F = ma", nil, []string{"物理", "重点"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		manifestPuts := 0
+		dav.mu.Lock()
+		dav.onPut = func(p string) int {
+			if p == "/dav/FolioSync/sync-manifest.json" {
+				manifestPuts++
+				if manifestPuts == 2 {
+					return http.StatusInternalServerError
+				}
+			}
+			return 0
+		}
+		dav.mu.Unlock()
+
+		if _, err := storeA.SyncWebDAV(ctx, cfg); err == nil {
+			t.Fatal("expected SyncWebDAV to fail on injected 2nd manifest PUT 500")
+		}
+		dav.mu.Lock()
+		dav.onPut = nil
+		var mid webdavManifest
+		if err := json.Unmarshal(dav.files["/dav/FolioSync/sync-manifest.json"], &mid); err != nil {
+			dav.mu.Unlock()
+			t.Fatal(err)
+		}
+		dav.mu.Unlock()
+		if !slices.Contains(mid.PendingBooks, book.ID) {
+			t.Fatalf("expected PendingBooks to contain %q after interrupted commit, got %+v", book.ID, mid.PendingBooks)
+		}
+
+		// storeB must bypass book hash-skip, fetch the updated title, and clear PendingBooks.
+		resB, err := storeB.SyncWebDAV(ctx, cfg)
+		if err != nil {
+			t.Fatalf("storeB recovery sync failed: %v", err)
+		}
+		if len(resB.Library.Books) != 1 || resB.Library.Books[0].Notes[0].Title != "中断后新标题" {
+			t.Fatalf("expected storeB to download updated title despite stale manifest hash, got %+v", resB.Library.Books)
+		}
+		dav.mu.Lock()
+		var cleared webdavManifest
+		if err := json.Unmarshal(dav.files["/dav/FolioSync/sync-manifest.json"], &cleared); err != nil {
+			dav.mu.Unlock()
+			t.Fatal(err)
+		}
+		dav.mu.Unlock()
+		if len(cleared.PendingBooks) != 0 {
+			t.Fatalf("expected PendingBooks cleared after recovery sync, got %+v", cleared.PendingBooks)
+		}
+	})
+
+	t.Run("interrupted-drawing-commit", func(t *testing.T) {
+		srv, dav := newMockWebDAVServer()
+		defer srv.Close()
+		cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+
+		storeA, book, _, _ := seedStoreForBackupTest(t, t.TempDir())
+		if err := storeA.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s1}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		storeB := NewStore(t.TempDir())
+		if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		fileKey := drawingFileName(book.ID)
+		// Clear drawing on storeA, then fail the 2nd PUT to sync-manifest.json (final commit).
+		if err := storeA.SaveDrawing(book.ID, Drawing{}); err != nil {
+			t.Fatal(err)
+		}
+		manifestPuts := 0
+		dav.mu.Lock()
+		dav.onPut = func(p string) int {
+			if p == "/dav/FolioSync/sync-manifest.json" {
+				manifestPuts++
+				if manifestPuts == 2 {
+					return http.StatusInternalServerError
+				}
+			}
+			return 0
+		}
+		dav.mu.Unlock()
+
+		if _, err := storeA.SyncWebDAV(ctx, cfg); err == nil {
+			t.Fatal("expected SyncWebDAV to fail on injected 2nd manifest PUT 500")
+		}
+		dav.mu.Lock()
+		dav.onPut = nil
+		var mid webdavManifest
+		if err := json.Unmarshal(dav.files["/dav/FolioSync/sync-manifest.json"], &mid); err != nil {
+			dav.mu.Unlock()
+			t.Fatal(err)
+		}
+		dav.mu.Unlock()
+		if !slices.Contains(mid.PendingDrawings, fileKey) {
+			t.Fatalf("expected PendingDrawings to contain %q after interrupted commit, got %+v", fileKey, mid.PendingDrawings)
+		}
+
+		// storeB must bypass drawing hash-skip, pull the cleared drawing, and clear PendingDrawings.
+		if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatalf("storeB recovery sync failed: %v", err)
+		}
+		gotB, err := storeB.ReadDrawing(book.ID)
+		if err != nil || !isEmptyDrawing(gotB) {
+			t.Fatalf("expected storeB drawing cleared after recovery sync, got %+v err=%v", gotB, err)
+		}
+		dav.mu.Lock()
+		var cleared webdavManifest
+		if err := json.Unmarshal(dav.files["/dav/FolioSync/sync-manifest.json"], &cleared); err != nil {
+			dav.mu.Unlock()
+			t.Fatal(err)
+		}
+		dav.mu.Unlock()
+		if len(cleared.PendingDrawings) != 0 {
+			t.Fatalf("expected PendingDrawings cleared after recovery sync, got %+v", cleared.PendingDrawings)
+		}
+	})
 }

@@ -16,8 +16,124 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const (
+	webdavMaxConcurrency = 6
+	webdavMaxDrainBytes  = 64 << 10
+)
+
+var sharedWebDAVClient = &http.Client{
+	Timeout: 45 * time.Second,
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	},
+}
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, webdavMaxDrainBytes))
+	_ = body.Close()
+}
+
+type webdavHTTPStatusError struct {
+	op     string
+	status int
+}
+
+func (e webdavHTTPStatusError) Error() string {
+	return fmt.Sprintf("WebDAV %s失败（HTTP %d）", e.op, e.status)
+}
+
+func runBounded[T any](ctx context.Context, limit int, items []T, fn func(context.Context, int, T) error) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 || limit <= 1 {
+		for i, item := range items {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := fn(ctx, i, item); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	workers := min(limit, len(items))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		nextIdx  atomic.Int64
+		firstErr error
+		errOnce  sync.Once
+		wg       sync.WaitGroup
+	)
+	recordErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(items) || runCtx.Err() != nil {
+					return
+				}
+				if err := fn(runCtx, i, items[i]); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func bookMetasEqual(a, b map[string]webdavBookMeta) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
 
 type WebDAVConfig struct {
 	BaseURL  string
@@ -36,18 +152,23 @@ type WebDAVSyncResult struct {
 }
 
 type webdavManifest struct {
-	Version        int                       `json:"version"`
-	UpdatedAt      int64                     `json:"updatedAt"`
-	Books          map[string]webdavBookMeta `json:"books"`
-	Drawings       map[string]string         `json:"drawings,omitempty"`
-	DeletedBooks   map[string]int64          `json:"deletedBooks,omitempty"`
-	PendingDeletes []string                  `json:"pendingDeletes,omitempty"`
+	Version         int                       `json:"version"`
+	UpdatedAt       int64                     `json:"updatedAt"`
+	Books           map[string]webdavBookMeta `json:"books"`
+	Drawings        map[string]string         `json:"drawings,omitempty"`
+	Media           []string                  `json:"media,omitempty"`
+	Documents       []string                  `json:"documents,omitempty"`
+	DeletedBooks    map[string]int64          `json:"deletedBooks,omitempty"`
+	PendingDeletes  []string                  `json:"pendingDeletes,omitempty"`
+	PendingBooks    []string                  `json:"pendingBooks,omitempty"`
+	PendingDrawings []string                  `json:"pendingDrawings,omitempty"`
 }
 
 type webdavBookMeta struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	UpdatedAt int64  `json:"updatedAt"`
+	Hash      string `json:"hash,omitempty"`
 }
 
 const (
@@ -292,7 +413,7 @@ func (c WebDAVConfig) normalize() (string, *http.Client, error) {
 	}
 	baseClient := c.Client
 	if baseClient == nil {
-		baseClient = &http.Client{Timeout: 45 * time.Second}
+		baseClient = sharedWebDAVClient
 	}
 	cloned := *baseClient
 	prevCheck := baseClient.CheckRedirect
@@ -354,7 +475,7 @@ func (c WebDAVConfig) ensureDir(ctx context.Context, client *http.Client, dirURL
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if err := checkWebDAVAuth(resp.StatusCode); err != nil {
 		return err
 	}
@@ -369,12 +490,27 @@ func (c WebDAVConfig) ensureDir(ctx context.Context, client *http.Client, dirURL
 	}
 }
 
+func (c WebDAVConfig) ensureSyncDirs(ctx context.Context, client *http.Client, base string) error {
+	for _, dir := range []string{
+		base,
+		base + "/books",
+		base + "/drawings",
+		base + "/media",
+		base + "/documents",
+	} {
+		if err := c.ensureDir(ctx, client, dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c WebDAVConfig) headExists(ctx context.Context, client *http.Client, targetURL string) (bool, error) {
 	resp, err := c.do(ctx, client, http.MethodHead, targetURL, nil, "")
 	if err != nil {
 		return false, err
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if err := checkWebDAVAuth(resp.StatusCode); err != nil {
 		return false, err
 	}
@@ -389,19 +525,23 @@ func (c WebDAVConfig) getBytes(ctx context.Context, client *http.Client, targetU
 	if err != nil {
 		return nil, false, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		drainAndClose(resp.Body)
 		return nil, false, nil
 	}
 	if err := checkWebDAVAuth(resp.StatusCode); err != nil {
+		drainAndClose(resp.Body)
 		return nil, false, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		drainAndClose(resp.Body)
 		return nil, false, fmt.Errorf("WebDAV 下载失败（HTTP %d）", resp.StatusCode)
 	}
 	if resp.ContentLength > maxBytes {
+		drainAndClose(resp.Body)
 		return nil, false, errWebDAVTooLarge
 	}
+	defer drainAndClose(resp.Body)
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, false, err
@@ -417,12 +557,12 @@ func (c WebDAVConfig) putBytes(ctx context.Context, client *http.Client, targetU
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if err := checkWebDAVAuth(resp.StatusCode); err != nil {
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("WebDAV 上传失败（HTTP %d）", resp.StatusCode)
+		return webdavHTTPStatusError{op: "上传", status: resp.StatusCode}
 	}
 	return nil
 }
@@ -432,7 +572,7 @@ func (c WebDAVConfig) deleteResource(ctx context.Context, client *http.Client, t
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if err := checkWebDAVAuth(resp.StatusCode); err != nil {
 		return err
 	}
@@ -583,14 +723,14 @@ func TestWebDAV(ctx context.Context, cfg WebDAVConfig) error {
 	if err != nil {
 		return fmt.Errorf("无法连接 WebDAV 服务器：%w", err)
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
 		// Fall back to OPTIONS when servers disable PROPFIND.
 		optResp, optErr := cfg.do(ctx, client, http.MethodOptions, parentURL, nil, "")
 		if optErr != nil {
 			return fmt.Errorf("无法连接 WebDAV 服务器：%w", optErr)
 		}
-		_ = optResp.Body.Close()
+		drainAndClose(optResp.Body)
 		resp = optResp
 	}
 	if err := checkWebDAVAuth(resp.StatusCode); err != nil {
@@ -611,15 +751,72 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	if err != nil {
 		return WebDAVSyncResult{}, err
 	}
-	for _, dir := range []string{
-		base,
-		base + "/books",
-		base + "/drawings",
-		base + "/media",
-		base + "/documents",
-	} {
-		if err := cfg.ensureDir(ctx, client, dir); err != nil {
+
+	var dirsMu sync.Mutex
+	dirsEnsured := false
+	ensureDirsOnce := func(dCtx context.Context) error {
+		dirsMu.Lock()
+		defer dirsMu.Unlock()
+		if dirsEnsured {
+			return nil
+		}
+		if err := cfg.ensureSyncDirs(dCtx, client, base); err != nil {
+			return err
+		}
+		dirsEnsured = true
+		return nil
+	}
+	putBytesEnsuringDirs := func(pCtx context.Context, targetURL string, data []byte, contentType string) error {
+		err := cfg.putBytes(pCtx, client, targetURL, data, contentType)
+		if err == nil {
+			return nil
+		}
+		var statusErr webdavHTTPStatusError
+		if errors.As(err, &statusErr) && (statusErr.status == http.StatusNotFound || statusErr.status == http.StatusConflict) {
+			dirsMu.Lock()
+			alreadyEnsured := dirsEnsured
+			dirsMu.Unlock()
+			if !alreadyEnsured {
+				if dirErr := ensureDirsOnce(pCtx); dirErr != nil {
+					return dirErr
+				}
+				return cfg.putBytes(pCtx, client, targetURL, data, contentType)
+			}
+		}
+		return err
+	}
+
+	// Fetch sync-manifest.json first so idle repeat sync skips all MKCOL calls.
+	var remoteManifest webdavManifest
+	manifestFound := false
+	if data, found, err := cfg.getBytes(ctx, client, base+"/sync-manifest.json", webdavMaxMetadataBytes); err != nil {
+		return WebDAVSyncResult{}, err
+	} else if found {
+		manifestFound = true
+		if err := json.Unmarshal(data, &remoteManifest); err != nil {
+			return WebDAVSyncResult{}, fmt.Errorf("无法解析远端同步清单：%w", err)
+		}
+	} else {
+		if err := ensureDirsOnce(ctx); err != nil {
 			return WebDAVSyncResult{}, err
+		}
+	}
+	if remoteManifest.Books == nil {
+		remoteManifest.Books = map[string]webdavBookMeta{}
+	}
+	if remoteManifest.Drawings == nil {
+		remoteManifest.Drawings = map[string]string{}
+	}
+	pendingBookSet := make(map[string]bool, len(remoteManifest.PendingBooks))
+	for _, id := range remoteManifest.PendingBooks {
+		if id != "" {
+			pendingBookSet[id] = true
+		}
+	}
+	pendingDrawingSet := make(map[string]bool, len(remoteManifest.PendingDrawings))
+	for _, key := range remoteManifest.PendingDrawings {
+		if key != "" {
+			pendingDrawingSet[key] = true
 		}
 	}
 
@@ -637,21 +834,6 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 		return WebDAVSyncResult{}, err
 	}
 
-	var remoteManifest webdavManifest
-	if data, found, err := cfg.getBytes(ctx, client, base+"/sync-manifest.json", webdavMaxMetadataBytes); err != nil {
-		return WebDAVSyncResult{}, err
-	} else if found {
-		if err := json.Unmarshal(data, &remoteManifest); err != nil {
-			return WebDAVSyncResult{}, fmt.Errorf("无法解析远端同步清单：%w", err)
-		}
-	}
-	if remoteManifest.Books == nil {
-		remoteManifest.Books = map[string]webdavBookMeta{}
-	}
-	if remoteManifest.Drawings == nil {
-		remoteManifest.Drawings = map[string]string{}
-	}
-
 	var remoteIdx libraryIndex
 	if data, found, err := cfg.getBytes(ctx, client, base+"/index.json", webdavMaxMetadataBytes); err != nil {
 		return WebDAVSyncResult{}, err
@@ -661,24 +843,54 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 		}
 	}
 
-	remoteByID := make(map[string]Book)
-	for _, entry := range remoteIdx.Books {
-		fileName := filepath.Base(entry.File)
-		if fileName == "" || fileName == "." {
-			fileName = bookFileName(entry.ID)
+	localByID := make(map[string]Book, len(localLib.Books))
+	localBookHashes := make(map[string]string, len(localLib.Books))
+	for _, b := range localLib.Books {
+		localByID[b.ID] = b
+		if raw, mErr := json.Marshal(b); mErr == nil {
+			localBookHashes[b.ID] = sha256Hex(raw)
 		}
-		data, found, err := cfg.getBytes(ctx, client, base+"/books/"+fileName, webdavMaxMetadataBytes)
-		if err != nil {
+	}
+
+	remoteByID := make(map[string]Book, len(remoteIdx.Books))
+	var booksToFetch []bookEntry
+	for _, entry := range remoteIdx.Books {
+		if lb, hasLocal := localByID[entry.ID]; hasLocal && !pendingBookSet[entry.ID] {
+			if rm, ok := remoteManifest.Books[entry.ID]; ok && rm.Hash != "" && rm.Hash == localBookHashes[entry.ID] {
+				remoteByID[entry.ID] = lb
+				continue
+			}
+		}
+		booksToFetch = append(booksToFetch, entry)
+	}
+	if len(booksToFetch) > 0 {
+		fetched := make([]*Book, len(booksToFetch))
+		if err := runBounded(ctx, webdavMaxConcurrency, booksToFetch, func(wCtx context.Context, i int, entry bookEntry) error {
+			fileName := filepath.Base(entry.File)
+			if fileName == "" || fileName == "." {
+				fileName = bookFileName(entry.ID)
+			}
+			data, found, err := cfg.getBytes(wCtx, client, base+"/books/"+fileName, webdavMaxMetadataBytes)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return nil
+			}
+			var rb Book
+			if err := json.Unmarshal(data, &rb); err != nil {
+				return nil
+			}
+			fetched[i] = &rb
+			return nil
+		}); err != nil {
 			return WebDAVSyncResult{}, err
 		}
-		if !found {
-			continue
+		for _, rb := range fetched {
+			if rb != nil {
+				remoteByID[rb.ID] = *rb
+			}
 		}
-		var rb Book
-		if err := json.Unmarshal(data, &rb); err != nil {
-			continue
-		}
-		remoteByID[rb.ID] = rb
 	}
 
 	now := webdavNowUnix()
@@ -746,7 +958,7 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	toUploadBooks := plan.toUploadBooks
 	remoteOnlyBooks := plan.remoteOnlyBooks
 
-	// Sync referenced media & PDF documents.
+	// Sync referenced media & PDF documents using manifest inventories and bounded concurrency.
 	mediaSet := map[string]bool{}
 	for name := range referencedMedia(mergedBooks) {
 		if mediaName.MatchString(name) {
@@ -761,28 +973,141 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 			}
 		}
 	}
+	remoteMediaSet := make(map[string]bool, len(remoteManifest.Media))
+	for _, name := range remoteManifest.Media {
+		remoteMediaSet[name] = true
+	}
+	remoteDocSet := make(map[string]bool, len(remoteManifest.Documents))
+	for _, docID := range remoteManifest.Documents {
+		remoteDocSet[docID] = true
+	}
 
+	type immutableSyncJob struct {
+		isDoc            bool
+		name             string
+		localPath        string
+		remoteURL        string
+		contentType      string
+		inRemoteManifest bool
+	}
+	type immutableSyncResult struct {
+		downloaded      int
+		uploaded        int
+		presentOnRemote bool
+	}
+	mediaNames := make([]string, 0, len(mediaSet))
 	for name := range mediaSet {
-		dl, ul, err := cfg.syncImmutableFile(ctx, client, s.MediaPath(name), base+"/media/"+name, "application/octet-stream")
-		if err != nil {
-			return WebDAVSyncResult{}, err
-		}
-		res.DownloadedFiles += dl
-		res.UploadedFiles += ul
+		mediaNames = append(mediaNames, name)
 	}
-
+	slices.Sort(mediaNames)
+	docIDs := make([]string, 0, len(docSet))
 	for docID := range docSet {
-		dl, ul, err := cfg.syncImmutableFile(ctx, client, s.DocumentPath(docID), base+"/documents/"+docID+".pdf", "application/pdf")
-		if err != nil {
-			return WebDAVSyncResult{}, err
-		}
-		res.DownloadedFiles += dl
-		res.UploadedFiles += ul
+		docIDs = append(docIDs, docID)
+	}
+	slices.Sort(docIDs)
+
+	immutableJobs := make([]immutableSyncJob, 0, len(mediaNames)+len(docIDs))
+	for _, name := range mediaNames {
+		immutableJobs = append(immutableJobs, immutableSyncJob{
+			name:             name,
+			localPath:        s.MediaPath(name),
+			remoteURL:        base + "/media/" + name,
+			contentType:      "application/octet-stream",
+			inRemoteManifest: remoteMediaSet[name],
+		})
+	}
+	for _, docID := range docIDs {
+		immutableJobs = append(immutableJobs, immutableSyncJob{
+			isDoc:            true,
+			name:             docID,
+			localPath:        s.DocumentPath(docID),
+			remoteURL:        base + "/documents/" + docID + ".pdf",
+			contentType:      "application/pdf",
+			inRemoteManifest: remoteDocSet[docID],
+		})
 	}
 
-	// Sync per-book drawings using local per-server baseline hashes & stroke-union merge.
+	immutableResults := make([]immutableSyncResult, len(immutableJobs))
+	if err := runBounded(ctx, webdavMaxConcurrency, immutableJobs, func(wCtx context.Context, i int, job immutableSyncJob) error {
+		if job.localPath == "" {
+			return nil
+		}
+		if _, statErr := os.Stat(job.localPath); errors.Is(statErr, os.ErrNotExist) {
+			data, found, err := cfg.getBytes(wCtx, client, job.remoteURL, webdavMaxBinaryBytes)
+			if err != nil || !found {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(job.localPath), 0700); err != nil {
+				return err
+			}
+			if _, err := writeImmutableFile(job.localPath, data); err != nil {
+				return err
+			}
+			immutableResults[i] = immutableSyncResult{downloaded: 1, presentOnRemote: true}
+			return nil
+		} else if statErr != nil {
+			return nil
+		}
+		if job.inRemoteManifest {
+			immutableResults[i] = immutableSyncResult{presentOnRemote: true}
+			return nil
+		}
+		exists, err := cfg.headExists(wCtx, client, job.remoteURL)
+		if err != nil {
+			return err
+		}
+		if exists {
+			immutableResults[i] = immutableSyncResult{presentOnRemote: true}
+			return nil
+		}
+		data, err := os.ReadFile(job.localPath)
+		if err != nil {
+			return nil
+		}
+		if err := putBytesEnsuringDirs(wCtx, job.remoteURL, data, job.contentType); err != nil {
+			return err
+		}
+		immutableResults[i] = immutableSyncResult{uploaded: 1, presentOnRemote: true}
+		return nil
+	}); err != nil {
+		return WebDAVSyncResult{}, err
+	}
+
+	var nextRemoteMedia, nextRemoteDocs []string
+	for i, job := range immutableJobs {
+		r := immutableResults[i]
+		res.DownloadedFiles += r.downloaded
+		res.UploadedFiles += r.uploaded
+		if r.presentOnRemote {
+			if job.isDoc {
+				nextRemoteDocs = append(nextRemoteDocs, job.name)
+			} else {
+				nextRemoteMedia = append(nextRemoteMedia, job.name)
+			}
+		}
+	}
+
+	// Sync per-book drawings using manifest hash skip, local baseline hashes, stroke-union merge, and bounded concurrency.
 	nextLocalBaseline := make(map[string]string, len(mergedBooks))
 	newDrawingHashes := make(map[string]string, len(mergedBooks))
+	type drawingSyncJob struct {
+		bookID        string
+		fileKey       string
+		remoteURL     string
+		localDrawing  Drawing
+		localData     []byte
+		localHash     string
+		localSalvaged bool
+		prevHash      string
+	}
+	type drawingSyncResult struct {
+		fileKey      string
+		downloaded   int
+		uploaded     int
+		manifestHash string
+		baselineHash string
+	}
+	var drawingJobs []drawingSyncJob
 	for _, b := range mergedBooks {
 		localDrawing, rec, err := s.ReadDrawingWithRecovery(b.ID)
 		localSalvaged := rec.Recovered || rec.FromSalvage
@@ -793,132 +1118,202 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 		localData, _ := json.Marshal(localDrawing)
 		localHash := sha256Hex(localData)
 		fileKey := drawingFileName(b.ID)
-		remoteURL := base + "/drawings/" + fileKey
+		if !localSalvaged && !remoteOnlyBooks[b.ID] && !pendingDrawingSet[fileKey] {
+			if rmHash := remoteManifest.Drawings[fileKey]; rmHash != "" && rmHash == localHash {
+				newDrawingHashes[fileKey] = localHash
+				nextLocalBaseline[fileKey] = localHash
+				continue
+			}
+		}
 		prevHash := localBaseline[fileKey]
 		if remoteOnlyBooks[b.ID] {
 			prevHash = ""
 		}
-
-		remoteData, found, err := cfg.getBytes(ctx, client, remoteURL, webdavMaxMetadataBytes)
+		drawingJobs = append(drawingJobs, drawingSyncJob{
+			bookID:        b.ID,
+			fileKey:       fileKey,
+			remoteURL:     base + "/drawings/" + fileKey,
+			localDrawing:  localDrawing,
+			localData:     localData,
+			localHash:     localHash,
+			localSalvaged: localSalvaged,
+			prevHash:      prevHash,
+		})
+	}
+	var wroteIntentManifest bool
+	if manifestFound && (len(toUploadBooks) > 0 || len(drawingJobs) > 0) {
+		pendingBooks := slices.Clone(remoteManifest.PendingBooks)
+		for _, b := range toUploadBooks {
+			if b.ID != "" && !slices.Contains(pendingBooks, b.ID) {
+				pendingBooks = append(pendingBooks, b.ID)
+			}
+		}
+		pendingDrawings := slices.Clone(remoteManifest.PendingDrawings)
+		for _, job := range drawingJobs {
+			if job.fileKey != "" && !slices.Contains(pendingDrawings, job.fileKey) {
+				pendingDrawings = append(pendingDrawings, job.fileKey)
+			}
+		}
+		intentManifest := webdavManifest{
+			Version:         1,
+			UpdatedAt:       now,
+			Books:           remoteManifest.Books,
+			Drawings:        remoteManifest.Drawings,
+			Media:           remoteManifest.Media,
+			Documents:       remoteManifest.Documents,
+			DeletedBooks:    remoteManifest.DeletedBooks,
+			PendingDeletes:  remoteManifest.PendingDeletes,
+			PendingBooks:    pendingBooks,
+			PendingDrawings: pendingDrawings,
+		}
+		intentBytes, err := json.MarshalIndent(intentManifest, "", "  ")
 		if err != nil {
 			return WebDAVSyncResult{}, err
 		}
+		// Mark modified shards pending BEFORE uploading so interrupted commits never trigger hash-skip.
+		if err := putBytesEnsuringDirs(ctx, base+"/sync-manifest.json", intentBytes, "application/json"); err != nil {
+			return WebDAVSyncResult{}, err
+		}
+		wroteIntentManifest = true
+	}
+	drawingResults := make([]drawingSyncResult, len(drawingJobs))
+	if err := runBounded(ctx, webdavMaxConcurrency, drawingJobs, func(wCtx context.Context, i int, job drawingSyncJob) error {
+		out := drawingSyncResult{fileKey: job.fileKey}
+		remoteData, found, err := cfg.getBytes(wCtx, client, job.remoteURL, webdavMaxMetadataBytes)
+		if err != nil {
+			return err
+		}
 		if !found {
-			if !isEmptyDrawing(localDrawing) {
-				if err := cfg.putBytes(ctx, client, remoteURL, localData, "application/json"); err != nil {
-					return WebDAVSyncResult{}, err
+			if !isEmptyDrawing(job.localDrawing) {
+				if err := putBytesEnsuringDirs(wCtx, job.remoteURL, job.localData, "application/json"); err != nil {
+					return err
 				}
-				res.UploadedFiles++
+				out.uploaded = 1
 			}
-			newDrawingHashes[fileKey] = localHash
-			nextLocalBaseline[fileKey] = localHash
-			continue
+			out.manifestHash = job.localHash
+			out.baselineHash = job.localHash
+			drawingResults[i] = out
+			return nil
 		}
 
 		remoteDrawing, err := decodeRemoteDrawing(remoteData)
 		if err != nil {
-			if mh := remoteManifest.Drawings[fileKey]; mh != "" {
-				newDrawingHashes[fileKey] = mh
-			}
-			if prevHash != "" {
-				nextLocalBaseline[fileKey] = prevHash
-			}
-			continue
+			out.manifestHash = remoteManifest.Drawings[job.fileKey]
+			out.baselineHash = job.prevHash
+			drawingResults[i] = out
+			return nil
 		}
 		remoteDrawing = normalizeDrawingForSync(remoteDrawing)
 		remoteData, _ = json.Marshal(remoteDrawing)
 		remoteHash := sha256Hex(remoteData)
-		if remoteHash == localHash {
-			if localSalvaged {
-				if err := s.SaveDrawing(b.ID, remoteDrawing); err != nil {
-					return WebDAVSyncResult{}, err
+		if remoteHash == job.localHash {
+			if job.localSalvaged {
+				if err := s.SaveDrawing(job.bookID, remoteDrawing); err != nil {
+					return err
 				}
 			}
-			newDrawingHashes[fileKey] = localHash
-			nextLocalBaseline[fileKey] = localHash
-			continue
+			out.manifestHash = job.localHash
+			out.baselineHash = job.localHash
+			drawingResults[i] = out
+			return nil
 		}
 
-		localEmpty := isEmptyDrawing(localDrawing)
+		localEmpty := isEmptyDrawing(job.localDrawing)
 		remoteEmpty := isEmptyDrawing(remoteDrawing)
 
 		switch {
-		case localSalvaged && !remoteEmpty:
+		case job.localSalvaged && !remoteEmpty:
 			// Never overwrite an intact remote drawing with a salvaged local prefix.
-			repaired := normalizeDrawingForSync(mergeSalvagedDrawing(localDrawing, remoteDrawing))
+			repaired := normalizeDrawingForSync(mergeSalvagedDrawing(job.localDrawing, remoteDrawing))
 			repairedData, _ := json.Marshal(repaired)
 			repairedHash := sha256Hex(repairedData)
-			if err := s.SaveDrawing(b.ID, repaired); err != nil {
-				return WebDAVSyncResult{}, err
+			if err := s.SaveDrawing(job.bookID, repaired); err != nil {
+				return err
 			}
-			res.DownloadedFiles++
+			out.downloaded = 1
 			if repairedHash != remoteHash {
-				if err := cfg.putBytes(ctx, client, remoteURL, repairedData, "application/json"); err != nil {
-					return WebDAVSyncResult{}, err
+				if err := putBytesEnsuringDirs(wCtx, job.remoteURL, repairedData, "application/json"); err != nil {
+					return err
 				}
-				res.UploadedFiles++
+				out.uploaded = 1
 			}
-			newDrawingHashes[fileKey] = repairedHash
-			nextLocalBaseline[fileKey] = repairedHash
-		case prevHash != "" && prevHash == localHash && prevHash != remoteHash:
-			if err := s.SaveDrawing(b.ID, remoteDrawing); err != nil {
-				return WebDAVSyncResult{}, err
+			out.manifestHash = repairedHash
+			out.baselineHash = repairedHash
+		case job.prevHash != "" && job.prevHash == job.localHash && job.prevHash != remoteHash:
+			if err := s.SaveDrawing(job.bookID, remoteDrawing); err != nil {
+				return err
 			}
-			res.DownloadedFiles++
-			newDrawingHashes[fileKey] = remoteHash
-			nextLocalBaseline[fileKey] = remoteHash
-		case prevHash != "" && prevHash == remoteHash && prevHash != localHash:
-			if err := cfg.putBytes(ctx, client, remoteURL, localData, "application/json"); err != nil {
-				return WebDAVSyncResult{}, err
+			out.downloaded = 1
+			out.manifestHash = remoteHash
+			out.baselineHash = remoteHash
+		case job.prevHash != "" && job.prevHash == remoteHash && job.prevHash != job.localHash:
+			if err := putBytesEnsuringDirs(wCtx, job.remoteURL, job.localData, "application/json"); err != nil {
+				return err
 			}
-			res.UploadedFiles++
-			newDrawingHashes[fileKey] = localHash
-			nextLocalBaseline[fileKey] = localHash
-		case prevHash == "" && localEmpty && !remoteEmpty:
-			if err := s.SaveDrawing(b.ID, remoteDrawing); err != nil {
-				return WebDAVSyncResult{}, err
+			out.uploaded = 1
+			out.manifestHash = job.localHash
+			out.baselineHash = job.localHash
+		case job.prevHash == "" && localEmpty && !remoteEmpty:
+			if err := s.SaveDrawing(job.bookID, remoteDrawing); err != nil {
+				return err
 			}
-			res.DownloadedFiles++
-			newDrawingHashes[fileKey] = remoteHash
-			nextLocalBaseline[fileKey] = remoteHash
-		case prevHash == "" && remoteEmpty && !localEmpty:
-			if err := cfg.putBytes(ctx, client, remoteURL, localData, "application/json"); err != nil {
-				return WebDAVSyncResult{}, err
+			out.downloaded = 1
+			out.manifestHash = remoteHash
+			out.baselineHash = remoteHash
+		case job.prevHash == "" && remoteEmpty && !localEmpty:
+			if err := putBytesEnsuringDirs(wCtx, job.remoteURL, job.localData, "application/json"); err != nil {
+				return err
 			}
-			res.UploadedFiles++
-			newDrawingHashes[fileKey] = localHash
-			nextLocalBaseline[fileKey] = localHash
+			out.uploaded = 1
+			out.manifestHash = job.localHash
+			out.baselineHash = job.localHash
 		default:
-			mergedDrawing := normalizeDrawingForSync(mergeDrawingsForSync(localDrawing, remoteDrawing))
+			mergedDrawing := normalizeDrawingForSync(mergeDrawingsForSync(job.localDrawing, remoteDrawing))
 			mergedData, _ := json.Marshal(mergedDrawing)
 			mergedHash := sha256Hex(mergedData)
-			if mergedHash != localHash {
-				if err := s.SaveDrawing(b.ID, mergedDrawing); err != nil {
-					return WebDAVSyncResult{}, err
+			if mergedHash != job.localHash {
+				if err := s.SaveDrawing(job.bookID, mergedDrawing); err != nil {
+					return err
 				}
 			}
 			if mergedHash != remoteHash {
-				if err := cfg.putBytes(ctx, client, remoteURL, mergedData, "application/json"); err != nil {
-					return WebDAVSyncResult{}, err
+				if err := putBytesEnsuringDirs(wCtx, job.remoteURL, mergedData, "application/json"); err != nil {
+					return err
 				}
-				res.UploadedFiles++
+				out.uploaded = 1
 			} else {
-				res.DownloadedFiles++
+				out.downloaded = 1
 			}
-			newDrawingHashes[fileKey] = mergedHash
-			nextLocalBaseline[fileKey] = mergedHash
+			out.manifestHash = mergedHash
+			out.baselineHash = mergedHash
+		}
+		drawingResults[i] = out
+		return nil
+	}); err != nil {
+		return WebDAVSyncResult{}, err
+	}
+	for _, r := range drawingResults {
+		res.DownloadedFiles += r.downloaded
+		res.UploadedFiles += r.uploaded
+		if r.manifestHash != "" {
+			newDrawingHashes[r.fileKey] = r.manifestHash
+		}
+		if r.baselineHash != "" {
+			nextLocalBaseline[r.fileKey] = r.baselineHash
 		}
 	}
 
-	for _, b := range toUploadBooks {
-		data, err := json.Marshal(b)
-		if err != nil {
+	if len(toUploadBooks) > 0 {
+		if err := runBounded(ctx, webdavMaxConcurrency, toUploadBooks, func(wCtx context.Context, _ int, b Book) error {
+			data, err := json.Marshal(b)
+			if err != nil {
+				return err
+			}
+			return putBytesEnsuringDirs(wCtx, base+"/books/"+bookFileName(b.ID), data, "application/json")
+		}); err != nil {
 			return WebDAVSyncResult{}, err
 		}
-		if err := cfg.putBytes(ctx, client, base+"/books/"+bookFileName(b.ID), data, "application/json"); err != nil {
-			return WebDAVSyncResult{}, err
-		}
-		res.UploadedBooks++
+		res.UploadedBooks += len(toUploadBooks)
 	}
 
 	survivingIDs := make(map[string]bool, len(mergedBooks))
@@ -948,54 +1343,82 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	}
 	if len(toUploadBooks) > 0 || len(plan.dirtyLocalBooks) > 0 || len(pendingDeletes) > 0 ||
 		len(remoteIdx.Books) != len(mergedBooks) || !tombstoneMapsEqual(remoteIdx.DeletedBooks, plan.mergedDeletedBooks) {
-		if err := cfg.putBytes(ctx, client, base+"/index.json", idxBytes, "application/json"); err != nil {
+		if err := putBytesEnsuringDirs(ctx, base+"/index.json", idxBytes, "application/json"); err != nil {
 			return WebDAVSyncResult{}, err
 		}
 	}
 
-	nextManifest := webdavManifest{
-		Version:        1,
-		UpdatedAt:      now,
-		Books:          make(map[string]webdavBookMeta, len(mergedBooks)),
-		Drawings:       newDrawingHashes,
-		DeletedBooks:   plan.mergedDeletedBooks,
-		PendingDeletes: pendingDeletes,
-	}
+	nextBookMetas := make(map[string]webdavBookMeta, len(mergedBooks))
 	for _, b := range mergedBooks {
-		nextManifest.Books[b.ID] = webdavBookMeta{
-			ID:        b.ID,
-			Title:     b.Title,
-			UpdatedAt: bookMaxUpdatedAt(b),
-		}
-	}
-	manifestBytes, err := json.MarshalIndent(nextManifest, "", "  ")
-	if err != nil {
-		return WebDAVSyncResult{}, err
-	}
-	// Persist DeletedBooks and PendingDeletes durably BEFORE deleting remote shards.
-	if err := cfg.putBytes(ctx, client, base+"/sync-manifest.json", manifestBytes, "application/json"); err != nil {
-		return WebDAVSyncResult{}, err
-	}
-	if len(pendingDeletes) > 0 {
-		for _, id := range pendingDeletes {
-			if err := cfg.deleteResource(ctx, client, base+"/books/"+bookFileName(id)); err != nil {
-				return WebDAVSyncResult{}, err
-			}
-			if err := cfg.deleteResource(ctx, client, base+"/drawings/"+drawingFileName(id)); err != nil {
-				return WebDAVSyncResult{}, err
-			}
-		}
-		nextManifest.PendingDeletes = nil
-		cleanManifestBytes, err := json.MarshalIndent(nextManifest, "", "  ")
+		raw, err := json.Marshal(b)
 		if err != nil {
 			return WebDAVSyncResult{}, err
 		}
-		if err := cfg.putBytes(ctx, client, base+"/sync-manifest.json", cleanManifestBytes, "application/json"); err != nil {
-			return WebDAVSyncResult{}, err
+		nextBookMetas[b.ID] = webdavBookMeta{
+			ID:        b.ID,
+			Title:     b.Title,
+			UpdatedAt: bookMaxUpdatedAt(b),
+			Hash:      sha256Hex(raw),
 		}
 	}
-	if err := s.writeWebDAVDrawingBaseline(serverKey, nextLocalBaseline); err != nil {
-		return WebDAVSyncResult{}, err
+	manifestNeedsWrite := !manifestFound ||
+		wroteIntentManifest ||
+		len(remoteManifest.PendingBooks) > 0 ||
+		len(remoteManifest.PendingDrawings) > 0 ||
+		len(pendingDeletes) > 0 ||
+		len(remoteManifest.PendingDeletes) > 0 ||
+		len(toUploadBooks) > 0 ||
+		len(plan.dirtyLocalBooks) > 0 ||
+		res.UploadedFiles > 0 ||
+		res.DownloadedFiles > 0 ||
+		!tombstoneMapsEqual(remoteManifest.DeletedBooks, plan.mergedDeletedBooks) ||
+		!bookMetasEqual(remoteManifest.Books, nextBookMetas) ||
+		!stringMapsEqual(remoteManifest.Drawings, newDrawingHashes) ||
+		!slices.Equal(remoteManifest.Media, nextRemoteMedia) ||
+		!slices.Equal(remoteManifest.Documents, nextRemoteDocs)
+
+	if manifestNeedsWrite {
+		nextManifest := webdavManifest{
+			Version:        1,
+			UpdatedAt:      now,
+			Books:          nextBookMetas,
+			Drawings:       newDrawingHashes,
+			Media:          nextRemoteMedia,
+			Documents:      nextRemoteDocs,
+			DeletedBooks:   plan.mergedDeletedBooks,
+			PendingDeletes: pendingDeletes,
+		}
+		manifestBytes, err := json.MarshalIndent(nextManifest, "", "  ")
+		if err != nil {
+			return WebDAVSyncResult{}, err
+		}
+		// Persist DeletedBooks and PendingDeletes durably BEFORE deleting remote shards.
+		if err := putBytesEnsuringDirs(ctx, base+"/sync-manifest.json", manifestBytes, "application/json"); err != nil {
+			return WebDAVSyncResult{}, err
+		}
+		if len(pendingDeletes) > 0 {
+			for _, id := range pendingDeletes {
+				if err := cfg.deleteResource(ctx, client, base+"/books/"+bookFileName(id)); err != nil {
+					return WebDAVSyncResult{}, err
+				}
+				if err := cfg.deleteResource(ctx, client, base+"/drawings/"+drawingFileName(id)); err != nil {
+					return WebDAVSyncResult{}, err
+				}
+			}
+			nextManifest.PendingDeletes = nil
+			cleanManifestBytes, err := json.MarshalIndent(nextManifest, "", "  ")
+			if err != nil {
+				return WebDAVSyncResult{}, err
+			}
+			if err := putBytesEnsuringDirs(ctx, base+"/sync-manifest.json", cleanManifestBytes, "application/json"); err != nil {
+				return WebDAVSyncResult{}, err
+			}
+		}
+	}
+	if !stringMapsEqual(localBaseline, nextLocalBaseline) {
+		if err := s.writeWebDAVDrawingBaseline(serverKey, nextLocalBaseline); err != nil {
+			return WebDAVSyncResult{}, err
+		}
 	}
 
 	s.mu.Lock()
@@ -1009,37 +1432,6 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	res.Library = mergedLib
 	res.SyncedAt = now
 	return res, nil
-}
-
-func (c WebDAVConfig) syncImmutableFile(ctx context.Context, client *http.Client, localPath, remoteURL, contentType string) (downloaded, uploaded int, err error) {
-	if localPath == "" {
-		return 0, 0, nil
-	}
-	if _, err := os.Stat(localPath); errors.Is(err, os.ErrNotExist) {
-		data, found, err := c.getBytes(ctx, client, remoteURL, webdavMaxBinaryBytes)
-		if err != nil || !found {
-			return 0, 0, err
-		}
-		if err := os.MkdirAll(filepath.Dir(localPath), 0700); err != nil {
-			return 0, 0, err
-		}
-		if _, err := writeImmutableFile(localPath, data); err != nil {
-			return 0, 0, err
-		}
-		return 1, 0, nil
-	}
-	exists, err := c.headExists(ctx, client, remoteURL)
-	if err != nil || exists {
-		return 0, 0, err
-	}
-	data, err := os.ReadFile(localPath)
-	if err != nil {
-		return 0, 0, nil
-	}
-	if err := c.putBytes(ctx, client, remoteURL, data, contentType); err != nil {
-		return 0, 0, err
-	}
-	return 0, 1, nil
 }
 
 func isEmptyDrawing(d Drawing) bool {
