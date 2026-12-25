@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -54,7 +55,8 @@ const (
 	androidConscryptCADir = "/apex/com.android.conscrypt/cacerts"
 	androidSSLCertDir     = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts:/data/misc/keychain/certs-added"
 
-	pendingAndroidUpdateFile = "pending.json"
+	pendingAndroidUpdateFile         = "pending.json"
+	androidUpdateStorageReserveBytes = int64(64 << 20)
 
 	maxUpdateMetadataBytes      = 2 << 20   // 2 MiB cap for manifests, GitHub Releases JSON, and SHA256SUMS
 	maxAndroidCertFileBytes     = 1 << 20   // 1 MiB cap per CA certificate file
@@ -73,10 +75,12 @@ var (
 
 var (
 	// errNoPublishedRelease indicates the repository has no published GitHub Release yet (HTTP 404).
-	errNoPublishedRelease = errors.New("暂无已发布版本")
-	errInsecureRedirect   = errors.New("拒绝非 HTTPS 重定向")
-	errTooManyRedirects   = errors.New("重定向次数过多")
-	errDownloadStalled    = errors.New("下载超时：长时间未收到数据，请检查网络后重试")
+	errNoPublishedRelease        = errors.New("暂无已发布版本")
+	errInsecureRedirect          = errors.New("拒绝非 HTTPS 重定向")
+	errTooManyRedirects          = errors.New("重定向次数过多")
+	errDownloadStalled           = errors.New("下载超时：长时间未收到数据，请检查网络后重试")
+	errMissingAPKSHA256          = errors.New("缺少安装包 SHA-256 校验值，已取消下载")
+	errInsufficientUpdateStorage = errors.New("设备存储空间不足，请清理空间后重试")
 )
 
 func init() {
@@ -117,6 +121,7 @@ type updateInstallResult struct {
 	RelaunchRequired        bool
 	PermissionRequired      bool
 	DeferredUntilForeground bool
+	PendingPath             string
 	FallbackURL             string
 }
 
@@ -950,7 +955,7 @@ func installAppUpdate(ctx context.Context, info *updateInfo, progress func(downl
 		return updateInstallResult{RelaunchRequired: true}, nil
 	}
 	if runtime.GOOS == "android" && (info.APKURL != "" || info.PendingPath != "") {
-		return installAndroidAPK(ctx, defaultUpdateHTTPClient(), info, androidUpdateCacheDir, androidInstallAPK, progress)
+		return installAndroidAPK(ctx, defaultUpdateHTTPClient(), info, androidUpdateCacheInfoFn, androidInstallAPK, progress)
 	}
 	fallback := strings.TrimSpace(info.ReleaseURL)
 	if validateHTTPSURL(fallback) != nil {
@@ -963,7 +968,7 @@ func installAndroidAPK(
 	ctx context.Context,
 	client *http.Client,
 	info *updateInfo,
-	getCacheDir func(context.Context) (string, error),
+	getCacheInfo func(context.Context) (androidUpdateCacheInfo, error),
 	invokeInstaller func(context.Context, string) (updateInstallResult, error),
 	progress func(downloaded, total int64),
 ) (updateInstallResult, error) {
@@ -981,25 +986,13 @@ func installAndroidAPK(
 		}
 	}
 
-	cacheDir, err := getCacheDir(ctx)
+	cacheInfo, err := getCacheInfo(ctx)
 	if err != nil {
 		return updateInstallResult{}, err
 	}
-
-	expectedSHA256 := strings.ToLower(strings.TrimSpace(info.SHA256))
-	if expectedSHA256 != "" && !isValidSHA256Hex(expectedSHA256) {
-		return updateInstallResult{}, errors.New("无效的 SHA-256 校验值")
-	}
-	if expectedSHA256 == "" {
-		if sumsURL := strings.TrimSpace(info.SHA256SumsURL); sumsURL != "" {
-			sumsText, err := fetchSHA256Sums(ctx, client, sumsURL)
-			if err != nil {
-				return updateInstallResult{}, err
-			}
-			if digest, ok := parseSHA256Sums(sumsText, info.APKName); ok {
-				expectedSHA256 = digest
-			}
-		}
+	cacheDir := strings.TrimSpace(cacheInfo.Dir)
+	if cacheDir == "" {
+		return updateInstallResult{}, errors.New("更新缓存目录为空")
 	}
 
 	rawAPKName := strings.TrimSpace(info.APKName)
@@ -1013,6 +1006,26 @@ func installAndroidAPK(
 	}
 	apkName := sanitizeAPKFilename(rawAPKName)
 	destPath := filepath.Join(cacheDir, apkName)
+
+	expectedSHA256 := strings.ToLower(strings.TrimSpace(info.SHA256))
+	if expectedSHA256 != "" && !isValidSHA256Hex(expectedSHA256) {
+		return updateInstallResult{}, errors.New("无效的 SHA-256 校验值")
+	}
+	if expectedSHA256 == "" {
+		if sumsURL := strings.TrimSpace(info.SHA256SumsURL); sumsURL != "" {
+			sumsText, err := fetchSHA256Sums(ctx, client, sumsURL)
+			if err != nil {
+				return updateInstallResult{}, err
+			}
+			lookupName := strings.TrimSpace(info.APKName)
+			if lookupName == "" {
+				lookupName = apkName
+			}
+			if digest, ok := parseSHA256Sums(sumsText, lookupName); ok {
+				expectedSHA256 = digest
+			}
+		}
+	}
 
 	var (
 		reused       bool
@@ -1066,7 +1079,6 @@ func installAndroidAPK(
 	}
 
 	if reused {
-		cleanOldUpdateFiles(cacheDir, apkName)
 		if progress != nil {
 			progress(apkSize, apkSize)
 		}
@@ -1074,8 +1086,16 @@ func installAndroidAPK(
 		if apkURL == "" {
 			return updateInstallResult{}, errors.New("更新安装包已失效，请重新检查更新")
 		}
-		clearPendingAndroidUpdateDir(cacheDir)
-		digest, written, dlErr := downloadAPKToFileWithDigest(ctx, client, apkURL, destPath, expectedSHA256, progress)
+		if expectedSHA256 == "" {
+			return updateInstallResult{}, errMissingAPKSHA256
+		}
+		if !isValidSHA256Hex(expectedSHA256) {
+			return updateInstallResult{}, errors.New("无效的 SHA-256 校验值")
+		}
+		if err := checkUpdateStorageSpace(cacheInfo.UsableSpace, info.APKSize); err != nil {
+			return updateInstallResult{}, err
+		}
+		digest, written, dlErr := downloadAPKToFileWithSpace(ctx, client, apkURL, destPath, expectedSHA256, cacheInfo.UsableSpace, progress)
 		if dlErr != nil {
 			return updateInstallResult{}, dlErr
 		}
@@ -1100,8 +1120,14 @@ func installAndroidAPK(
 		APKSize:    apkSize,
 	}
 	_ = savePendingAndroidUpdate(cacheDir, pending)
+	cleanOldUpdateFiles(cacheDir, apkName)
 
-	return invokeInstaller(ctx, destPath)
+	res, err := invokeInstaller(ctx, destPath)
+	res.PendingPath = destPath
+	if err != nil {
+		return res, err
+	}
+	return res, nil
 }
 
 func savePendingAndroidUpdate(cacheDir string, pending pendingAndroidUpdate) error {
@@ -1300,22 +1326,57 @@ func clearPendingAndroidUpdate() {
 	clearPendingAndroidUpdateDir(cacheDir)
 }
 
-func androidUpdateCacheDir(ctx context.Context) (string, error) {
+type androidUpdateCacheInfo struct {
+	Dir         string
+	UsableSpace int64
+}
+
+func checkUpdateStorageSpace(usableSpace, apkSize int64) error {
+	if usableSpace < 0 {
+		return nil
+	}
+	required := androidUpdateStorageReserveBytes
+	if apkSize > 0 {
+		if apkSize > math.MaxInt64-required {
+			return errInsufficientUpdateStorage
+		}
+		required += apkSize
+	}
+	if usableSpace < required {
+		return errInsufficientUpdateStorage
+	}
+	return nil
+}
+
+func androidUpdateCacheInfoFn(ctx context.Context) (androidUpdateCacheInfo, error) {
 	var reply struct {
-		Dir   string `json:"dir"`
-		Error string `json:"error"`
+		Dir         string `json:"dir"`
+		UsableSpace *int64 `json:"usableSpace"`
+		Error       string `json:"error"`
 	}
 	if err := mygo.Native(androidopen.PluginID).Call(ctx, "updateCacheDir", nil, &reply); err != nil {
-		return "", fmt.Errorf("无法获取更新缓存目录：%w", err)
+		return androidUpdateCacheInfo{}, fmt.Errorf("无法获取更新缓存目录：%w", err)
 	}
 	if reply.Error != "" {
-		return "", errors.New(reply.Error)
+		return androidUpdateCacheInfo{}, errors.New(reply.Error)
 	}
 	dir := strings.TrimSpace(reply.Dir)
 	if dir == "" {
-		return "", errors.New("更新缓存目录为空")
+		return androidUpdateCacheInfo{}, errors.New("更新缓存目录为空")
 	}
-	return dir, nil
+	usableSpace := int64(-1)
+	if reply.UsableSpace != nil {
+		usableSpace = *reply.UsableSpace
+	}
+	return androidUpdateCacheInfo{Dir: dir, UsableSpace: usableSpace}, nil
+}
+
+func androidUpdateCacheDir(ctx context.Context) (string, error) {
+	info, err := androidUpdateCacheInfoFn(ctx)
+	if err != nil {
+		return "", err
+	}
+	return info.Dir, nil
 }
 
 func androidCanInstallAPK(ctx context.Context) (bool, error) {
@@ -1630,6 +1691,16 @@ func downloadAPKToFileWithDigest(
 	apkURL, destPath, expectedSHA256 string,
 	progress func(downloaded, total int64),
 ) (string, int64, error) {
+	return downloadAPKToFileWithSpace(ctx, client, apkURL, destPath, expectedSHA256, -1, progress)
+}
+
+func downloadAPKToFileWithSpace(
+	ctx context.Context,
+	client *http.Client,
+	apkURL, destPath, expectedSHA256 string,
+	usableSpace int64,
+	progress func(downloaded, total int64),
+) (string, int64, error) {
 	if err := validateHTTPSURL(apkURL); err != nil {
 		return "", 0, err
 	}
@@ -1637,13 +1708,14 @@ func downloadAPKToFileWithDigest(
 		return "", 0, errors.New("无效的安装包保存路径")
 	}
 	expectedSHA256 = strings.ToLower(strings.TrimSpace(expectedSHA256))
-	if expectedSHA256 != "" && !isValidSHA256Hex(expectedSHA256) {
+	if expectedSHA256 == "" {
+		return "", 0, errMissingAPKSHA256
+	}
+	if !isValidSHA256Hex(expectedSHA256) {
 		return "", 0, errors.New("无效的 SHA-256 校验值")
 	}
-
-	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", 0, fmt.Errorf("创建更新目录失败：%w", err)
+	if err := checkUpdateStorageSpace(usableSpace, 0); err != nil {
+		return "", 0, err
 	}
 
 	reqCtx, reqCancel := context.WithCancel(ctx)
@@ -1668,6 +1740,16 @@ func downloadAPKToFileWithDigest(
 	if resp.ContentLength > maxUpdateAPKBytes {
 		return "", 0, fmt.Errorf("安装包过大（超过 %d MiB 限制）", maxUpdateAPKBytes>>20)
 	}
+	if resp.ContentLength > 0 {
+		if err := checkUpdateStorageSpace(usableSpace, resp.ContentLength); err != nil {
+			return "", 0, err
+		}
+	}
+
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", 0, fmt.Errorf("创建更新目录失败：%w", err)
+	}
 
 	tmpFile, err := os.CreateTemp(dir, ".folio-update-*.tmp")
 	if err != nil {
@@ -1686,9 +1768,19 @@ func downloadAPKToFileWithDigest(
 		progress(0, total)
 	}
 
+	readCap := maxUpdateAPKBytes
+	storageCapped := false
+	if usableSpace >= 0 {
+		availForAPK := usableSpace - androidUpdateStorageReserveBytes
+		if availForAPK < readCap {
+			readCap = availForAPK
+			storageCapped = true
+		}
+	}
+
 	hasher := sha256.New()
 	reader := &updateProgressReader{
-		r:     io.LimitReader(stallReader, maxUpdateAPKBytes+1),
+		r:     io.LimitReader(stallReader, readCap+1),
 		total: total,
 		fn:    progress,
 	}
@@ -1703,6 +1795,9 @@ func downloadAPKToFileWithDigest(
 	if written == 0 {
 		return "", 0, errors.New("下载的安装包为空")
 	}
+	if storageCapped && written > readCap {
+		return "", 0, errInsufficientUpdateStorage
+	}
 	if written > maxUpdateAPKBytes {
 		return "", 0, fmt.Errorf("安装包过大（超过 %d MiB 限制）", maxUpdateAPKBytes>>20)
 	}
@@ -1710,7 +1805,7 @@ func downloadAPKToFileWithDigest(
 		return "", 0, fmt.Errorf("安装包下载不完整（已下载 %d / %d 字节）", written, total)
 	}
 	actual := hex.EncodeToString(hasher.Sum(nil))
-	if expectedSHA256 != "" && actual != expectedSHA256 {
+	if actual != expectedSHA256 {
 		return "", 0, fmt.Errorf("安装包 SHA-256 校验失败：期望 %s，实际 %s", expectedSHA256, actual)
 	}
 	if err := os.Chmod(tmpPath, 0o644); err != nil {

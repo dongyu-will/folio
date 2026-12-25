@@ -74,6 +74,8 @@ func friendlyError(err error) string {
 	low := strings.ToLower(raw)
 
 	switch {
+	case strings.Contains(raw, "缺少安装包 SHA-256"):
+		return "该版本缺少安装包校验信息，已停止自动下载，请前往发布页手动安装"
 	case strings.Contains(low, "sha-256") || strings.Contains(raw, "校验失败"):
 		return "安装包校验未通过，文件可能已损坏，请重新下载"
 	case strings.Contains(raw, "频率受限") || strings.Contains(low, "http 403") || strings.Contains(low, "http 429"):
@@ -114,6 +116,11 @@ func friendlyError(err error) string {
 		return "手写批注记录读取异常，请点击重试"
 	case strings.Contains(low, "pdfkit") || strings.Contains(low, "pdfrenderer") || strings.Contains(raw, "无法渲染 PDF") || strings.Contains(raw, "PDF 渲染支持"):
 		return "这一页暂时无法显示，请点击重新加载"
+	case strings.Contains(raw, "设备存储空间不足"):
+		if strings.Contains(raw, "导入") {
+			return "设备存储空间不足，无法导入该文件"
+		}
+		return "设备存储空间不足，请清理空间后重试"
 	case strings.Contains(low, "pending.json") || strings.Contains(raw, "超过最大大小限制") || strings.Contains(low, "mib"):
 		return "更新信息异常，请稍后重新检查更新"
 	case strings.Contains(raw, "更新目录") || strings.Contains(raw, "无效的 APK"):

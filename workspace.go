@@ -201,6 +201,8 @@ type workspace struct {
 	installUpdateFn             func(context.Context, *updateInfo, func(downloaded, total int64)) (updateInstallResult, error)
 	relaunchFn                  func()
 	checkPendingAndroidUpdateFn func() (*updateInfo, bool)
+	canInstallAndroidAPKFn      func(context.Context) (bool, error)
+	androidPermCheckActive      atomic.Bool
 	isOnlineFn                  func() bool
 
 	message          string

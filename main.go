@@ -148,6 +148,7 @@ func main() {
 		mygo.Native(androidopen.PluginID).On("importProgress", app.onAndroidImportProgress)
 		mygo.Native(androidopen.PluginID).On("installState", app.onAndroidInstallState)
 		mygo.Native(androidopen.PluginID).On("surfaceResumed", app.onAndroidSurfaceResumed)
+		mygo.Native(androidopen.PluginID).On("activityResumed", app.onAndroidActivityResumed)
 	}
 	mygo.App.SetOpenFileExtensions("marginpkg", "marginnotes", "pdf")
 	if !isMobilePlatform() {

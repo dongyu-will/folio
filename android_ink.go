@@ -128,17 +128,48 @@ func (a *workspace) onAndroidSurfaceResumed([]byte) {
 	} else {
 		a.notifyAll()
 	}
-	if runtime.GOOS == "android" && a.updateSnapshot().phase == updatePermissionRequired {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if ok, err := androidCanInstallAPK(ctx); err == nil && ok {
-				a.updateUI(func() {
-					a.installUpdate()
-				})
-			}
-		}()
+}
+
+func (a *workspace) onAndroidActivityResumed([]byte) {
+	a.maybeResumeAndroidPermissionInstall()
+}
+
+func (a *workspace) maybeResumeAndroidPermissionInstall() {
+	canInstallFn := a.canInstallAndroidAPKFn
+	if canInstallFn == nil {
+		if runtime.GOOS != "android" {
+			return
+		}
+		canInstallFn = androidCanInstallAPK
 	}
+	if a.updateSnapshot().phase != updatePermissionRequired {
+		return
+	}
+	if !a.androidPermCheckActive.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.androidPermCheckActive.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ok, err := canInstallFn(ctx)
+		if err != nil || !ok {
+			return
+		}
+		run := func() {
+			if a.updateSnapshot().phase != updatePermissionRequired {
+				return
+			}
+			a.installUpdate()
+		}
+		if a.hasUI() {
+			a.updateUI(run)
+		} else if c := a.uiCtx; c != nil {
+			c.Post(run)
+		} else {
+			run()
+		}
+	}()
 }
 
 func (a *workspace) markAndroidFramePainted() {

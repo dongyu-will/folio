@@ -405,7 +405,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "folio.apk")
-		err := downloadAPKToFile(context.Background(), tlsSrv.Client(), tlsSrv.URL+"/redirect", dest, "", nil)
+		err := downloadAPKToFile(context.Background(), tlsSrv.Client(), tlsSrv.URL+"/redirect", dest, validHash, nil)
 		if err == nil {
 			t.Fatal("expected error on HTTPS->HTTP downgrade redirect, got nil")
 		}
@@ -436,7 +436,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "oversized.apk")
-		err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/big.apk", dest, "", nil)
+		err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/big.apk", dest, validHash, nil)
 		if err == nil {
 			t.Fatal("expected oversized download error, got nil")
 		}
@@ -480,7 +480,9 @@ func TestInstallAndroidAPKFlow(t *testing.T) {
 		SHA256SumsURL: srv.URL + "/SHA256SUMS",
 	}
 
-	getDir := func(context.Context) (string, error) { return cacheDir, nil }
+	getDir := func(context.Context) (androidUpdateCacheInfo, error) {
+		return androidUpdateCacheInfo{Dir: cacheDir, UsableSpace: 256 << 20}, nil
+	}
 
 	var installedPath string
 	res, err := installAndroidAPK(
@@ -501,6 +503,9 @@ func TestInstallAndroidAPKFlow(t *testing.T) {
 		t.Fatal("expected PermissionRequired == true")
 	}
 	wantPath := filepath.Join(cacheDir, "Folio-0.3.0.apk")
+	if res.PendingPath != wantPath {
+		t.Fatalf("res.PendingPath = %q, want %q", res.PendingPath, wantPath)
+	}
 	if installedPath != wantPath {
 		t.Fatalf("installer path = %q, want %q", installedPath, wantPath)
 	}
@@ -531,7 +536,7 @@ func TestInstallAndroidAPKFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second installAndroidAPK() error = %v", err)
 	}
-	if res2.PermissionRequired || res2.RelaunchRequired || res2.FallbackURL != "" {
+	if res2.PermissionRequired || res2.RelaunchRequired || res2.FallbackURL != "" || res2.PendingPath != wantPath {
 		t.Fatalf("unexpected second install result: %+v", res2)
 	}
 	if apkDownloads.Load() != 1 {
@@ -1099,7 +1104,7 @@ func TestDownloadAPKStallTimeoutAndCancel(t *testing.T) {
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "stalled.apk")
 		start := time.Now()
-		err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/stalled.apk", dest, "", nil)
+		err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/stalled.apk", dest, strings.Repeat("a", 64), nil)
 		elapsed := time.Since(start)
 		if !errors.Is(err, errDownloadStalled) {
 			t.Fatalf("stalled download err = %v, want errDownloadStalled", err)
@@ -1135,7 +1140,8 @@ func TestDownloadAPKStallTimeoutAndCancel(t *testing.T) {
 
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "trickle.apk")
-		if err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/trickle.apk", dest, "", nil); err != nil {
+		trickleSum := sha256.Sum256([]byte("chunk-1-chunk-2-chunk-3-chunk-4-chunk-5"))
+		if err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/trickle.apk", dest, hex.EncodeToString(trickleSum[:]), nil); err != nil {
 			t.Fatalf("active trickling download failed: %v", err)
 		}
 		got, err := os.ReadFile(dest)
@@ -1175,7 +1181,7 @@ func TestDownloadAPKStallTimeoutAndCancel(t *testing.T) {
 
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "canceled.apk")
-		err := downloadAPKToFile(ctx, srv.Client(), srv.URL+"/canceled.apk", dest, "", nil)
+		err := downloadAPKToFile(ctx, srv.Client(), srv.URL+"/canceled.apk", dest, strings.Repeat("a", 64), nil)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled download err = %v, want context.Canceled", err)
 		}
@@ -1199,7 +1205,10 @@ func TestPendingAndroidUpdateLifecycle(t *testing.T) {
 	defer srv.Close()
 
 	cacheDir := t.TempDir()
-	getDir := func(context.Context) (string, error) { return cacheDir, nil }
+	getDir := func(context.Context) (androidUpdateCacheInfo, error) {
+		return androidUpdateCacheInfo{Dir: cacheDir, UsableSpace: 256 << 20}, nil
+	}
+	getDirStr := func(context.Context) (string, error) { return cacheDir, nil }
 
 	info := &updateInfo{
 		Version:    "0.3.0",
@@ -1207,7 +1216,7 @@ func TestPendingAndroidUpdateLifecycle(t *testing.T) {
 		ReleaseURL: "https://github.com/dongyu-will/folio/releases/tag/v0.3.0",
 		APKName:    "folio-0.3.0-android-arm64.apk",
 		APKURL:     srv.URL + "/folio-0.3.0-android-arm64.apk",
-		// Intentionally no SHA256 or SHA256SumsURL!
+		SHA256:     apkHash,
 	}
 
 	// 1. First install downloads APK and persists pending.json BEFORE invoking installer.
@@ -1232,6 +1241,9 @@ func TestPendingAndroidUpdateLifecycle(t *testing.T) {
 	if !res.PermissionRequired {
 		t.Fatal("expected PermissionRequired == true")
 	}
+	if res.PendingPath != filepath.Join(cacheDir, "folio-0.3.0-android-arm64.apk") {
+		t.Fatalf("expected res.PendingPath propagated, got %q", res.PendingPath)
+	}
 	if !pendingSeenBeforeInstaller {
 		t.Fatal("expected pending.json with computed SHA-256 to be written BEFORE invoking installer")
 	}
@@ -1239,11 +1251,13 @@ func TestPendingAndroidUpdateLifecycle(t *testing.T) {
 		t.Fatalf("downloads = %d, want 1", downloads.Load())
 	}
 
-	// 2. Retrying install WITHOUT SHA256SUMS reuses verified cached APK via pending.json.
+	// 2. Retrying install WITHOUT remote SHA256/SHA256SUMS reuses verified cached APK via pending.json.
+	noRemoteHashInfo := *info
+	noRemoteHashInfo.SHA256 = ""
 	res2, err := installAndroidAPK(
 		context.Background(),
 		srv.Client(),
-		info,
+		&noRemoteHashInfo,
 		getDir,
 		func(_ context.Context, apkPath string) (updateInstallResult, error) {
 			return updateInstallResult{DeferredUntilForeground: true}, nil
@@ -1263,7 +1277,7 @@ func TestPendingAndroidUpdateLifecycle(t *testing.T) {
 	// 3. Simulated process restart: checkPendingAndroidUpdateWith returns valid info + permission status.
 	pendingInfo, canInstall := checkPendingAndroidUpdateWith(
 		context.Background(),
-		getDir,
+		getDirStr,
 		func(context.Context) (bool, error) { return true, nil },
 		"0.2.1",
 	)
@@ -1308,7 +1322,7 @@ func TestPendingAndroidUpdateLifecycle(t *testing.T) {
 	// 5. After upgrading to 0.3.0, checkPendingAndroidUpdateWith cleans up pending.json and APK.
 	staleInfo, staleCanInstall := checkPendingAndroidUpdateWith(
 		context.Background(),
-		getDir,
+		getDirStr,
 		func(context.Context) (bool, error) { return true, nil },
 		"0.3.0",
 	)
@@ -1332,7 +1346,7 @@ func TestPendingAndroidUpdateLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if gotInfo, gotCan := checkPendingAndroidUpdateWith(context.Background(), getDir, nil, "0.3.0"); gotInfo != nil || gotCan {
+	if gotInfo, gotCan := checkPendingAndroidUpdateWith(context.Background(), getDirStr, nil, "0.3.0"); gotInfo != nil || gotCan {
 		t.Fatalf("corrupt pending APK should return (nil, false), got (%+v, %v)", gotInfo, gotCan)
 	}
 	entries, _ = os.ReadDir(cacheDir)
@@ -1353,7 +1367,7 @@ func TestPendingAndroidUpdateLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if gotInfo, gotCan := checkPendingAndroidUpdateWith(context.Background(), getDir, nil, "0.3.0"); gotInfo != nil || gotCan {
+	if gotInfo, gotCan := checkPendingAndroidUpdateWith(context.Background(), getDirStr, nil, "0.3.0"); gotInfo != nil || gotCan {
 		t.Fatalf("outside pending APK should return (nil, false), got (%+v, %v)", gotInfo, gotCan)
 	}
 	if _, err := os.Stat(outsideAPK); err != nil {
@@ -1379,5 +1393,248 @@ func TestSettingsLastUpdateCheckUnixPersistence(t *testing.T) {
 	}
 	if got.LastUpdateCheckUnix != want.LastUpdateCheckUnix {
 		t.Fatalf("LastUpdateCheckUnix = %d, want %d", got.LastUpdateCheckUnix, want.LastUpdateCheckUnix)
+	}
+}
+
+func TestAndroidAPKFailClosedSHA256(t *testing.T) {
+	apkBytes := []byte("PK\x03\x04fail-closed-test")
+	var apkHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/SHA256SUMS":
+			_, _ = fmt.Fprintf(w, "%s  other.apk\n", strings.Repeat("b", 64))
+		case "/folio.apk":
+			apkHits.Add(1)
+			_, _ = w.Write(apkBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. downloadAPKToFileWithDigest rejects empty and malformed SHA-256 without hitting network.
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "folio.apk")
+	if _, _, err := downloadAPKToFileWithDigest(context.Background(), srv.Client(), srv.URL+"/folio.apk", dest, "", nil); !errors.Is(err, errMissingAPKSHA256) {
+		t.Fatalf("empty sha256 err = %v, want errMissingAPKSHA256", err)
+	}
+	if _, _, err := downloadAPKToFileWithDigest(context.Background(), srv.Client(), srv.URL+"/folio.apk", dest, "not-hex", nil); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("malformed sha256 err = %v, want invalid SHA-256 error", err)
+	}
+	if apkHits.Load() != 0 {
+		t.Fatalf("expected 0 APK downloads on invalid/missing digest, got %d", apkHits.Load())
+	}
+
+	// 2. installAndroidAPK rejects missing SHA256/SHA256SUMS and omitted APKName while keeping existing cached APK intact.
+	cacheDir := t.TempDir()
+	existingAPK := filepath.Join(cacheDir, "folio-0.3.0.apk")
+	if err := os.WriteFile(existingAPK, []byte("cached-good"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePendingAndroidUpdate(cacheDir, pendingAndroidUpdate{
+		Version: "0.3.0",
+		Path:    existingAPK,
+		SHA256:  sha256HexBytes([]byte("cached-good")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	getCache := func(context.Context) (androidUpdateCacheInfo, error) {
+		return androidUpdateCacheInfo{Dir: cacheDir, UsableSpace: 256 << 20}, nil
+	}
+	for _, tc := range []struct {
+		name string
+		info *updateInfo
+	}{
+		{
+			name: "missing-digest-and-sums",
+			info: &updateInfo{Version: "0.4.0", APKName: "folio.apk", APKURL: srv.URL + "/folio.apk"},
+		},
+		{
+			name: "sums-omits-apk-name",
+			info: &updateInfo{Version: "0.4.0", APKName: "folio.apk", APKURL: srv.URL + "/folio.apk", SHA256SumsURL: srv.URL + "/SHA256SUMS"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := installAndroidAPK(context.Background(), srv.Client(), tc.info, getCache, func(context.Context, string) (updateInstallResult, error) {
+				t.Fatal("installer must not be invoked without verified SHA-256")
+				return updateInstallResult{}, nil
+			}, nil)
+			if !errors.Is(err, errMissingAPKSHA256) {
+				t.Fatalf("%s err = %v, want errMissingAPKSHA256", tc.name, err)
+			}
+			if _, statErr := os.Stat(existingAPK); statErr != nil {
+				t.Fatalf("existing cached APK must be preserved on fail-closed error: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(cacheDir, pendingAndroidUpdateFile)); statErr != nil {
+				t.Fatalf("existing pending.json must be preserved on fail-closed error: %v", statErr)
+			}
+		})
+	}
+	if apkHits.Load() != 0 {
+		t.Fatalf("expected 0 APK downloads across fail-closed install checks, got %d", apkHits.Load())
+	}
+	if got := summarizeUpdateError(errMissingAPKSHA256); !strings.Contains(got, "缺少安装包校验信息") {
+		t.Fatalf("unexpected friendly error for missing SHA-256: %q", got)
+	}
+}
+
+func sha256HexBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestAndroidAPKStoragePreflight(t *testing.T) {
+	apkBytes := bytes.Repeat([]byte("A"), 2048)
+	apkHash := sha256HexBytes(apkBytes)
+
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/known.apk":
+			w.Header().Set("Content-Length", strconv.Itoa(len(apkBytes)))
+			_, _ = w.Write(apkBytes)
+		case "/chunked.apk":
+			flusher, _ := w.(http.Flusher)
+			for i := 0; i < 4; i++ {
+				_, _ = w.Write(bytes.Repeat([]byte("C"), 1024))
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	cachedAPK := filepath.Join(cacheDir, "folio-0.3.0.apk")
+	if err := os.WriteFile(cachedAPK, []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePendingAndroidUpdate(cacheDir, pendingAndroidUpdate{
+		Version: "0.3.0",
+		Path:    cachedAPK,
+		SHA256:  sha256HexBytes([]byte("keep-me")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertCachedIntact := func(t *testing.T) {
+		t.Helper()
+		if _, err := os.Stat(cachedAPK); err != nil {
+			t.Fatalf("cached APK deleted on storage preflight failure: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cacheDir, pendingAndroidUpdateFile)); err != nil {
+			t.Fatalf("pending.json deleted on storage preflight failure: %v", err)
+		}
+	}
+
+	cases := []struct {
+		name        string
+		usableSpace int64
+		apkSize     int64
+		urlPath     string
+		wantHits    int32
+	}{
+		{"zero-usable-space", 0, 0, "/known.apk", 0},
+		{"below-64mib-reserve", androidUpdateStorageReserveBytes - 1, 0, "/known.apk", 0},
+		{"known-apk-size-exceeds-space", androidUpdateStorageReserveBytes + 1024, 2048, "/known.apk", 0},
+		{"content-length-exceeds-space", androidUpdateStorageReserveBytes + 1024, 0, "/known.apk", 1},
+		{"chunked-stream-exceeds-reserve", androidUpdateStorageReserveBytes + 1024, 0, "/chunked.apk", 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits.Store(0)
+			info := &updateInfo{
+				Version: "0.4.0",
+				APKName: "folio-0.4.0.apk",
+				APKURL:  srv.URL + tc.urlPath,
+				APKSize: tc.apkSize,
+				SHA256:  apkHash,
+			}
+			getCache := func(context.Context) (androidUpdateCacheInfo, error) {
+				return androidUpdateCacheInfo{Dir: cacheDir, UsableSpace: tc.usableSpace}, nil
+			}
+			_, err := installAndroidAPK(context.Background(), srv.Client(), info, getCache, func(context.Context, string) (updateInstallResult, error) {
+				t.Fatal("installer must not be invoked when storage preflight fails")
+				return updateInstallResult{}, nil
+			}, nil)
+			if !errors.Is(err, errInsufficientUpdateStorage) {
+				t.Fatalf("%s err = %v, want errInsufficientUpdateStorage", tc.name, err)
+			}
+			if hits.Load() != tc.wantHits {
+				t.Fatalf("%s network hits = %d, want %d", tc.name, hits.Load(), tc.wantHits)
+			}
+			assertCachedIntact(t)
+		})
+	}
+	if got := summarizeUpdateError(errInsufficientUpdateStorage); got != "设备存储空间不足，请清理空间后重试" {
+		t.Fatalf("unexpected friendly error for storage preflight: %q", got)
+	}
+}
+
+func TestInstallAndroidAPKPropagatesPendingPathOnInstallerError(t *testing.T) {
+	apkBytes := []byte("PK\x03\x04installer-err-test")
+	apkHash := sha256HexBytes(apkBytes)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(apkBytes)
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	info := &updateInfo{
+		Version: "0.4.0",
+		APKName: "folio-0.4.0.apk",
+		APKURL:  srv.URL + "/folio-0.4.0.apk",
+		SHA256:  apkHash,
+	}
+	res, err := installAndroidAPK(
+		context.Background(),
+		srv.Client(),
+		info,
+		func(context.Context) (androidUpdateCacheInfo, error) {
+			return androidUpdateCacheInfo{Dir: cacheDir, UsableSpace: 256 << 20}, nil
+		},
+		func(context.Context, string) (updateInstallResult, error) {
+			return updateInstallResult{}, errors.New("系统未找到可用的 APK 安装程序")
+		},
+		nil,
+	)
+	if err == nil {
+		t.Fatal("expected installer error")
+	}
+	wantPath := filepath.Join(cacheDir, "folio-0.4.0.apk")
+	if res.PendingPath != wantPath {
+		t.Fatalf("expected PendingPath=%q propagated even on installer error, got %q", wantPath, res.PendingPath)
+	}
+}
+
+func TestAndroidKotlinBridgeContracts(t *testing.T) {
+	pluginRaw, err := os.ReadFile(filepath.Join("internal", "androidopen", "android", "OpenNotesPlugin.kt"))
+	if err != nil {
+		t.Fatalf("read OpenNotesPlugin.kt: %v", err)
+	}
+	pluginSrc := string(pluginRaw)
+	if !strings.Contains(pluginSrc, `"usableSpace"`) || !strings.Contains(pluginSrc, "dir.usableSpace") {
+		t.Fatal("OpenNotesPlugin.kt updateCacheDir must return dir.usableSpace")
+	}
+	if !strings.Contains(pluginSrc, "emitInstallError") || !strings.Contains(pluginSrc, `put("status", "error")`) {
+		t.Fatal("OpenNotesPlugin.kt resumeDeferredInstall must emit installState error events")
+	}
+
+	coverRaw, err := os.ReadFile(filepath.Join("internal", "androidopen", "android", "LaunchCover.kt"))
+	if err != nil {
+		t.Fatalf("read LaunchCover.kt: %v", err)
+	}
+	coverSrc := string(coverRaw)
+	actIdx := strings.Index(coverSrc, "PluginHost.emit(PLUGIN_ID, EVENT_ACTIVITY_RESUMED)")
+	guardIdx := strings.Index(coverSrc, "if (!surfaceLost)")
+	surfIdx := strings.Index(coverSrc, "PluginHost.emit(PLUGIN_ID, EVENT_SURFACE_RESUMED)")
+	if actIdx < 0 || guardIdx < 0 || surfIdx < 0 {
+		t.Fatalf("missing expected LaunchCover resume emit markers (act=%d guard=%d surf=%d)", actIdx, guardIdx, surfIdx)
+	}
+	if !(actIdx < guardIdx && guardIdx < surfIdx) {
+		t.Fatalf("expected EVENT_ACTIVITY_RESUMED before !surfaceLost guard and EVENT_SURFACE_RESUMED after it (act=%d guard=%d surf=%d)", actIdx, guardIdx, surfIdx)
 	}
 }

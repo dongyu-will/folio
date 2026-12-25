@@ -1189,3 +1189,195 @@ func TestFriendlyErrorWebDAVRedactionAndRawGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestAndroidUpdatePendingPathInstallStateAndSplitScreenResume(t *testing.T) {
+	const pendingAPK = "/cache/updates/folio-0.9.5.apk"
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	app.updateMu.Lock()
+	app.update = updateUIState{
+		phase: updateAvailable,
+		info: &updateInfo{
+			Version:    "0.9.5",
+			ReleaseURL: folioReleasesURL,
+			UsingMyGo:  true,
+		},
+	}
+	app.updateMu.Unlock()
+	app.updateBannerDismissed = true
+
+	var frameReadyCount int
+	app.androidFrameReadyFn = func() { frameReadyCount++ }
+
+	tester := ui.NewTester(app.view, 400, 800)
+	tester.Frame()
+
+	// 1. Entering updatePermissionRequired propagates PendingPath, enables attention/banner/badge, and shows cached-APK banner.
+	app.installUpdateFn = func(context.Context, *updateInfo, func(int64, int64)) (updateInstallResult, error) {
+		return updateInstallResult{
+			PermissionRequired: true,
+			PendingPath:        pendingAPK,
+		}, nil
+	}
+	app.installUpdate()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.updateSnapshot().phase == updatePermissionRequired {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	tester.Frame()
+
+	st := app.updateSnapshot()
+	if st.phase != updatePermissionRequired || st.info == nil || st.info.PendingPath != pendingAPK {
+		t.Fatalf("expected PendingPath propagated on updatePermissionRequired, got %+v", st)
+	}
+	if !st.hasAttention() || !st.showsBanner() || !app.hasUpdateBadge() {
+		t.Fatalf("expected hasAttention/showsBanner/hasUpdateBadge true in-session, st=%+v", st)
+	}
+	if app.updateBannerDismissed || !tester.HasText("新版本 v0.9.5 已下载，请开启安装权限") {
+		t.Fatalf("expected cached-APK permission banner visible in-session; texts=%v", tester.Texts())
+	}
+
+	// 2. onAndroidInstallState refreshes UI signals via setUpdateState/notify, handles "error" cleanly, and ignores invalid payloads.
+	rev0 := app.rev.Peek()
+	app.onAndroidInstallState([]byte("{bad"))
+	app.onAndroidInstallState([]byte(`{"status":"unknown"}`))
+	tester.Frame()
+	if app.rev.Peek() != rev0 || app.updateSnapshot().phase != updatePermissionRequired {
+		t.Fatalf("invalid/unknown installState must not bump rev or change phase (rev=%d->%d phase=%d)", rev0, app.rev.Peek(), app.updateSnapshot().phase)
+	}
+
+	app.openPreferences()
+	tester.Frame()
+	settleMobileOverlay(tester)
+	scrollSettings := func() {
+		tester.Frame()
+		tester.Scroll(ui.Point{X: 200, Y: 400}, 0, 2000)
+		tester.Frame()
+	}
+
+	revBeforeLaunch := app.rev.Peek()
+	app.onAndroidInstallState([]byte(`{"status":"launched"}`))
+	tester.Frame()
+	scrollSettings()
+	if app.rev.Peek() <= revBeforeLaunch || app.updateSnapshot().phase != updateInstallerLaunched {
+		t.Fatalf("launched installState must bump rev and update phase (rev=%d->%d phase=%d)", revBeforeLaunch, app.rev.Peek(), app.updateSnapshot().phase)
+	}
+	if !tester.HasText("已打开系统安装器，请按提示完成更新") {
+		t.Fatalf("expected launched status text; texts=%v", tester.Texts())
+	}
+
+	revBeforePerm := app.rev.Peek()
+	app.updateBannerDismissed = true
+	app.onAndroidInstallState([]byte(`{"status":"permission_required"}`))
+	tester.Frame()
+	if app.rev.Peek() <= revBeforePerm || app.updateSnapshot().phase != updatePermissionRequired || app.updateBannerDismissed {
+		t.Fatalf("permission_required installState must bump rev and clear banner dismissal (rev=%d->%d phase=%d dismissed=%v)",
+			revBeforePerm, app.rev.Peek(), app.updateSnapshot().phase, app.updateBannerDismissed)
+	}
+
+	revBeforeErr := app.rev.Peek()
+	app.onAndroidInstallState([]byte(`{"status":"error","error":"open /cache/updates/folio-0.9.5.apk: permission denied"}`))
+	tester.Frame()
+	scrollSettings()
+	stErr := app.updateSnapshot()
+	if app.rev.Peek() <= revBeforeErr || stErr.phase != updateError || stErr.info == nil || stErr.info.PendingPath != pendingAPK {
+		t.Fatalf("error installState must bump rev, transition to updateError, and retain PendingPath, got %+v", stErr)
+	}
+	if stErr.errText == "" || strings.Contains(stErr.errText, "/cache/updates") {
+		t.Fatalf("expected sanitized errText on error installState, got %q", stErr.errText)
+	}
+	if !tester.HasText("重试安装") || tester.HasText("重试下载") {
+		t.Fatalf("expected 重试安装 (not 重试下载) when PendingPath is retained; texts=%v", tester.Texts())
+	}
+
+	// 3. Split-screen activityResumed triggers permission check and auto-install without frameReady or surfaceResumed.
+	app.setUpdateState(func(s *updateUIState) {
+		s.phase = updatePermissionRequired
+		s.errText = ""
+	})
+	tester.Frame()
+
+	permChecked := make(chan struct{}, 2)
+	permAllowed := false
+	var permMu = &app.updateMu
+	app.canInstallAndroidAPKFn = func(context.Context) (bool, error) {
+		permMu.Lock()
+		ok := permAllowed
+		permMu.Unlock()
+		permChecked <- struct{}{}
+		return ok, nil
+	}
+	installedPath := make(chan string, 1)
+	app.installUpdateFn = func(_ context.Context, info *updateInfo, _ func(int64, int64)) (updateInstallResult, error) {
+		installedPath <- info.PendingPath
+		return updateInstallResult{PendingPath: info.PendingPath}, nil
+	}
+
+	app.onAndroidActivityResumed(nil)
+	select {
+	case <-permChecked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for split-screen permission check (denied)")
+	}
+	// Wait for goroutine to clear in-flight guard before re-firing.
+	deadline = time.Now().Add(2 * time.Second)
+	for app.androidPermCheckActive.Load() && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if len(installedPath) != 0 || frameReadyCount != 0 {
+		t.Fatalf("denied permission check must not install or mark frameReady (frameReady=%d)", frameReadyCount)
+	}
+
+	permMu.Lock()
+	permAllowed = true
+	permMu.Unlock()
+	app.onAndroidActivityResumed(nil)
+	select {
+	case <-permChecked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for split-screen permission check (allowed)")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	var got string
+	for got == "" && time.Now().Before(deadline) {
+		tester.Frame()
+		select {
+		case got = <-installedPath:
+		default:
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	if got != pendingAPK {
+		t.Fatalf("auto-install received %q, want %q", got, pendingAPK)
+	}
+	if frameReadyCount != 0 {
+		t.Fatalf("split-screen activityResumed must not trigger frameReady (got %d)", frameReadyCount)
+	}
+
+	// Guard against triggering permission checks while downloading or checking.
+	for _, busyPhase := range []updatePhase{updateDownloading, updateChecking} {
+		deadline = time.Now().Add(2 * time.Second)
+		for app.androidPermCheckActive.Load() && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Millisecond)
+		}
+		app.setUpdateState(func(s *updateUIState) { s.phase = busyPhase })
+		tester.Frame()
+		app.onAndroidActivityResumed(nil)
+		time.Sleep(20 * time.Millisecond)
+		if len(permChecked) != 0 {
+			t.Fatalf("activityResumed must not check install permission during phase %d", busyPhase)
+		}
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}

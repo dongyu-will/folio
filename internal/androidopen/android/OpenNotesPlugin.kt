@@ -82,7 +82,8 @@ class OpenNotesPlugin : MyGoPlugin {
             }
             "updateCacheDir" -> {
                 try {
-                    reply.success(JSONObject().put("dir", ensureUpdateCacheDir().absolutePath))
+                    val dir = ensureUpdateCacheDir()
+                    reply.success(JSONObject().put("dir", dir.absolutePath).put("usableSpace", dir.usableSpace))
                 } catch (err: PluginFailure) {
                     reply.failure(err)
                 } catch (err: Exception) {
@@ -226,23 +227,46 @@ class OpenNotesPlugin : MyGoPlugin {
         return JSONObject().put("status", "launched")
     }
 
+    private fun emitInstallError(err: Throwable, fallback: String) {
+        val msg = err.message?.takeIf { it.isNotBlank() }
+            ?: err.localizedMessage?.takeIf { it.isNotBlank() }
+            ?: fallback
+        PluginHost.emit("mgnotedownloads", "installState", JSONObject().put("status", "error").put("error", msg))
+    }
+
     private fun resumeDeferredInstall(activity: Activity) {
         val pendingPath = deferredInstallPath ?: return
         deferredInstallPath = null
         val apkFile = try {
             validateAPKFile(pendingPath)
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            emitInstallError(err, "更新安装包已失效，请重新下载")
             return
         }
         val context = PluginHost.context
-        if (!canInstallAPK(context)) {
-            runCatching { launchUnknownSourcesSettings(activity, context) }
+        val allowed = try {
+            canInstallAPK(context)
+        } catch (err: Exception) {
+            emitInstallError(err, "无法检查安装权限")
+            return
+        }
+        if (!allowed) {
+            try {
+                launchUnknownSourcesSettings(activity, context)
+            } catch (err: Exception) {
+                emitInstallError(err, "无法打开未知来源应用安装权限设置")
+                return
+            }
             PluginHost.emit("mgnotedownloads", "installState", JSONObject().put("status", "permission_required"))
             return
         }
-        if (runCatching { launchAPKInstaller(activity, context, apkFile) }.isSuccess) {
-            PluginHost.emit("mgnotedownloads", "installState", JSONObject().put("status", "launched"))
+        try {
+            launchAPKInstaller(activity, context, apkFile)
+        } catch (err: Exception) {
+            emitInstallError(err, "无法启动系统安装程序")
+            return
         }
+        PluginHost.emit("mgnotedownloads", "installState", JSONObject().put("status", "launched"))
     }
 
     private fun launchUnknownSourcesSettings(activity: Activity, context: Context) {

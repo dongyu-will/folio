@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -411,6 +412,9 @@ func (a *workspace) installUpdate() {
 				return
 			}
 			completed = true
+			if res.PendingPath != "" {
+				infoCopy.PendingPath = res.PendingPath
+			}
 			if err != nil {
 				*st = updateUIState{
 					phase:   updateError,
@@ -419,11 +423,17 @@ func (a *workspace) installUpdate() {
 				}
 				return
 			}
+			if st.info == nil {
+				st.info = &infoCopy
+			} else if res.PendingPath != "" {
+				st.info.PendingPath = res.PendingPath
+			}
 			switch {
 			case res.RelaunchRequired:
 				st.phase = updateRelaunchRequired
 			case res.PermissionRequired:
 				st.phase = updatePermissionRequired
+				a.updateBannerDismissed = false
 			case res.DeferredUntilForeground:
 				st.phase = updateDeferredForeground
 			case res.FallbackURL != "":
@@ -474,22 +484,35 @@ func summarizeUpdateError(err error) string {
 func (a *workspace) onAndroidInstallState(raw []byte) {
 	var payload struct {
 		Status string `json:"status"`
+		Error  string `json:"error"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
 		return
 	}
-	a.updateMu.Lock()
+	var (
+		nextPhase updatePhase
+		errText   string
+	)
 	switch payload.Status {
 	case "permission_required":
-		a.update.phase = updatePermissionRequired
+		nextPhase = updatePermissionRequired
 	case "launched":
-		a.update.phase = updateInstallerLaunched
+		nextPhase = updateInstallerLaunched
+	case "error":
+		nextPhase = updateError
+		if msg := strings.TrimSpace(payload.Error); msg != "" {
+			errText = summarizeUpdateError(errors.New(msg))
+		} else {
+			errText = "无法启动系统安装程序，请稍后重试"
+		}
 	default:
-		a.updateMu.Unlock()
 		return
 	}
-	a.updateMu.Unlock()
-	if win := a.window(); win != nil {
-		win.Update(func() {})
-	}
+	a.setUpdateState(func(st *updateUIState) {
+		st.phase = nextPhase
+		st.errText = errText
+		if nextPhase == updatePermissionRequired {
+			a.updateBannerDismissed = false
+		}
+	})
 }

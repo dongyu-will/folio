@@ -29,6 +29,7 @@ import java.util.Locale
 internal object LaunchCover {
     private const val PLUGIN_ID = "mgnotedownloads"
     private const val EVENT_SURFACE_RESUMED = "surfaceResumed"
+    private const val EVENT_ACTIVITY_RESUMED = "activityResumed"
     private const val PREFS_NAME = "folio_prefs"
     private const val KEY_APPEARANCE = "appearance"
 
@@ -105,13 +106,12 @@ internal object LaunchCover {
             currentActivity = WeakReference(activity)
             resumedActivity = WeakReference(activity)
             isResumed = true
-            if (onActivityResumedListener != null) {
-                main.post {
-                    if (isResumed && resumedActivity?.get() === activity &&
-                        !activity.isFinishing && !activity.isDestroyed
-                    ) {
-                        onActivityResumedListener?.invoke(activity)
-                    }
+            main.post {
+                if (isResumed && resumedActivity?.get() === activity &&
+                    !activity.isFinishing && !activity.isDestroyed
+                ) {
+                    onActivityResumedListener?.invoke(activity)
+                    PluginHost.emit(PLUGIN_ID, EVENT_ACTIVITY_RESUMED)
                 }
             }
             if (!surfaceLost) {
