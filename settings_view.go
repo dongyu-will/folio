@@ -688,9 +688,12 @@ func (a *workspace) webdavSettings(p palette, compact bool) {
 						ui.Spinner().Style(style.Width(13), style.Height(13), style.TextColor(p.accent))
 						statusEl()
 					})
-					return
+				} else {
+					statusEl()
 				}
-				statusEl()
+				if a.webdavSessionNotice != "" {
+					ui.Text(a.webdavSessionNotice).Style(style.FontSize(11), style.TextColor(p.danger), style.LineHeight(1.35))
+				}
 			}, func() {
 				ui.Row().Style(style.Gap(8), style.NoShrink(true)).Children(func() {
 					a.settingButton(p, "测试连接", nil, false, a.webdavBusy || a.busy, func() {

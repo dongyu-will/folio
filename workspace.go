@@ -44,21 +44,27 @@ const (
 )
 
 type workspace struct {
-	store                *notebook.Store
-	win                  *mygo.Window
-	books                []notebook.Book
-	tree                 noteTree
-	settings             notebook.Settings
-	preferencesOpen      bool
-	commandPaletteOpen   bool
-	activeOverlayDepth   int
-	storageBytes         int64
-	webdavURL            string
-	webdavUser           string
-	webdavPassword       string
-	webdavPasswordLoaded bool
-	webdavBusy           bool
-	webdavStatus         string
+	store                 *notebook.Store
+	win                   *mygo.Window
+	books                 []notebook.Book
+	tree                  noteTree
+	settings              notebook.Settings
+	preferencesOpen       bool
+	commandPaletteOpen    bool
+	activeOverlayDepth    int
+	storageBytes          int64
+	webdavURL             string
+	webdavUser            string
+	webdavPassword        string
+	webdavPasswordLoaded  bool
+	webdavPasswordScope   string
+	webdavPasswordBound   string
+	webdavBusy            bool
+	webdavStatus          string
+	webdavSessionPassword string
+	webdavSessionKey      string
+	webdavSessionNotice   string
+	webdavSecrets         webdavSecretStore
 
 	bookID, scope, selected, query string
 	bookChoice                     string
@@ -1300,9 +1306,19 @@ func (a *workspace) ensureReactive() {
 	a.sigPDFTOC = bindBool(a.pdfTOCOpen, func() bool { return a.pdfTOCOpen }, func(v bool) { a.pdfTOCOpen = v })
 	a.sigPDFJump = bindStr(a.pdf.jumpPageText, func() string { return a.pdf.jumpPageText }, func(v string) { a.pdf.jumpPageText = v })
 	a.sigPDFSearch = bindStr(a.pdf.searchQuery, func() string { return a.pdf.searchQuery }, func(v string) { a.pdf.searchQuery = v })
-	a.sigWebDAVURL = bindStr(a.webdavURL, func() string { return a.webdavURL }, func(v string) { a.webdavURL = v })
-	a.sigWebDAVUser = bindStr(a.webdavUser, func() string { return a.webdavUser }, func(v string) { a.webdavUser = v })
-	a.sigWebDAVPass = bindStr(a.webdavPassword, func() string { return a.webdavPassword }, func(v string) { a.webdavPassword = v })
+	a.sigWebDAVURL = bindStr(a.webdavURL, func() string { return a.webdavURL }, func(v string) {
+		a.webdavURL = v
+		a.onWebDAVEndpointDraftChanged()
+	})
+	a.sigWebDAVUser = bindStr(a.webdavUser, func() string { return a.webdavUser }, func(v string) {
+		a.webdavUser = v
+		a.onWebDAVEndpointDraftChanged()
+	})
+	a.sigWebDAVPass = bindStr(a.webdavPassword, func() string { return a.webdavPassword }, func(v string) {
+		a.webdavPassword = v
+		a.webdavPasswordScope = webdavSecretKeyFor(a.webdavURL, a.webdavUser)
+		a.webdavPasswordBound = ""
+	})
 	a.sigShortcuts = make(map[string]*ui.Signal[ui.KeyShortcut], len(shortcutCatalog))
 	for _, spec := range shortcutCatalog {
 		id := spec.ID

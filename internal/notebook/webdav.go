@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,24 +48,138 @@ type webdavBookMeta struct {
 	UpdatedAt int64  `json:"updatedAt"`
 }
 
+const maxWebDAVRedirects = 5
+
+var (
+	webdavMaxMetadataBytes = int64(32 << 20)  // 32 MiB JSON metadata cap
+	webdavMaxBinaryBytes   = int64(512 << 20) // 512 MiB media/PDF cap
+	errWebDAVTooLarge      = errors.New("WebDAV 远端文件体积超出安全上限，已取消下载")
+)
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// SanitizeWebDAVURL strips any embedded userinfo, query parameters, or fragments from a WebDAV URL.
+func SanitizeWebDAVURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed, false
+	}
+	if parsed.User == nil && parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == "" && parsed.RawFragment == "" {
+		return trimmed, false
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String(), true
+}
+
+// WebDAVSecretScope normalizes a WebDAV URL origin and username for keychain scoping.
+func WebDAVSecretScope(rawURL, username string) (origin, normUser string, ok bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", "", false
+	}
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	var authority string
+	switch {
+	case port != "":
+		authority = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		authority = "[" + host + "]"
+	default:
+		authority = host
+	}
+	return scheme + "://" + authority, strings.TrimSpace(username), true
+}
+
+// ValidateWebDAVBaseURL rejects embedded URL credentials and remote plaintext HTTP.
+func ValidateWebDAVBaseURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("请输入 WebDAV 服务器地址")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) || parsed.Hostname() == "" {
+		return errors.New("WebDAV 地址格式无效，需以 http:// 或 https:// 开头")
+	}
+	if parsed.User != nil {
+		return errors.New("WebDAV 地址不能包含用户名或密码，请填写在下方的账户名与应用密码栏")
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return errors.New("WebDAV 地址不能包含查询参数或片段，请填写纯净的目录地址")
+	}
+	if strings.EqualFold(parsed.Scheme, "http") && !isLoopbackHost(parsed.Hostname()) {
+		return errors.New("为保护同步凭据，远程 WebDAV 地址必须使用 HTTPS（仅本机调试允许 HTTP）")
+	}
+	return nil
+}
+
 func (c WebDAVConfig) normalize() (string, *http.Client, error) {
+	if err := ValidateWebDAVBaseURL(c.BaseURL); err != nil {
+		return "", nil, err
+	}
 	raw := strings.TrimSpace(c.BaseURL)
-	if raw == "" {
-		return "", nil, errors.New("请输入 WebDAV 服务器地址")
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return "", nil, errors.New("WebDAV 地址格式无效，需以 http:// 或 https:// 开头")
-	}
+	parsed, _ := url.Parse(raw)
+	origScheme := strings.ToLower(parsed.Scheme)
+	origOrigin, _, _ := WebDAVSecretScope(raw, "")
 	base := strings.TrimRight(raw, "/")
 	if !strings.HasSuffix(base, "/FolioSync") {
 		base += "/FolioSync"
 	}
-	client := c.Client
-	if client == nil {
-		client = &http.Client{Timeout: 45 * time.Second}
+	baseClient := c.Client
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 45 * time.Second}
 	}
-	return base, client, nil
+	cloned := *baseClient
+	prevCheck := baseClient.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxWebDAVRedirects {
+			return errors.New("WebDAV 重定向次数过多，已中止请求")
+		}
+		if req.URL == nil || req.URL.User != nil {
+			return errors.New("WebDAV 重定向目标不安全，已中止请求")
+		}
+		targetScheme := strings.ToLower(req.URL.Scheme)
+		if targetScheme != "https" && !(targetScheme == "http" && origScheme == "http" && isLoopbackHost(req.URL.Hostname())) {
+			return errors.New("WebDAV 重定向尝试降级到非 HTTPS 连接，已拒绝")
+		}
+		targetOrigin, _, ok := WebDAVSecretScope(req.URL.String(), "")
+		if !ok || targetOrigin != origOrigin {
+			return errors.New("WebDAV 不允许跨主机重定向，已阻止发送凭据")
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		return nil
+	}
+	return base, &cloned, nil
 }
 
 var errWebDAVAuth = errors.New("WebDAV 认证失败，请检查用户名或密码")
@@ -129,7 +244,10 @@ func (c WebDAVConfig) headExists(ctx context.Context, client *http.Client, targe
 	return resp.StatusCode == http.StatusOK, nil
 }
 
-func (c WebDAVConfig) getBytes(ctx context.Context, client *http.Client, targetURL string) ([]byte, bool, error) {
+func (c WebDAVConfig) getBytes(ctx context.Context, client *http.Client, targetURL string, maxBytes int64) ([]byte, bool, error) {
+	if maxBytes <= 0 {
+		maxBytes = webdavMaxMetadataBytes
+	}
 	resp, err := c.do(ctx, client, http.MethodGet, targetURL, nil, "")
 	if err != nil {
 		return nil, false, err
@@ -144,8 +262,17 @@ func (c WebDAVConfig) getBytes(ctx context.Context, client *http.Client, targetU
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, false, fmt.Errorf("WebDAV 下载失败（HTTP %d）", resp.StatusCode)
 	}
-	data, err := io.ReadAll(resp.Body)
-	return data, true, err
+	if resp.ContentLength > maxBytes {
+		return nil, false, errWebDAVTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, false, errWebDAVTooLarge
+	}
+	return data, true, nil
 }
 
 func (c WebDAVConfig) putBytes(ctx context.Context, client *http.Client, targetURL string, data []byte, contentType string) error {
@@ -222,7 +349,7 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	}
 
 	var remoteManifest webdavManifest
-	if data, found, err := cfg.getBytes(ctx, client, base+"/sync-manifest.json"); err != nil {
+	if data, found, err := cfg.getBytes(ctx, client, base+"/sync-manifest.json", webdavMaxMetadataBytes); err != nil {
 		return WebDAVSyncResult{}, err
 	} else if found {
 		if err := json.Unmarshal(data, &remoteManifest); err != nil {
@@ -237,7 +364,7 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	}
 
 	var remoteIdx libraryIndex
-	if data, found, err := cfg.getBytes(ctx, client, base+"/index.json"); err != nil {
+	if data, found, err := cfg.getBytes(ctx, client, base+"/index.json", webdavMaxMetadataBytes); err != nil {
 		return WebDAVSyncResult{}, err
 	} else if found {
 		if err := json.Unmarshal(data, &remoteIdx); err != nil {
@@ -257,7 +384,7 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 		if fileName == "" || fileName == "." {
 			fileName = bookFileName(entry.ID)
 		}
-		data, found, err := cfg.getBytes(ctx, client, base+"/books/"+fileName)
+		data, found, err := cfg.getBytes(ctx, client, base+"/books/"+fileName, webdavMaxMetadataBytes)
 		if err != nil {
 			return WebDAVSyncResult{}, err
 		}
@@ -360,7 +487,7 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 		fileKey := drawingFileName(b.ID)
 		remoteURL := base + "/drawings/" + fileKey
 
-		remoteData, found, err := cfg.getBytes(ctx, client, remoteURL)
+		remoteData, found, err := cfg.getBytes(ctx, client, remoteURL, webdavMaxMetadataBytes)
 		if err != nil {
 			return WebDAVSyncResult{}, err
 		}
@@ -486,7 +613,7 @@ func (c WebDAVConfig) syncImmutableFile(ctx context.Context, client *http.Client
 		return 0, 0, nil
 	}
 	if _, err := os.Stat(localPath); errors.Is(err, os.ErrNotExist) {
-		data, found, err := c.getBytes(ctx, client, remoteURL)
+		data, found, err := c.getBytes(ctx, client, remoteURL, webdavMaxBinaryBytes)
 		if err != nil || !found {
 			return 0, 0, err
 		}

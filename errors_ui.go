@@ -5,8 +5,48 @@ import (
 	"errors"
 	"log"
 	"os"
+	"regexp"
 	"strings"
+	"unicode"
 )
+
+var (
+	errURLUserinfoRe = regexp.MustCompile(`(?i)(https?://)[^@\s/]+@`)
+	errSecretQueryRe = regexp.MustCompile(`(?i)([?&](?:token|password|pass|passwd|pwd|secret|key|auth|sig|access_token)=)[^&\s]+`)
+)
+
+func redactErrorDetail(raw string) string {
+	s := errURLUserinfoRe.ReplaceAllString(raw, "${1}***@")
+	return errSecretQueryRe.ReplaceAllString(s, "${1}***")
+}
+
+func hasHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksTechnicalError(raw string) bool {
+	if !hasHan(raw) || strings.Contains(raw, "://") {
+		return true
+	}
+	low := strings.ToLower(raw)
+	for _, marker := range []string{
+		"open ", "stat ", "read ", "write ", "rename ", "mkdir ", "remove ",
+		"/users/", "/var/", "/tmp/", `:\`, "dial ", "lookup ",
+		"x509", "tls:", "sql", "json:", "strconv.", "syscall.", "errno",
+		"panic", "runtime error", "invalid character", "unexpected ",
+		"permission denied", "no such file", "is a directory", "i/o timeout", "error:",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
 
 // friendlyError converts low-level technical errors (SQLite, zip, OS paths,
 // TLS, HTTP codes, raw SHA-256 hashes) into concise, actionable Chinese messages.
@@ -46,6 +86,24 @@ func friendlyError(err error) string {
 		return "文件不完整或不是有效的 MarginNote 笔记包，请重新导出后再试"
 	case strings.Contains(low, "sqlite") || strings.Contains(low, "no such table") || strings.Contains(low, "database disk image"):
 		return "笔记数据库格式异常或已损坏，请重新导出后再试"
+	case strings.Contains(raw, "WebDAV 地址不能包含用户名或密码"):
+		return "WebDAV 地址不能包含用户名或密码，请填写在账户名与应用密码栏"
+	case strings.Contains(raw, "WebDAV 地址不能包含查询参数或片段"):
+		return "WebDAV 地址不能包含查询参数或片段，请填写纯净的 HTTPS 目录地址"
+	case strings.Contains(raw, "远程 WebDAV 地址必须使用 HTTPS"):
+		return "为保护同步凭据，远程 WebDAV 地址必须使用 HTTPS"
+	case strings.Contains(raw, "WebDAV 地址格式无效") || strings.Contains(raw, "请输入 WebDAV 服务器地址"):
+		return "WebDAV 服务器地址格式无效，请输入完整的 HTTPS 地址"
+	case strings.Contains(raw, "WebDAV 认证失败"):
+		return "WebDAV 认证失败，请检查账户名与应用密码"
+	case strings.Contains(raw, "跨主机重定向") || strings.Contains(raw, "非 HTTPS 连接") || strings.Contains(raw, "重定向次数过多") || strings.Contains(raw, "重定向目标不安全"):
+		return "WebDAV 服务器重定向不安全或次数过多，已中止请求"
+	case strings.Contains(raw, "WebDAV 远端文件体积超出安全上限") || strings.Contains(raw, "WebDAV 远端文件超出大小上限"):
+		return "远端同步文件超出安全大小上限，已取消下载"
+	case strings.Contains(raw, "WebDAV ") && strings.Contains(low, "http 507"):
+		return "WebDAV 云端存储空间不足，请清理空间后重试"
+	case strings.Contains(raw, "WebDAV ") && strings.Contains(low, "http "):
+		return "WebDAV 服务器返回异常，请检查同步地址与服务端状态后重试"
 	case strings.Contains(low, "dial tcp") || strings.Contains(low, "no such host") ||
 		strings.Contains(low, "connection refused") || strings.Contains(low, "network is unreachable") ||
 		strings.Contains(low, "eof") || strings.Contains(low, "timeout") || strings.Contains(low, "http "):
@@ -71,15 +129,20 @@ func friendlyError(err error) string {
 			strings.Contains(lowSuffix, "sql") || strings.Contains(lowSuffix, "zip:") ||
 			strings.Contains(lowSuffix, "no such") || strings.Contains(lowSuffix, "permission") ||
 			strings.Contains(lowSuffix, "error") || strings.Contains(suffix, "/") {
-			log.Printf("folio error detail: %s", raw)
-			if strings.TrimSpace(prefix) != "" {
+			log.Printf("folio error detail: %s", redactErrorDetail(raw))
+			if strings.TrimSpace(prefix) != "" && !looksTechnicalError(strings.TrimSpace(prefix)) {
 				return strings.TrimSpace(prefix) + "，请稍后重试"
 			}
+			return "操作未能完成，请稍后重试"
 		}
 	}
 
+	if looksTechnicalError(raw) {
+		log.Printf("folio error detail: %s", redactErrorDetail(raw))
+		return "操作未能完成，请稍后重试"
+	}
 	if runes := []rune(raw); len(runes) > 90 {
-		log.Printf("folio error detail: %s", raw)
+		log.Printf("folio error detail: %s", redactErrorDetail(raw))
 		return string(runes[:90]) + "…"
 	}
 	return raw

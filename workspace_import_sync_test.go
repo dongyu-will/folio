@@ -10,6 +10,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"image"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -887,5 +889,236 @@ func TestApplyRestoredLibraryResetsInkAndReloadsSameBookOrTopic(t *testing.T) {
 				t.Fatalf("expected PDF state reloaded for restored book, got doc=%q page=%d", app.pdf.document, app.pdf.page)
 			}
 		})
+	}
+}
+
+type mockSecretStore struct {
+	mu      sync.Mutex
+	data    map[string][]byte
+	deleted []string
+	setErr  error
+}
+
+func (m *mockSecretStore) Get(key string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.data[key]
+	if !ok {
+		return nil, mygo.ErrSecretNotFound
+	}
+	return slices.Clone(v), nil
+}
+
+func (m *mockSecretStore) Set(key string, value []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.setErr != nil {
+		return m.setErr
+	}
+	if m.data == nil {
+		m.data = map[string][]byte{}
+	}
+	m.data[key] = slices.Clone(value)
+	return nil
+}
+
+func (m *mockSecretStore) Delete(key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deleted = append(m.deleted, key)
+	delete(m.data, key)
+	return nil
+}
+
+func TestWebDAVSecretScopingClearRestoreAndSessionFallback(t *testing.T) {
+	secrets := &mockSecretStore{data: map[string][]byte{}}
+	store := notebook.NewStore(t.TempDir())
+	app := &workspace{store: store, webdavSecrets: secrets}
+	uiCh := make(chan func(), 16)
+	app.postUI = func(fn func()) { uiCh <- fn }
+	drainUI := func() {
+		t.Helper()
+		select {
+		case fn := <-uiCh:
+			fn()
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for background worker UI callback")
+		}
+	}
+
+	// 1. Save credentials under endpoint-scoped key (not legacy key).
+	urlA := "https://dav-a.example.com/dav"
+	keyA := webdavSecretKeyFor(urlA, "alice")
+	app.webdavURL, app.webdavUser, app.webdavPassword = urlA, "alice", "pw-a"
+	if _, ok := app.saveWebDAVDraft(); !ok {
+		t.Fatal("expected saveWebDAVDraft for server A to succeed")
+	}
+	if got, err := secrets.Get(keyA); err != nil || string(got) != "pw-a" {
+		t.Fatalf("expected scoped secret pw-a under %q, got %q err=%v", keyA, got, err)
+	}
+	if _, err := secrets.Get(legacyWebDAVSecretKey); err == nil {
+		t.Fatal("expected legacy secret key not populated")
+	}
+
+	// 2. Legacy one-time migration on loadWebDAVDraft.
+	delete(secrets.data, keyA)
+	secrets.data[legacyWebDAVSecretKey] = []byte("legacy-pw")
+	app.webdavPassword = ""
+	app.webdavPasswordLoaded = false
+	app.loadWebDAVDraft()
+	if app.webdavPassword != "legacy-pw" {
+		t.Fatalf("expected legacy password migrated into draft, got %q", app.webdavPassword)
+	}
+	if got, err := secrets.Get(keyA); err != nil || string(got) != "legacy-pw" {
+		t.Fatalf("expected legacy secret migrated to scoped key, got %q err=%v", got, err)
+	}
+	if _, err := secrets.Get(legacyWebDAVSecretKey); err == nil {
+		t.Fatal("expected legacy secret key deleted after migration")
+	}
+
+	// 3. Clearing password deletes active scoped secret.
+	app.webdavPassword = ""
+	if _, ok := app.saveWebDAVDraft(); !ok {
+		t.Fatal("expected saveWebDAVDraft clear to succeed")
+	}
+	if _, err := secrets.Get(keyA); err == nil {
+		t.Fatal("expected scoped secret deleted when password cleared")
+	}
+	app.webdavPasswordLoaded = false
+	app.loadWebDAVDraft()
+	if app.webdavPassword != "" {
+		t.Fatalf("expected empty password after clear reload, got %q", app.webdavPassword)
+	}
+
+	// 4. Backup restore clears in-memory password & never leaks Server A's secret to Server B.
+	secrets.data[keyA] = []byte("pw-a")
+	secrets.data[legacyWebDAVSecretKey] = []byte("old-legacy")
+	app.webdavPassword = "pw-a"
+	app.webdavPasswordLoaded = true
+	app.applyRestoredLibrary(notebook.Library{}, notebook.Settings{
+		WebDAVURL:      "https://dav-b.example.com/dav",
+		WebDAVUsername: "bob",
+	})
+	if app.webdavPassword != "" || app.webdavPasswordLoaded || app.webdavSessionPassword != "" {
+		t.Fatalf("expected password state cleared after restore, pw=%q loaded=%v sess=%q",
+			app.webdavPassword, app.webdavPasswordLoaded, app.webdavSessionPassword)
+	}
+	if _, err := secrets.Get(legacyWebDAVSecretKey); err == nil {
+		t.Fatal("expected legacy secret deleted on restore")
+	}
+	app.loadWebDAVDraft()
+	if app.webdavPassword != "" {
+		t.Fatalf("expected restored server B not to inherit server A password, got %q", app.webdavPassword)
+	}
+
+	// 4b. Switching WebDAV URL/account clears stale loaded password draft before saving/sending.
+	secrets.data[keyA] = []byte("pw-a")
+	app.webdavURL, app.webdavUser = urlA, "alice"
+	app.settings.WebDAVURL, app.settings.WebDAVUsername = urlA, "alice"
+	app.webdavPassword = ""
+	app.webdavPasswordLoaded = false
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	app.loadWebDAVDraft()
+	app.syncSignals()
+	if app.webdavPassword != "pw-a" {
+		t.Fatalf("expected pw-a loaded for server A, got %q", app.webdavPassword)
+	}
+	urlB := "https://dav-b.example.com/dav"
+	keyB := webdavSecretKeyFor(urlB, "alice")
+	app.sigWebDAVURL.Set(urlB)
+	tester.Frame()
+	if app.webdavPassword != "" {
+		t.Fatalf("expected switching sigWebDAVURL to clear stale password draft, got %q", app.webdavPassword)
+	}
+	if cfgB, ok := app.saveWebDAVDraft(); !ok || cfgB.Password != "" {
+		t.Fatalf("expected empty password sent to server B after URL switch, ok=%v pw=%q", ok, cfgB.Password)
+	}
+	if _, err := secrets.Get(keyB); err == nil {
+		t.Fatal("expected server B scoped key not populated with server A password")
+	}
+	// Also test direct app.webdavURL mutation without editing password (defense-in-depth guard).
+	secrets.data[keyA] = []byte("pw-a")
+	app.webdavURL, app.webdavUser = urlA, "alice"
+	app.settings.WebDAVURL, app.settings.WebDAVUsername = urlA, "alice"
+	app.webdavPasswordLoaded = false
+	app.loadWebDAVDraft()
+	app.webdavURL = urlB
+	if cfgB2, ok := app.saveWebDAVDraft(); !ok || cfgB2.Password != "" {
+		t.Fatalf("expected defense-in-depth stale draft guard to clear pw-a on direct URL change, ok=%v pw=%q", ok, cfgB2.Password)
+	}
+	if _, err := secrets.Get(keyB); err == nil {
+		t.Fatal("expected server B scoped key untouched on direct URL change")
+	}
+
+	// 5. Reject unsafe URLs (userinfo, query/fragment, remote HTTP) without mutating settings or secret store.
+	app.webdavURL, app.webdavUser, app.webdavPassword = "https://u:p@dav.example.com/dav", "eve", "leak"
+	if _, ok := app.saveWebDAVDraft(); ok {
+		t.Fatal("expected embedded userinfo URL to be rejected")
+	}
+	if app.settings.WebDAVURL == "https://u:p@dav.example.com/dav" || !strings.Contains(app.webdavStatus, "用户名或密码") {
+		t.Fatalf("expected settings untouched and sanitized status, url=%q status=%q", app.settings.WebDAVURL, app.webdavStatus)
+	}
+	app.webdavURL = "https://dav.example.com/dav?password=secret"
+	if _, ok := app.saveWebDAVDraft(); ok {
+		t.Fatal("expected query-parameter password URL to be rejected")
+	}
+	if strings.Contains(app.settings.WebDAVURL, "password=secret") || !strings.Contains(app.webdavStatus, "查询参数") {
+		t.Fatalf("expected query-parameter URL rejected without persisting, url=%q status=%q", app.settings.WebDAVURL, app.webdavStatus)
+	}
+	app.webdavURL = "http://dav.example.com/dav"
+	if _, ok := app.saveWebDAVDraft(); ok {
+		t.Fatal("expected remote plaintext HTTP URL to be rejected")
+	}
+	if !strings.Contains(app.webdavStatus, "HTTPS") {
+		t.Fatalf("expected HTTPS warning in webdavStatus, got %q", app.webdavStatus)
+	}
+
+	// 6. Keychain Set failure keeps session-only fallback scoped to endpoint and notice visible after tests.
+	var mu sync.Mutex
+	var gotUser, gotPass string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, _ := r.BasicAuth()
+		mu.Lock()
+		gotUser, gotPass = u, p
+		mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	secrets.setErr = errors.ErrUnsupported
+	app.webdavURL, app.webdavUser, app.webdavPassword = srv.URL+"/dav", "localuser", "sess-pw"
+	if _, ok := app.saveWebDAVDraft(); !ok {
+		t.Fatal("expected saveWebDAVDraft to succeed with session fallback")
+	}
+	if app.webdavSessionNotice == "" {
+		t.Fatal("expected webdavSessionNotice when keychain Set fails")
+	}
+	app.syncSavedWebDAV()
+	drainUI()
+	mu.Lock()
+	if gotUser != "localuser" || gotPass != "sess-pw" {
+		t.Fatalf("expected syncSavedWebDAV to use matching session password, got %q/%q", gotUser, gotPass)
+	}
+	mu.Unlock()
+	if app.webdavSessionNotice == "" || !strings.Contains(app.webdavStatus, "认证失败") {
+		t.Fatalf("expected session notice preserved and sanitized status, notice=%q status=%q", app.webdavSessionNotice, app.webdavStatus)
+	}
+
+	// Settings UI displays both sanitized status and session-only notice.
+	app.preferencesOpen = true
+	app.notify()
+	tester.Frame()
+	if !tester.HasText(app.webdavStatus) || !tester.HasText(app.webdavSessionNotice) {
+		t.Fatalf("expected settings UI to render both webdavStatus and webdavSessionNotice, texts=%v", tester.Texts())
+	}
+
+	// Different endpoint must not receive Server A's session fallback password.
+	mu.Lock()
+	gotUser, gotPass = "", ""
+	mu.Unlock()
+	app.settings.WebDAVURL = "http://127.0.0.1:1/other"
+	if got := app.loadScopedWebDAVPassword(app.settings.WebDAVURL, "localuser"); got != "" {
+		t.Fatalf("expected session password not leaked to different endpoint, got %q", got)
 	}
 }

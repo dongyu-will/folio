@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -12,7 +14,69 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const webdavSecretKey = "folio.webdav.password"
+const legacyWebDAVSecretKey = "folio.webdav.password"
+
+type webdavSecretStore interface {
+	Get(key string) ([]byte, error)
+	Set(key string, value []byte) error
+	Delete(key string) error
+}
+
+type mygoSecretStore struct{}
+
+func (mygoSecretStore) Get(key string) ([]byte, error)     { return mygo.Secrets.Get(key) }
+func (mygoSecretStore) Set(key string, value []byte) error { return mygo.Secrets.Set(key, value) }
+func (mygoSecretStore) Delete(key string) error            { return mygo.Secrets.Delete(key) }
+
+func (a *workspace) secretStore() webdavSecretStore {
+	if a.webdavSecrets != nil {
+		return a.webdavSecrets
+	}
+	return mygoSecretStore{}
+}
+
+func webdavSecretKeyFor(rawURL, username string) string {
+	origin, normUser, ok := notebook.WebDAVSecretScope(rawURL, username)
+	if !ok {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(origin + "\x00" + normUser))
+	return legacyWebDAVSecretKey + "." + hex.EncodeToString(sum[:16])
+}
+
+func (a *workspace) loadScopedWebDAVPassword(rawURL, username string) string {
+	scopedKey := webdavSecretKeyFor(rawURL, username)
+	if scopedKey == "" {
+		return ""
+	}
+	secrets := a.secretStore()
+	if raw, err := secrets.Get(scopedKey); err == nil {
+		return string(raw)
+	}
+	if a.webdavSessionKey == scopedKey && a.webdavSessionPassword != "" {
+		return a.webdavSessionPassword
+	}
+	if raw, err := secrets.Get(legacyWebDAVSecretKey); err == nil && len(raw) > 0 {
+		if secrets.Set(scopedKey, raw) == nil {
+			_ = secrets.Delete(legacyWebDAVSecretKey)
+		}
+		return string(raw)
+	}
+	return ""
+}
+
+func (a *workspace) onWebDAVEndpointDraftChanged() {
+	nextScope := webdavSecretKeyFor(a.webdavURL, a.webdavUser)
+	if nextScope == a.webdavPasswordScope {
+		return
+	}
+	a.webdavPassword = ""
+	a.webdavPasswordBound = ""
+	a.webdavPasswordScope = nextScope
+	if a.sigWebDAVPass != nil && a.sigWebDAVPass.Peek() != "" {
+		a.sigWebDAVPass.Set("")
+	}
+}
 
 func (a *workspace) loadWebDAVDraft() {
 	if a.webdavURL == "" && a.settings.WebDAVURL != "" {
@@ -25,15 +89,31 @@ func (a *workspace) loadWebDAVDraft() {
 		return
 	}
 	a.webdavPasswordLoaded = true
-	if raw, err := mygo.Secrets.Get(webdavSecretKey); err == nil {
-		a.webdavPassword = string(raw)
-	}
+	a.webdavPassword = a.loadScopedWebDAVPassword(a.webdavURL, a.webdavUser)
+	a.webdavPasswordScope = webdavSecretKeyFor(a.webdavURL, a.webdavUser)
+	a.webdavPasswordBound = a.webdavPassword
 }
 
 func (a *workspace) saveWebDAVDraft() (notebook.WebDAVConfig, bool) {
+	prevScopedKey := webdavSecretKeyFor(a.settings.WebDAVURL, a.settings.WebDAVUsername)
 	urlStr := strings.TrimSpace(a.webdavURL)
 	user := strings.TrimSpace(a.webdavUser)
 	pw := a.webdavPassword
+	if urlStr != "" {
+		if err := notebook.ValidateWebDAVBaseURL(urlStr); err != nil {
+			a.webdavStatus = friendlyError(err)
+			a.showError(err)
+			return notebook.WebDAVConfig{}, false
+		}
+	}
+	nextScopedKey := webdavSecretKeyFor(urlStr, user)
+	if a.webdavPasswordScope != "" && a.webdavPasswordScope != nextScopedKey && pw != "" && pw == a.webdavPasswordBound {
+		pw = ""
+		a.webdavPassword = ""
+		if a.sigWebDAVPass != nil && a.sigWebDAVPass.Peek() != "" {
+			a.sigWebDAVPass.Set("")
+		}
+	}
 	next := a.settings
 	if next.WebDAVURL != urlStr || next.WebDAVUsername != user {
 		next.WebDAVURL = urlStr
@@ -42,12 +122,37 @@ func (a *workspace) saveWebDAVDraft() (notebook.WebDAVConfig, bool) {
 			return notebook.WebDAVConfig{}, false
 		}
 	}
-	if pw != "" {
-		if err := mygo.Secrets.Set(webdavSecretKey, []byte(pw)); err != nil && !errors.Is(err, errors.ErrUnsupported) {
-			// Keep the password in memory for the current session even if keychain storage fails.
-			a.webdavStatus = "密码仅在本次运行期间有效（系统凭据库不可用）"
+	secrets := a.secretStore()
+	_ = secrets.Delete(legacyWebDAVSecretKey)
+	if prevScopedKey != "" && prevScopedKey != nextScopedKey {
+		_ = secrets.Delete(prevScopedKey)
+		if a.webdavSessionKey == prevScopedKey {
+			a.webdavSessionPassword = ""
+			a.webdavSessionKey = ""
+			a.webdavSessionNotice = ""
 		}
 	}
+	if pw == "" {
+		if nextScopedKey != "" {
+			_ = secrets.Delete(nextScopedKey)
+		}
+		a.webdavSessionPassword = ""
+		a.webdavSessionKey = ""
+		a.webdavSessionNotice = ""
+	} else if nextScopedKey != "" {
+		if err := secrets.Set(nextScopedKey, []byte(pw)); err != nil {
+			// Bind session-only fallback strictly to this endpoint when keychain storage fails.
+			a.webdavSessionKey = nextScopedKey
+			a.webdavSessionPassword = pw
+			a.webdavSessionNotice = "密码仅在本次运行期间有效（系统凭据库不可用）"
+		} else {
+			a.webdavSessionPassword = ""
+			a.webdavSessionKey = ""
+			a.webdavSessionNotice = ""
+		}
+	}
+	a.webdavPasswordScope = nextScopedKey
+	a.webdavPasswordBound = pw
 	return notebook.WebDAVConfig{
 		BaseURL:  urlStr,
 		Username: user,
@@ -163,6 +268,15 @@ func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings 
 	a.settings = restoredSettings
 	a.shortcutRev++
 	syncAppTheme(restoredSettings.Appearance)
+	_ = a.secretStore().Delete(legacyWebDAVSecretKey)
+	a.webdavPassword = ""
+	a.webdavPasswordLoaded = false
+	a.webdavPasswordScope = ""
+	a.webdavPasswordBound = ""
+	a.webdavSessionPassword = ""
+	a.webdavSessionKey = ""
+	a.webdavSessionNotice = ""
+	a.webdavStatus = ""
 	a.webdavURL = restoredSettings.WebDAVURL
 	a.webdavUser = restoredSettings.WebDAVUsername
 	a.preferencesOpen = false
@@ -195,7 +309,7 @@ func (a *workspace) testWebDAVConnection() {
 		return func() {
 			a.webdavBusy = false
 			if err != nil {
-				a.webdavStatus = err.Error()
+				a.webdavStatus = friendlyError(err)
 				a.showError(err)
 				return
 			}
@@ -224,13 +338,11 @@ func (a *workspace) syncSavedWebDAV() {
 	if urlStr == "" {
 		return
 	}
-	var pw string
-	if raw, err := mygo.Secrets.Get(webdavSecretKey); err == nil {
-		pw = string(raw)
-	}
+	user := strings.TrimSpace(a.settings.WebDAVUsername)
+	pw := a.loadScopedWebDAVPassword(urlStr, user)
 	a.syncWebDAVWithConfig(notebook.WebDAVConfig{
 		BaseURL:  urlStr,
-		Username: strings.TrimSpace(a.settings.WebDAVUsername),
+		Username: user,
 		Password: pw,
 	})
 }
@@ -251,7 +363,7 @@ func (a *workspace) syncWebDAVWithConfig(cfg notebook.WebDAVConfig) {
 		return func() {
 			a.webdavBusy = false
 			if err != nil {
-				a.webdavStatus = err.Error()
+				a.webdavStatus = friendlyError(err)
 				a.showError(err)
 				return
 			}

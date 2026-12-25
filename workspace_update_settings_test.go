@@ -1143,3 +1143,49 @@ func TestStylusSwitchRevertsAndRetriesOnSaveFailure(t *testing.T) {
 		t.Fatalf("unexpected static effects: %v", se)
 	}
 }
+
+func TestFriendlyErrorWebDAVRedactionAndRawGuard(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"WebDAV 地址不能包含用户名或密码，请填写在下方的账户名与应用密码栏", "用户名或密码"},
+		{"WebDAV 地址不能包含查询参数或片段，请填写纯净的目录地址", "查询参数或片段"},
+		{"为保护同步凭据，远程 WebDAV 地址必须使用 HTTPS", "HTTPS"},
+		{"WebDAV 地址格式无效，需以 http:// 或 https:// 开头", "格式无效"},
+		{"WebDAV 认证失败，请检查用户名或密码", "认证失败"},
+		{"WebDAV 不允许跨主机重定向，已阻止发送凭据", "重定向不安全"},
+		{"WebDAV 远端文件体积超出安全上限，已取消下载", "超出安全大小上限"},
+		{"WebDAV 上传失败（HTTP 507）", "空间不足"},
+		{"WebDAV 下载失败（HTTP 500）", "服务器返回异常"},
+	}
+	for _, tc := range cases {
+		if got := friendlyError(errors.New(tc.in)); !strings.Contains(got, tc.want) {
+			t.Fatalf("friendlyError(%q) = %q, want substring %q", tc.in, got, tc.want)
+		}
+	}
+
+	rawSecret := "GET https://alice:secret123@dav.example.com/dav?token=xyz&foo=1 failed"
+	redacted := redactErrorDetail(rawSecret)
+	if strings.Contains(redacted, "secret123") || strings.Contains(redacted, "xyz") || !strings.Contains(redacted, "foo=1") {
+		t.Fatalf("redactErrorDetail failed: %q", redacted)
+	}
+
+	for _, unsafe := range []string{
+		"open /Users/alice/secret.pdf: is a directory",
+		"请求失败 https://user:pass@host/path",
+		"internal x509 error",
+		"无法解析设置文件，已中止备份：invalid character 'b'",
+	} {
+		got := friendlyError(errors.New(unsafe))
+		if strings.Contains(got, "secret.pdf") || strings.Contains(got, "user:pass") || strings.Contains(got, "x509") || strings.Contains(got, "invalid character") {
+			t.Fatalf("raw technical detail leaked in friendlyError(%q): %q", unsafe, got)
+		}
+	}
+
+	for _, safe := range []string{"找不到此笔记本", "测试错误"} {
+		if got := friendlyError(errors.New(safe)); got != safe {
+			t.Fatalf("expected safe Chinese error %q untouched, got %q", safe, got)
+		}
+	}
+}

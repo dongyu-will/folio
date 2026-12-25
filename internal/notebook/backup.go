@@ -125,9 +125,23 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 		return err
 	}
 	if settingsData, err := os.ReadFile(filepath.Join(s.dir, "settings.json")); err == nil {
+		var st Settings
+		if err := json.Unmarshal(settingsData, &st); err != nil {
+			return fmt.Errorf("无法解析设置文件，已中止备份：%w", err)
+		}
+		if cleaned, stripped := SanitizeWebDAVURL(st.WebDAVURL); stripped {
+			st.WebDAVURL = cleaned
+			scrubbed, err := json.MarshalIndent(st, "", "  ")
+			if err != nil {
+				return fmt.Errorf("无法序列化脱敏设置，已中止备份：%w", err)
+			}
+			settingsData = scrubbed
+		}
 		if err := writeBytes("settings.json", settingsData, zip.Deflate); err != nil {
 			return err
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("读取设置文件失败：%w", err)
 	}
 
 	for _, book := range lib.Books {
@@ -393,9 +407,19 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		}
 	}
 	if settingsData, err := os.ReadFile(filepath.Join(stageDir, "settings.json")); err == nil {
-		var s Settings
-		if err := json.Unmarshal(settingsData, &s); err != nil {
+		var st Settings
+		if err := json.Unmarshal(settingsData, &st); err != nil {
 			return Library{}, Settings{}, fmt.Errorf("备份设置文件损坏：%w", err)
+		}
+		if cleaned, stripped := SanitizeWebDAVURL(st.WebDAVURL); stripped {
+			st.WebDAVURL = cleaned
+			scrubbed, err := json.MarshalIndent(st, "", "  ")
+			if err != nil {
+				return Library{}, Settings{}, err
+			}
+			if err := WriteFile(filepath.Join(stageDir, "settings.json"), scrubbed); err != nil {
+				return Library{}, Settings{}, mapDiskSpaceError(err)
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Library{}, Settings{}, err

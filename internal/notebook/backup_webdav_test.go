@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -765,5 +767,231 @@ func TestMergeBooksForSyncKeepsReimportedLocalMetadataEdit(t *testing.T) {
 	wantTags := NormalizeTags([]string{"重点", "同步", "物理"})
 	if !slices.Equal(merged.Notes[0].Tags, wantTags) {
 		t.Fatalf("expected merged tags %v (without stale reimport tag), got %v", wantTags, merged.Notes[0].Tags)
+	}
+}
+
+func TestWebDAVURLValidationRedirectGuardAndBoundedReads(t *testing.T) {
+	// 1. URL validation.
+	for _, bad := range []string{
+		"https://user:pass@dav.example.com/dav",
+		"https://dav.example.com/dav?password=secret",
+		"https://dav.example.com/dav#token=xyz",
+		"http://dav.example.com/dav",
+		"ftp://dav.example.com/dav",
+		"",
+	} {
+		if err := ValidateWebDAVBaseURL(bad); err == nil {
+			t.Fatalf("expected ValidateWebDAVBaseURL(%q) to fail", bad)
+		}
+		if _, _, err := (WebDAVConfig{BaseURL: bad}).normalize(); err == nil {
+			t.Fatalf("expected normalize(%q) to fail", bad)
+		}
+	}
+	for _, okURL := range []string{
+		"https://dav.example.com/dav",
+		"http://127.0.0.1:8080/dav",
+		"http://localhost:8080/dav",
+		"http://[::1]:8080/dav",
+	} {
+		if err := ValidateWebDAVBaseURL(okURL); err != nil {
+			t.Fatalf("expected ValidateWebDAVBaseURL(%q) to succeed, got %v", okURL, err)
+		}
+	}
+
+	// 2. Cross-origin redirect blocked without leaking Authorization.
+	var mu sync.Mutex
+	var targetHits int
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		targetHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvB.Close()
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srvB.URL+"/steal", http.StatusFound)
+	}))
+	defer srvA.Close()
+
+	cfgA := WebDAVConfig{BaseURL: srvA.URL + "/dav", Username: "alice", Password: "secret"}
+	_, clientA, err := cfgA.normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cfgA.getBytes(context.Background(), clientA, srvA.URL+"/dav/a", 1024); err == nil || !strings.Contains(err.Error(), "跨主机") {
+		t.Fatalf("expected cross-origin redirect error, got %v", err)
+	}
+	mu.Lock()
+	if targetHits != 0 {
+		t.Fatalf("expected target server to receive 0 requests on blocked cross-origin redirect, got %d", targetHits)
+	}
+	mu.Unlock()
+
+	// 3. HTTPS -> HTTP downgrade redirect blocked.
+	var httpDowngradeHits int
+	httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		httpDowngradeHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpTarget.Close()
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dav/downgrade":
+			http.Redirect(w, r, httpTarget.URL+"/plain", http.StatusFound)
+		case "/dav/same1":
+			http.Redirect(w, r, "/dav/same2", http.StatusFound)
+		case "/dav/same2":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok-redirect"))
+		case "/dav/loop":
+			http.Redirect(w, r, "/dav/loop", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	cfgTLS := WebDAVConfig{BaseURL: tlsSrv.URL + "/dav", Username: "alice", Password: "secret", Client: tlsSrv.Client()}
+	_, clientTLS, err := cfgTLS.normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cfgTLS.getBytes(context.Background(), clientTLS, tlsSrv.URL+"/dav/downgrade", 1024); err == nil || !strings.Contains(err.Error(), "非 HTTPS") {
+		t.Fatalf("expected HTTPS->HTTP downgrade error, got %v", err)
+	}
+	mu.Lock()
+	if httpDowngradeHits != 0 {
+		t.Fatalf("expected HTTP downgrade target to receive 0 requests, got %d", httpDowngradeHits)
+	}
+	mu.Unlock()
+
+	// Same-origin redirect <= 5 hops succeeds; > 5 hops fails.
+	if body, found, err := cfgTLS.getBytes(context.Background(), clientTLS, tlsSrv.URL+"/dav/same1", 1024); err != nil || !found || string(body) != "ok-redirect" {
+		t.Fatalf("expected same-origin redirect to succeed, found=%v body=%q err=%v", found, body, err)
+	}
+	if _, _, err := cfgTLS.getBytes(context.Background(), clientTLS, tlsSrv.URL+"/dav/loop", 1024); err == nil || !strings.Contains(err.Error(), "重定向次数过多") {
+		t.Fatalf("expected redirect hop limit error, got %v", err)
+	}
+
+	// 4. Bounded read cap for metadata and binary downloads.
+	origMeta, origBin := webdavMaxMetadataBytes, webdavMaxBinaryBytes
+	webdavMaxMetadataBytes, webdavMaxBinaryBytes = 128, 256
+	t.Cleanup(func() {
+		webdavMaxMetadataBytes, webdavMaxBinaryBytes = origMeta, origBin
+	})
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "meta") {
+			_, _ = w.Write(bytes.Repeat([]byte("m"), 200))
+			return
+		}
+		_, _ = w.Write(bytes.Repeat([]byte("b"), 400))
+	}))
+	defer bigSrv.Close()
+	cfgBig := WebDAVConfig{BaseURL: bigSrv.URL + "/dav"}
+	_, clientBig, err := cfgBig.normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cfgBig.getBytes(context.Background(), clientBig, bigSrv.URL+"/dav/meta", webdavMaxMetadataBytes); err == nil || !strings.Contains(err.Error(), "体积超出安全上限") {
+		t.Fatalf("expected metadata bounded-read error, got %v", err)
+	}
+	if _, _, err := cfgBig.getBytes(context.Background(), clientBig, bigSrv.URL+"/dav/bin", webdavMaxBinaryBytes); err == nil || !strings.Contains(err.Error(), "体积超出安全上限") {
+		t.Fatalf("expected binary bounded-read error, got %v", err)
+	}
+
+	// 5. SanitizeWebDAVURL, ExportBackupZIP, and RestoreBackupZIP scrub embedded userinfo/query/fragment.
+	if got, stripped := SanitizeWebDAVURL("https://dav.example.com/dav?password=secret#frag"); !stripped || got != "https://dav.example.com/dav" {
+		t.Fatalf("SanitizeWebDAVURL query/fragment = (%q, %v), want (\"https://dav.example.com/dav\", true)", got, stripped)
+	}
+	srcStore, _, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	legacyJSON := `{"appearance":"light","webdavUrl":"https://alice:topsecret@dav.example.com/dav?password=qsecret","webdavUsername":"alice"}`
+	if err := os.WriteFile(filepath.Join(srcStore.dir, "settings.json"), []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var zipBuf bytes.Buffer
+	if err := srcStore.ExportBackupZIP(&zipBuf); err != nil {
+		t.Fatalf("ExportBackupZIP failed: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exportedSettings []byte
+	for _, f := range zr.File {
+		if f.Name == "settings.json" {
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			exportedSettings, err = io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if strings.Contains(string(exportedSettings), "topsecret") || strings.Contains(string(exportedSettings), "qsecret") || !strings.Contains(string(exportedSettings), "https://dav.example.com/dav") {
+		t.Fatalf("expected ExportBackupZIP settings scrubbed, got %s", exportedSettings)
+	}
+
+	// Malformed settings.json with embedded password must fail closed during ExportBackupZIP.
+	badStore, _, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	if err := os.WriteFile(filepath.Join(badStore.dir, "settings.json"), []byte(`{"webdavUrl":"https://u:secret@dav.example.com/dav", broken`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var badBuf bytes.Buffer
+	if err := badStore.ExportBackupZIP(&badBuf); err == nil || !strings.Contains(err.Error(), "无法解析设置文件") {
+		t.Fatalf("expected ExportBackupZIP to fail closed on malformed settings.json, got %v", err)
+	}
+	if badBuf.Len() > 0 && strings.Contains(badBuf.String(), "secret") {
+		t.Fatal("expected aborted backup not to leak malformed settings.json contents")
+	}
+	if zr, err := zip.NewReader(bytes.NewReader(badBuf.Bytes()), int64(badBuf.Len())); err == nil {
+		for _, f := range zr.File {
+			if f.Name == "settings.json" {
+				t.Fatal("expected aborted backup not to contain settings.json")
+			}
+		}
+	}
+
+	// Craft a ZIP containing embedded credentials directly and verify RestoreBackupZIP scrubs it.
+	restoreZipPath := filepath.Join(t.TempDir(), "dirty-settings.zip")
+	zf, err := os.Create(restoreZipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	for name, body := range map[string]string{
+		"index.json":    `{"version":1,"books":[]}`,
+		"settings.json": legacyJSON,
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte(body))
+	}
+	if err := errors.Join(zw.Close(), zf.Close()); err != nil {
+		t.Fatal(err)
+	}
+	dstStore := NewStore(t.TempDir())
+	_, restoredSettings, err := dstStore.RestoreBackupZIP(restoreZipPath)
+	if err != nil {
+		t.Fatalf("RestoreBackupZIP failed: %v", err)
+	}
+	if restoredSettings.WebDAVURL != "https://dav.example.com/dav" {
+		t.Fatalf("expected restored WebDAVURL scrubbed, got %q", restoredSettings.WebDAVURL)
+	}
+	onDisk, err := os.ReadFile(filepath.Join(dstStore.dir, "settings.json"))
+	if err != nil || strings.Contains(string(onDisk), "topsecret") || strings.Contains(string(onDisk), "qsecret") {
+		t.Fatalf("expected on-disk restored settings.json scrubbed, err=%v data=%s", err, onDisk)
+	}
+	var parsedOnDisk Settings
+	if err := json.Unmarshal(onDisk, &parsedOnDisk); err != nil || parsedOnDisk.WebDAVURL != "https://dav.example.com/dav" {
+		t.Fatalf("unexpected on-disk restored settings: %+v err=%v", parsedOnDisk, err)
 	}
 }

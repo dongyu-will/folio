@@ -78,6 +78,9 @@ func (s *Store) ReadSettings() (Settings, error) {
 func (s *Store) SaveSettings(settings Settings) error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
+	if cleaned, stripped := SanitizeWebDAVURL(settings.WebDAVURL); stripped {
+		settings.WebDAVURL = cleaned
+	}
 	data, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
 		return err
