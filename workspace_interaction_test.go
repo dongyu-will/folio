@@ -1634,15 +1634,8 @@ func TestCommandPaletteFlow(t *testing.T) {
 	legacyTester.Key(0, ui.KeyEscape)
 	settleMobileOverlay(legacyTester)
 
-	// MyGo v1.0.0-beta.8 ui/tracked.go:61 only exempts mygo/ui., not ui/command.go:116 (c.Theme().FontSize inside ui.Dialog).
-	var appUntracked []string
-	for _, entry := range tester.Untracked() {
-		if !strings.Contains(entry, "/ui/command/command.go:") {
-			appUntracked = append(appUntracked, entry)
-		}
-	}
-	if len(appUntracked) > 0 {
-		t.Fatalf("command palette untracked reads: %v", appUntracked)
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("command palette untracked reads: %v", u)
 	}
 	if ow := tester.OwnedWrites(); len(ow) > 0 {
 		t.Fatalf("command palette owned writes: %v", ow)

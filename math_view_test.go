@@ -516,6 +516,7 @@ func TestFigraOverlayInitialResetDisabledAndNarrowMobileLayout(t *testing.T) {
 	// Narrow mobile viewport (390x600) forces controls bar wrapping + scrolling.
 	tester := ui.NewTester(app.view, 390, 600)
 	tester.Frame()
+	settleMobileOverlay(tester)
 
 	if err := tester.Click("放大 Figra 图表"); err != nil {
 		t.Fatalf("click 放大 Figra 图表: %v", err)

@@ -561,22 +561,29 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 			})
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
 				type sheetState struct {
-					doc        string
-					page       int
-					side       int
-					light      *ui.Bitmap
-					night      *ui.Bitmap
-					ready      bool
-					hasErr     bool
-					nightReady bool
-					shownDoc   string
-					shownPage  int
-					shownLight bool
-					nightMode  bool
+					doc         string
+					page        int
+					side        int
+					light       *ui.Bitmap
+					night       *ui.Bitmap
+					ready       bool
+					hasErr      bool
+					nightReady  bool
+					shownDoc    string
+					shownPage   int
+					shownLight  bool
+					nightMode   bool
+					excerptLock bool
 				}
 				var curPage renderedPDFPage
 				var curReady bool
 				var curRef pageRef
+				excerptLockMemo := ui.NewMemo(func() bool {
+					a.trackInk()
+					a.trackPDF()
+					a.trackUI()
+					return a.drawing.tool == excerptTool && !a.splitDragging && !a.marginDragging
+				})
 				sheetKey := ui.NewMemo(func() sheetState {
 					a.trackPDF()
 					a.trackUI()
@@ -602,33 +609,34 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 					curRef, curPage, curReady = ref, pg, rdy
 					shown := &a.pdf.displayed
 					return sheetState{
-						doc:        ref.document,
-						page:       ref.page,
-						side:       pg.side,
-						light:      pg.light,
-						night:      pg.night,
-						ready:      rdy,
-						hasErr:     pg.err != nil,
-						nightReady: pg.night != nil,
-						shownDoc:   shown.ref.document,
-						shownPage:  shown.ref.page,
-						shownLight: shown.page.light != nil,
-						nightMode:  dark,
+						doc:         ref.document,
+						page:        ref.page,
+						side:        pg.side,
+						light:       pg.light,
+						night:       pg.night,
+						ready:       rdy,
+						hasErr:      pg.err != nil,
+						nightReady:  pg.night != nil,
+						shownDoc:    shown.ref.document,
+						shownPage:   shown.ref.page,
+						shownLight:  shown.page.light != nil,
+						nightMode:   dark,
+						excerptLock: excerptLockMemo.Get(),
 					}
 				})
 				ui.Dynamic(func() {
-					_ = sheetKey.Get()
+					st := sheetKey.Get()
 					ref, page, ready := curRef, curPage, curReady
 					sw, sh := calcSheetW(), calcSheetH()
 					renderSide := 0
 					_, renderSide = a.pdfResolution(ref, sw, sh)
 					if ready && page.err == nil {
-						a.pdfSheet(p, calcSheetW, calcSheetH, ref, page, false)
+						a.pdfSheet(p, calcSheetW, calcSheetH, ref, page, false, st.excerptLock)
 						return
 					}
 					shown := &a.pdf.displayed
 					if !ready && shown.ref.document == ref.document && shown.page.light != nil {
-						a.pdfSheet(p, calcSheetW, calcSheetH, shown.ref, shown.page, true)
+						a.pdfSheet(p, calcSheetW, calcSheetH, shown.ref, shown.page, true, false)
 						return
 					}
 					ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
@@ -1116,7 +1124,7 @@ func (a *workspace) pdfThumbRail(p palette, railWFn, railHFn func() float32) {
 	})
 }
 
-func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pageRef, page renderedPDFPage, pending bool) {
+func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pageRef, page renderedPDFPage, pending, excerptLock bool) {
 	c := ui.Current()
 	d := &a.pdf
 	d.now = c.Now()
@@ -1280,7 +1288,7 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 						}
 					}
 				})
-				if a.drawing.tool == excerptTool && !a.splitDragging && !a.marginDragging {
+				if excerptLock {
 					// A touch drag selects a region; keep the sheet fixed within the scroll view.
 					sheet.Draggable(nil, ui.DraggableOptions{Bounds: &ui.Rect{}, Rigid: true})
 				}
