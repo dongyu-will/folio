@@ -26,10 +26,11 @@ type TOCEntry struct {
 }
 
 type Document struct {
-	ID       string     `json:"id"`
-	Title    string     `json:"title"`
-	TOC      []TOCEntry `json:"toc,omitempty"`
-	LastPage int        `json:"lastPage,omitempty"`
+	ID                string     `json:"id"`
+	Title             string     `json:"title"`
+	TOC               []TOCEntry `json:"toc,omitempty"`
+	LastPage          int        `json:"lastPage,omitempty"`
+	LastPageUpdatedAt int64      `json:"lastPageUpdatedAt,omitempty"`
 }
 
 const copyBufferSize = 1 << 20

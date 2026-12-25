@@ -82,7 +82,7 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("读取笔记本库失败：%w", err)
 	}
-	idxData, err := json.Marshal(makeIndex(lib.Books))
+	idxData, err := json.Marshal(makeIndexWithDeleted(lib.Books, s.readDeletedBooksLocked()))
 	if err != nil {
 		return err
 	}

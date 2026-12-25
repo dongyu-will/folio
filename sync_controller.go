@@ -358,6 +358,7 @@ func (a *workspace) syncWebDAVWithConfig(cfg notebook.WebDAVConfig) {
 	a.showProgress("正在与 WebDAV 同步…")
 	a.work(func() func() {
 		a.drawingWrites.wait()
+		a.flushPendingPDFPageSave()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		res, err := a.store.SyncWebDAV(ctx, cfg)

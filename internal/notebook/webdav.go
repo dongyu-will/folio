@@ -36,10 +36,12 @@ type WebDAVSyncResult struct {
 }
 
 type webdavManifest struct {
-	Version   int                       `json:"version"`
-	UpdatedAt int64                     `json:"updatedAt"`
-	Books     map[string]webdavBookMeta `json:"books"`
-	Drawings  map[string]string         `json:"drawings,omitempty"`
+	Version        int                       `json:"version"`
+	UpdatedAt      int64                     `json:"updatedAt"`
+	Books          map[string]webdavBookMeta `json:"books"`
+	Drawings       map[string]string         `json:"drawings,omitempty"`
+	DeletedBooks   map[string]int64          `json:"deletedBooks,omitempty"`
+	PendingDeletes []string                  `json:"pendingDeletes,omitempty"`
 }
 
 type webdavBookMeta struct {
@@ -425,6 +427,151 @@ func (c WebDAVConfig) putBytes(ctx context.Context, client *http.Client, targetU
 	return nil
 }
 
+func (c WebDAVConfig) deleteResource(ctx context.Context, client *http.Client, targetURL string) error {
+	resp, err := c.do(ctx, client, http.MethodDelete, targetURL, nil, "")
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if err := checkWebDAVAuth(resp.StatusCode); err != nil {
+		return err
+	}
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound:
+		return nil
+	default:
+		return fmt.Errorf("WebDAV 删除远端文件失败（HTTP %d）", resp.StatusCode)
+	}
+}
+
+type syncBookPlan struct {
+	mergedBooks         []Book
+	mergedDeletedBooks  map[string]int64
+	toUploadBooks       []Book
+	dirtyLocalBooks     map[string]bool
+	remoteOnlyBooks     map[string]bool
+	deletedLocalBooks   []string
+	toDeleteRemoteBooks []string
+	downloadedBooks     int
+	indexChanged        bool
+}
+
+func (s *Store) dirtyLocalDrawingsForTombstones(books []Book, tombstones map[string]int64, localBaseline map[string]string) (map[string]bool, error) {
+	if len(tombstones) == 0 || len(books) == 0 {
+		return nil, nil
+	}
+	var dirty map[string]bool
+	for _, b := range books {
+		if tombstones[b.ID] <= 0 {
+			continue
+		}
+		d, _, err := s.ReadDrawingWithRecovery(b.ID)
+		if err != nil {
+			return nil, fmt.Errorf("读取手写记录失败：%w", err)
+		}
+		d = normalizeDrawingForSync(d)
+		data, _ := json.Marshal(d)
+		localHash := sha256Hex(data)
+		prevHash := localBaseline[drawingFileName(b.ID)]
+		if (prevHash != "" && localHash != prevHash) || (prevHash == "" && !isEmptyDrawing(d)) {
+			if dirty == nil {
+				dirty = make(map[string]bool)
+			}
+			dirty[b.ID] = true
+		}
+	}
+	return dirty, nil
+}
+
+func reconcileLibraryForSync(localLib Library, localDeleted map[string]int64, remoteByID map[string]Book, remoteDeleted map[string]int64, dirtyLocalDrawings map[string]bool, now int64) syncBookPlan {
+	mergedDeleted := mergeTombstones(localDeleted, remoteDeleted, now)
+	localByID := make(map[string]Book, len(localLib.Books))
+	order := make([]string, 0, len(localLib.Books)+len(remoteByID))
+	seenID := make(map[string]bool, len(localLib.Books)+len(remoteByID))
+	for _, b := range localLib.Books {
+		localByID[b.ID] = b
+		if !seenID[b.ID] {
+			seenID[b.ID] = true
+			order = append(order, b.ID)
+		}
+	}
+	for id := range remoteByID {
+		if !seenID[id] {
+			seenID[id] = true
+			order = append(order, id)
+		}
+	}
+
+	plan := syncBookPlan{
+		mergedBooks:     make([]Book, 0, len(order)),
+		dirtyLocalBooks: make(map[string]bool),
+		remoteOnlyBooks: make(map[string]bool),
+	}
+	for _, id := range order {
+		lb, hasLocal := localByID[id]
+		rb, hasRemote := remoteByID[id]
+		if tombTS := mergedDeleted[id]; tombTS > 0 {
+			localSurvives := hasLocal && (bookMaxUpdatedAt(lb) > tombTS || dirtyLocalDrawings[id])
+			remoteSurvives := hasRemote && bookMaxUpdatedAt(rb) > tombTS
+			if localSurvives || remoteSurvives {
+				delete(mergedDeleted, id)
+				if hasLocal && dirtyLocalDrawings[id] && bookMaxUpdatedAt(lb) <= tombTS {
+					lb.UpdatedAt = max(now, max(lb.UpdatedAt, tombTS+1))
+					plan.dirtyLocalBooks[id] = true
+				}
+				if !localSurvives {
+					hasLocal = false
+				}
+				if !remoteSurvives {
+					hasRemote = false
+				}
+			} else {
+				if hasLocal {
+					plan.deletedLocalBooks = append(plan.deletedLocalBooks, id)
+					hasLocal = false
+				}
+				if hasRemote {
+					plan.toDeleteRemoteBooks = append(plan.toDeleteRemoteBooks, id)
+					hasRemote = false
+				}
+			}
+		}
+		switch {
+		case hasLocal && !hasRemote:
+			plan.mergedBooks = append(plan.mergedBooks, lb)
+			plan.toUploadBooks = append(plan.toUploadBooks, lb)
+		case !hasLocal && hasRemote:
+			plan.mergedBooks = append(plan.mergedBooks, rb)
+			plan.dirtyLocalBooks[id] = true
+			plan.remoteOnlyBooks[id] = true
+			plan.downloadedBooks++
+		case hasLocal && hasRemote:
+			merged, localChanged, remoteChanged := mergeBooksForSync(lb, rb)
+			plan.mergedBooks = append(plan.mergedBooks, merged)
+			if localChanged {
+				plan.dirtyLocalBooks[id] = true
+				plan.downloadedBooks++
+			}
+			if remoteChanged {
+				plan.toUploadBooks = append(plan.toUploadBooks, merged)
+			}
+		}
+	}
+	for _, b := range plan.mergedBooks {
+		delete(mergedDeleted, b.ID)
+	}
+	if len(mergedDeleted) == 0 {
+		mergedDeleted = nil
+	}
+	plan.mergedDeletedBooks = mergedDeleted
+	plan.indexChanged = len(plan.deletedLocalBooks) > 0 ||
+		len(plan.dirtyLocalBooks) > 0 ||
+		len(plan.toUploadBooks) > 0 ||
+		len(plan.toDeleteRemoteBooks) > 0 ||
+		!tombstoneMapsEqual(localDeleted, mergedDeleted)
+	return plan
+}
+
 // TestWebDAV verifies connectivity and credentials against the configured server.
 func TestWebDAV(ctx context.Context, cfg WebDAVConfig) error {
 	base, client, err := cfg.normalize()
@@ -477,7 +624,14 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	}
 
 	s.mu.Lock()
-	localLib, err := s.read()
+	snapRev := s.rev
+	localIdx, _, idxErr := s.readIndex()
+	var localLib Library
+	if idxErr == nil {
+		localLib, err = s.read()
+	} else {
+		err = idxErr
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return WebDAVSyncResult{}, err
@@ -507,12 +661,6 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 		}
 	}
 
-	localByID := make(map[string]Book, len(localLib.Books))
-	localOrder := make([]string, 0, len(localLib.Books))
-	for _, b := range localLib.Books {
-		localByID[b.ID] = b
-		localOrder = append(localOrder, b.ID)
-	}
 	remoteByID := make(map[string]Book)
 	for _, entry := range remoteIdx.Books {
 		fileName := filepath.Base(entry.File)
@@ -531,51 +679,72 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 			continue
 		}
 		remoteByID[rb.ID] = rb
-		if _, exists := localByID[rb.ID]; !exists {
-			localOrder = append(localOrder, rb.ID)
-		}
 	}
+
+	now := webdavNowUnix()
+	serverKey := webdavServerKey(base, cfg.Username)
+	localBaseline := s.readWebDAVDrawingBaseline(serverKey)
+	remoteDeleted := mergeTombstones(remoteManifest.DeletedBooks, remoteIdx.DeletedBooks, now)
+	initialTombstones := mergeTombstones(localIdx.DeletedBooks, remoteDeleted, now)
+	dirtyLocalDrawings, err := s.dirtyLocalDrawingsForTombstones(localLib.Books, initialTombstones, localBaseline)
+	if err != nil {
+		return WebDAVSyncResult{}, err
+	}
+	plan := reconcileLibraryForSync(localLib, localIdx.DeletedBooks, remoteByID, remoteDeleted, dirtyLocalDrawings, now)
 
 	var res WebDAVSyncResult
-	mergedBooks := make([]Book, 0, len(localOrder))
-	toUploadBooks := make([]Book, 0)
-	dirtyLocalBooks := make(map[string]bool)
-	remoteOnlyBooks := make(map[string]bool)
-
-	for _, id := range localOrder {
-		lb, hasLocal := localByID[id]
-		rb, hasRemote := remoteByID[id]
-		switch {
-		case hasLocal && !hasRemote:
-			mergedBooks = append(mergedBooks, lb)
-			toUploadBooks = append(toUploadBooks, lb)
-		case !hasLocal && hasRemote:
-			mergedBooks = append(mergedBooks, rb)
-			dirtyLocalBooks[id] = true
-			remoteOnlyBooks[id] = true
-			res.DownloadedBooks++
-		case hasLocal && hasRemote:
-			merged, localChanged, remoteChanged := mergeBooksForSync(lb, rb)
-			mergedBooks = append(mergedBooks, merged)
-			if localChanged {
-				dirtyLocalBooks[id] = true
-				res.DownloadedBooks++
+	s.mu.Lock()
+	if s.rev != snapRev {
+		liveIdx, _, liveIdxErr := s.readIndex()
+		if liveIdxErr != nil {
+			s.mu.Unlock()
+			return WebDAVSyncResult{}, liveIdxErr
+		}
+		liveLib, liveErr := s.read()
+		if liveErr != nil {
+			s.mu.Unlock()
+			return WebDAVSyncResult{}, liveErr
+		}
+		liveTombstones := mergeTombstones(liveIdx.DeletedBooks, remoteDeleted, now)
+		liveDirtyDrawings, dirtyErr := s.dirtyLocalDrawingsForTombstones(liveLib.Books, liveTombstones, localBaseline)
+		if dirtyErr != nil {
+			s.mu.Unlock()
+			return WebDAVSyncResult{}, dirtyErr
+		}
+		plan = reconcileLibraryForSync(liveLib, liveIdx.DeletedBooks, remoteByID, remoteDeleted, liveDirtyDrawings, now)
+	}
+	if plan.indexChanged {
+		for _, b := range plan.mergedBooks {
+			if !plan.dirtyLocalBooks[b.ID] {
+				continue
 			}
-			if remoteChanged {
-				toUploadBooks = append(toUploadBooks, merged)
+			if err := s.writeBook(b); err != nil {
+				s.mu.Unlock()
+				return WebDAVSyncResult{}, err
 			}
 		}
+		if err := s.writeIndex(makeIndexWithDeleted(plan.mergedBooks, plan.mergedDeletedBooks)); err != nil {
+			s.mu.Unlock()
+			return WebDAVSyncResult{}, err
+		}
+		for _, id := range plan.deletedLocalBooks {
+			_ = os.Remove(filepath.Join(s.booksDir(), bookFileName(id)))
+			s.deleteDrawing(id)
+			s.clearWebDAVDrawingBaselineLocked(drawingFileName(id))
+		}
+		if len(plan.deletedLocalBooks) > 0 {
+			s.gcMedia(plan.mergedBooks)
+			s.gcDocuments(plan.mergedBooks)
+		}
 	}
+	postCommitRev := s.rev
+	s.mu.Unlock()
 
+	res.DownloadedBooks = plan.downloadedBooks
+	mergedBooks := plan.mergedBooks
 	mergedLib := Library{Books: mergedBooks}
-	if len(dirtyLocalBooks) > 0 {
-		s.mu.Lock()
-		writeErr := s.writeAllShards(mergedLib, dirtyLocalBooks)
-		s.mu.Unlock()
-		if writeErr != nil {
-			return WebDAVSyncResult{}, writeErr
-		}
-	}
+	toUploadBooks := plan.toUploadBooks
+	remoteOnlyBooks := plan.remoteOnlyBooks
 
 	// Sync referenced media & PDF documents.
 	mediaSet := map[string]bool{}
@@ -612,8 +781,6 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	}
 
 	// Sync per-book drawings using local per-server baseline hashes & stroke-union merge.
-	serverKey := webdavServerKey(base, cfg.Username)
-	localBaseline := s.readWebDAVDrawingBaseline(serverKey)
 	nextLocalBaseline := make(map[string]string, len(mergedBooks))
 	newDrawingHashes := make(map[string]string, len(mergedBooks))
 	for _, b := range mergedBooks {
@@ -754,22 +921,45 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 		res.UploadedBooks++
 	}
 
-	now := time.Now().Unix()
-	idxBytes, err := json.Marshal(makeIndex(mergedBooks))
+	survivingIDs := make(map[string]bool, len(mergedBooks))
+	for _, b := range mergedBooks {
+		survivingIDs[b.ID] = true
+	}
+	var pendingDeletes []string
+	for _, id := range appendUnique(slices.Clone(remoteManifest.PendingDeletes), plan.toDeleteRemoteBooks) {
+		if id != "" && !survivingIDs[id] && !slices.Contains(pendingDeletes, id) {
+			pendingDeletes = append(pendingDeletes, id)
+		}
+	}
+	for id := range plan.mergedDeletedBooks {
+		if survivingIDs[id] || slices.Contains(pendingDeletes, id) {
+			continue
+		}
+		_, inRemoteBooks := remoteManifest.Books[id]
+		_, inRemoteDrawings := remoteManifest.Drawings[drawingFileName(id)]
+		if inRemoteBooks || inRemoteDrawings {
+			pendingDeletes = append(pendingDeletes, id)
+		}
+	}
+
+	idxBytes, err := json.Marshal(makeIndexWithDeleted(mergedBooks, plan.mergedDeletedBooks))
 	if err != nil {
 		return WebDAVSyncResult{}, err
 	}
-	if len(toUploadBooks) > 0 || len(dirtyLocalBooks) > 0 || len(remoteIdx.Books) != len(mergedBooks) {
+	if len(toUploadBooks) > 0 || len(plan.dirtyLocalBooks) > 0 || len(pendingDeletes) > 0 ||
+		len(remoteIdx.Books) != len(mergedBooks) || !tombstoneMapsEqual(remoteIdx.DeletedBooks, plan.mergedDeletedBooks) {
 		if err := cfg.putBytes(ctx, client, base+"/index.json", idxBytes, "application/json"); err != nil {
 			return WebDAVSyncResult{}, err
 		}
 	}
 
 	nextManifest := webdavManifest{
-		Version:   1,
-		UpdatedAt: now,
-		Books:     make(map[string]webdavBookMeta, len(mergedBooks)),
-		Drawings:  newDrawingHashes,
+		Version:        1,
+		UpdatedAt:      now,
+		Books:          make(map[string]webdavBookMeta, len(mergedBooks)),
+		Drawings:       newDrawingHashes,
+		DeletedBooks:   plan.mergedDeletedBooks,
+		PendingDeletes: pendingDeletes,
 	}
 	for _, b := range mergedBooks {
 		nextManifest.Books[b.ID] = webdavBookMeta{
@@ -782,12 +972,39 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	if err != nil {
 		return WebDAVSyncResult{}, err
 	}
+	// Persist DeletedBooks and PendingDeletes durably BEFORE deleting remote shards.
 	if err := cfg.putBytes(ctx, client, base+"/sync-manifest.json", manifestBytes, "application/json"); err != nil {
 		return WebDAVSyncResult{}, err
+	}
+	if len(pendingDeletes) > 0 {
+		for _, id := range pendingDeletes {
+			if err := cfg.deleteResource(ctx, client, base+"/books/"+bookFileName(id)); err != nil {
+				return WebDAVSyncResult{}, err
+			}
+			if err := cfg.deleteResource(ctx, client, base+"/drawings/"+drawingFileName(id)); err != nil {
+				return WebDAVSyncResult{}, err
+			}
+		}
+		nextManifest.PendingDeletes = nil
+		cleanManifestBytes, err := json.MarshalIndent(nextManifest, "", "  ")
+		if err != nil {
+			return WebDAVSyncResult{}, err
+		}
+		if err := cfg.putBytes(ctx, client, base+"/sync-manifest.json", cleanManifestBytes, "application/json"); err != nil {
+			return WebDAVSyncResult{}, err
+		}
 	}
 	if err := s.writeWebDAVDrawingBaseline(serverKey, nextLocalBaseline); err != nil {
 		return WebDAVSyncResult{}, err
 	}
+
+	s.mu.Lock()
+	if s.rev != postCommitRev {
+		if liveLib, liveErr := s.read(); liveErr == nil {
+			mergedLib = liveLib
+		}
+	}
+	s.mu.Unlock()
 
 	res.Library = mergedLib
 	res.SyncedAt = now
@@ -842,13 +1059,43 @@ func drawingFileName(bookID string) string {
 }
 
 func bookMaxUpdatedAt(b Book) int64 {
-	var best int64
+	best := b.UpdatedAt
 	for _, n := range b.Notes {
 		if n.UpdatedAt > best {
 			best = n.UpdatedAt
 		}
+		if n.ParentUpdatedAt > best {
+			best = n.ParentUpdatedAt
+		}
+	}
+	for _, d := range b.Documents {
+		if d.LastPageUpdatedAt > best {
+			best = d.LastPageUpdatedAt
+		}
+	}
+	for _, ts := range b.DeletedNoteAt {
+		if ts > best {
+			best = ts
+		}
 	}
 	return best
+}
+
+func buildStructuralParentMap(b Book) map[string]string {
+	parent := make(map[string]string, len(b.Notes))
+	for _, id := range b.Roots {
+		if _, exists := parent[id]; !exists {
+			parent[id] = ""
+		}
+	}
+	for _, n := range b.Notes {
+		for _, cid := range n.Children {
+			if _, exists := parent[cid]; !exists {
+				parent[cid] = n.ID
+			}
+		}
+	}
+	return parent
 }
 
 func mergeBooksForSync(local, remote Book) (merged Book, localChanged, remoteChanged bool) {
@@ -858,15 +1105,24 @@ func mergeBooksForSync(local, remote Book) (merged Book, localChanged, remoteCha
 		return local, false, false
 	}
 
+	now := webdavNowUnix()
 	merged = local
 	if bookMaxUpdatedAt(remote) > bookMaxUpdatedAt(local) && remote.Title != "" {
 		merged.Title = remote.Title
 	}
-	merged.Documents, _ = mergeDocuments(local.Documents, remote.Documents)
+	merged.UpdatedAt = max(local.UpdatedAt, remote.UpdatedAt)
+	merged.Documents, _ = mergeDocuments(slices.Clone(local.Documents), remote.Documents)
 	merged.PDFsScanned = local.PDFsScanned || remote.PDFsScanned
 
+	mergedDeletedAt := mergeTombstones(local.DeletedNoteAt, remote.DeletedNoteAt, now)
+	mergedDeletedLegacy := appendUnique(slices.Clone(local.DeletedNotes), remote.DeletedNotes)
+	legacyDeletedSet := make(map[string]bool, len(mergedDeletedLegacy))
+	for _, id := range mergedDeletedLegacy {
+		legacyDeletedSet[id] = true
+	}
+
 	localMap := make(map[string]Note, len(local.Notes))
-	order := make([]string, 0, len(local.Notes))
+	order := make([]string, 0, len(local.Notes)+len(remote.Notes))
 	for _, n := range local.Notes {
 		localMap[n.ID] = n
 		order = append(order, n.ID)
@@ -879,40 +1135,180 @@ func mergeBooksForSync(local, remote Book) (merged Book, localChanged, remoteCha
 		}
 	}
 
+	localParent := buildStructuralParentMap(local)
+	remoteParent := buildStructuralParentMap(remote)
+
 	mergedNotes := make([]Note, 0, len(order))
+	surviving := make(map[string]bool, len(order))
+	canonicalParent := make(map[string]string, len(order))
+	canonicalParentTS := make(map[string]int64, len(order))
+
 	for _, id := range order {
 		ln, hasL := localMap[id]
 		rn, hasR := remoteMap[id]
+		var winner Note
+		remoteWon := false
 		switch {
 		case hasL && !hasR:
-			mergedNotes = append(mergedNotes, ln)
+			winner = ln
 		case !hasL && hasR:
-			mergedNotes = append(mergedNotes, rn)
+			winner = rn
+			remoteWon = true
 		default:
-			winner := ln
-			loser := rn
+			winner = ln
 			if rn.UpdatedAt > ln.UpdatedAt {
 				winner = rn
-				loser = ln
+				remoteWon = true
 			} else if rn.UpdatedAt == ln.UpdatedAt {
 				// Prefer edited note on timestamp ties.
 				lScore := boolScore(ln.TitleEdited) + boolScore(ln.BodyEdited) + boolScore(ln.MetaEdited)
 				rScore := boolScore(rn.TitleEdited) + boolScore(rn.BodyEdited) + boolScore(rn.MetaEdited)
 				if rScore > lScore {
 					winner = rn
-					loser = ln
+					remoteWon = true
 				}
 			}
-			winner.Children = appendUnique(winner.Children, loser.Children)
-			winner.Tags = NormalizeTags(appendUnique(winner.Tags, loser.Tags))
-			if len(winner.MaskRects) == 0 && len(loser.MaskRects) > 0 {
-				winner.MaskRects = slices.Clone(loser.MaskRects)
+		}
+
+		// Filter deleted notes using timestamped tombstones first, legacy list second.
+		if tombTS := mergedDeletedAt[id]; tombTS > 0 {
+			if tombTS >= winner.UpdatedAt {
+				continue
 			}
-			mergedNotes = append(mergedNotes, winner)
+			delete(mergedDeletedAt, id)
+		} else if legacyDeletedSet[id] && !winner.TitleEdited && !winner.BodyEdited && !winner.MetaEdited {
+			continue
+		}
+
+		// Winner-takes-field semantics: removed tags and cleared MaskRects stay removed.
+		winner.Tags = NormalizeTags(winner.Tags)
+		winner.MaskRects = slices.Clone(winner.MaskRects)
+		winner.Children = nil
+
+		var pid string
+		var pts int64
+		switch {
+		case hasL && hasR:
+			if rn.ParentUpdatedAt > ln.ParentUpdatedAt {
+				pid, pts = rn.ParentID, rn.ParentUpdatedAt
+			} else if ln.ParentUpdatedAt > rn.ParentUpdatedAt {
+				pid, pts = ln.ParentID, ln.ParentUpdatedAt
+			} else if ln.ParentUpdatedAt > 0 {
+				pid, pts = winner.ParentID, winner.ParentUpdatedAt
+			} else {
+				if remoteWon {
+					if p, ok := remoteParent[id]; ok {
+						pid = p
+					} else {
+						pid = localParent[id]
+					}
+				} else if p, ok := localParent[id]; ok {
+					pid = p
+				} else {
+					pid = remoteParent[id]
+				}
+			}
+		case hasL:
+			if ln.ParentUpdatedAt > 0 {
+				pid, pts = ln.ParentID, ln.ParentUpdatedAt
+			} else {
+				pid = localParent[id]
+			}
+		default:
+			if rn.ParentUpdatedAt > 0 {
+				pid, pts = rn.ParentID, rn.ParentUpdatedAt
+			} else {
+				pid = remoteParent[id]
+			}
+		}
+		canonicalParent[id] = pid
+		canonicalParentTS[id] = pts
+		surviving[id] = true
+		mergedNotes = append(mergedNotes, winner)
+	}
+
+	// Ensure every canonical parent exists and forms an acyclic single-parent tree.
+	for _, id := range order {
+		if !surviving[id] {
+			continue
+		}
+		p := canonicalParent[id]
+		if p != "" && !surviving[p] {
+			if lp, ok := localParent[id]; ok && lp != "" && surviving[lp] {
+				p = lp
+			} else if rp, ok := remoteParent[id]; ok && rp != "" && surviving[rp] {
+				p = rp
+			} else {
+				p = ""
+			}
+		}
+		if p == id {
+			p = ""
+		}
+		canonicalParent[id] = p
+	}
+	for _, n := range mergedNotes {
+		visited := map[string]bool{n.ID: true}
+		cur := canonicalParent[n.ID]
+		for cur != "" {
+			if visited[cur] {
+				canonicalParent[n.ID] = ""
+				break
+			}
+			visited[cur] = true
+			cur = canonicalParent[cur]
 		}
 	}
+
+	// Rebuild Roots and Children strictly from canonicalParent while preserving sibling order.
+	placed := make(map[string]bool, len(mergedNotes))
+	roots := make([]string, 0, len(local.Roots)+len(remote.Roots))
+	for _, cid := range appendUnique(slices.Clone(local.Roots), remote.Roots) {
+		if surviving[cid] && !placed[cid] && canonicalParent[cid] == "" {
+			placed[cid] = true
+			roots = append(roots, cid)
+		}
+	}
+	childrenByID := make(map[string][]string, len(mergedNotes))
+	for i := range mergedNotes {
+		id := mergedNotes[i].ID
+		mergedNotes[i].ParentID = canonicalParent[id]
+		mergedNotes[i].ParentUpdatedAt = canonicalParentTS[id]
+		candidates := appendUnique(slices.Clone(localMap[id].Children), remoteMap[id].Children)
+		for _, cid := range candidates {
+			if surviving[cid] && !placed[cid] && canonicalParent[cid] == id {
+				placed[cid] = true
+				childrenByID[id] = append(childrenByID[id], cid)
+			}
+		}
+	}
+	for i := range mergedNotes {
+		id := mergedNotes[i].ID
+		if !placed[id] {
+			placed[id] = true
+			if p := canonicalParent[id]; p != "" {
+				childrenByID[p] = append(childrenByID[p], id)
+			} else {
+				roots = append(roots, id)
+			}
+		}
+	}
+	for i := range mergedNotes {
+		mergedNotes[i].Children = childrenByID[mergedNotes[i].ID]
+	}
+
+	if len(mergedDeletedAt) == 0 {
+		mergedDeletedAt = nil
+	}
+	merged.DeletedNoteAt = mergedDeletedAt
+	merged.DeletedNotes = slices.DeleteFunc(mergedDeletedLegacy, func(id string) bool {
+		return surviving[id]
+	})
+	if len(merged.DeletedNotes) == 0 {
+		merged.DeletedNotes = nil
+	}
 	merged.Notes = mergedNotes
-	merged.Roots = appendUnique(merged.Roots, remote.Roots)
+	merged.Roots = roots
 
 	mergedBytes, _ := json.Marshal(merged)
 	localChanged = !bytes.Equal(lbBytes, mergedBytes)

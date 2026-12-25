@@ -203,6 +203,8 @@ type mockWebDAVServer struct {
 	dirs     map[string]bool
 	files    map[string][]byte
 	putCount map[string]int
+	onGet    func(path string)
+	onDelete func(path string) int
 }
 
 func newMockWebDAVServer() (*httptest.Server, *mockWebDAVServer) {
@@ -217,6 +219,12 @@ func newMockWebDAVServer() (*httptest.Server, *mockWebDAVServer) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="dav"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		state.mu.Lock()
+		hook := state.onGet
+		state.mu.Unlock()
+		if r.Method == http.MethodGet && hook != nil {
+			hook(r.URL.Path)
 		}
 		state.mu.Lock()
 		defer state.mu.Unlock()
@@ -248,6 +256,19 @@ func newMockWebDAVServer() (*httptest.Server, *mockWebDAVServer) {
 			state.files[p] = buf.Bytes()
 			state.putCount[p]++
 			w.WriteHeader(http.StatusCreated)
+		case http.MethodDelete:
+			if state.onDelete != nil {
+				if code := state.onDelete(p); code > 0 {
+					http.Error(w, "injected delete error", code)
+					return
+				}
+			}
+			if _, exists := state.files[p]; !exists {
+				http.NotFound(w, r)
+				return
+			}
+			delete(state.files, p)
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -757,16 +778,16 @@ func TestMergeBooksForSyncKeepsReimportedLocalMetadataEdit(t *testing.T) {
 	}
 	mergeBookUpdate(&local, incoming)
 
-	merged, _, remoteChanged := mergeBooksForSync(local, remote)
-	if !remoteChanged {
-		t.Fatal("expected local metadata edit to win over older remote (remoteChanged=true)")
+	merged, localChanged, remoteChanged := mergeBooksForSync(local, remote)
+	if localChanged || !remoteChanged {
+		t.Fatalf("expected local metadata edit to win over older remote without pulling stale tags (localChanged=%v remoteChanged=%v)", localChanged, remoteChanged)
 	}
 	if len(merged.Notes) != 1 || !merged.Notes[0].MetaEdited || merged.Notes[0].Color == nil || *merged.Notes[0].Color != editedCol {
 		t.Fatalf("expected color=%d and MetaEdited=true after sync merge, got %+v", editedCol, merged.Notes)
 	}
-	wantTags := NormalizeTags([]string{"重点", "同步", "物理"})
+	wantTags := []string{"重点", "同步"}
 	if !slices.Equal(merged.Notes[0].Tags, wantTags) {
-		t.Fatalf("expected merged tags %v (without stale reimport tag), got %v", wantTags, merged.Notes[0].Tags)
+		t.Fatalf("expected winner-takes-field tags %v (without resurrecting older remote tag), got %v", wantTags, merged.Notes[0].Tags)
 	}
 }
 
@@ -1200,22 +1221,8 @@ func TestWebDAVDrawingSyncSafetyGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Deleting a book locally clears baseline and re-pulling keeps intact remote drawing.
+	// 2. Remote-only book ignores stale baseline left over from an older client.
 	srvKeyAlice := webdavServerKey(srv.URL+"/dav/FolioSync", "alice")
-	if _, err := storeA.DeleteBook(book.ID); err != nil {
-		t.Fatal(err)
-	}
-	if base := storeA.readWebDAVDrawingBaseline(srvKeyAlice); base[fileKey] != "" {
-		t.Fatalf("expected DeleteBook to remove baseline key %q, got %v", fileKey, base)
-	}
-	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
-	gotRepulled, err := storeA.ReadDrawing(book.ID)
-	if err != nil || len(gotRepulled.Ink) != 2 {
-		t.Fatalf("expected re-pulled book to retain 2 remote strokes, got %+v err=%v", gotRepulled, err)
-	}
-	// Also cover stale baseline entry left over from an older client on remote-only re-pull.
 	storeC := NewStore(t.TempDir())
 	if err := storeC.writeWebDAVDrawingBaseline(srvKeyAlice, map[string]string{fileKey: sha256Hex(remoteAfterErr)}); err != nil {
 		t.Fatal(err)
@@ -1239,6 +1246,30 @@ func TestWebDAVDrawingSyncSafetyGuards(t *testing.T) {
 		if err != nil || len(gotLocal.Ink) != 2 {
 			t.Fatalf("expected local drawing preserved against invalid payload %s, got %+v err=%v", badPayload, gotLocal, err)
 		}
+	}
+
+	// 4. Deleting a book locally clears its drawing baseline and removes remote shard via tombstone.
+	dav.mu.Lock()
+	dav.files["/dav/FolioSync/drawings/"+fileKey] = remoteAfterErr
+	dav.mu.Unlock()
+	if _, err := storeA.DeleteBook(book.ID); err != nil {
+		t.Fatal(err)
+	}
+	if base := storeA.readWebDAVDrawingBaseline(srvKeyAlice); base[fileKey] != "" {
+		t.Fatalf("expected DeleteBook to remove baseline key %q, got %v", fileKey, base)
+	}
+	resAfterDel, err := storeA.SyncWebDAV(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resAfterDel.Library.Books) != 0 {
+		t.Fatalf("expected deleted book not resurrected, got %+v", resAfterDel.Library.Books)
+	}
+	dav.mu.Lock()
+	_, bookStillRemote := dav.files["/dav/FolioSync/books/"+bookFileName(book.ID)]
+	dav.mu.Unlock()
+	if bookStillRemote {
+		t.Fatal("expected deleted book removed from remote WebDAV server")
 	}
 
 	// 4. Same-URL WebDAV account switch must isolate drawing sync baselines by username.
@@ -1308,5 +1339,337 @@ func TestWebDAVDrawingSyncSafetyGuards(t *testing.T) {
 	gotSwitch, err := storeSwitch.ReadDrawing(switchBook.ID)
 	if err != nil || len(gotSwitch.Ink) != 2 {
 		t.Fatalf("expected same-URL account switch to merge {s1,s2} without reusing Alice's baseline, got %+v err=%v", gotSwitch, err)
+	}
+}
+
+func TestWebDAVTombstonesReparentingAndConcurrentWrites(t *testing.T) {
+	now := int64(1700001000)
+	origNow := webdavNowUnix
+	webdavNowUnix = func() int64 { return now }
+	t.Cleanup(func() { webdavNowUnix = origNow })
+
+	srv, dav := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+	ctx := context.Background()
+
+	// Seed Store A with imported notes (p1 -> c1, p2) + user note.
+	storeA, book, _, docID := seedStoreForBackupTest(t, t.TempDir())
+	book.Roots = []string{"p1", "p2"}
+	book.Notes = []Note{
+		{ID: "p1", Title: "父1", Children: []string{"c1"}, UpdatedAt: now},
+		{ID: "p2", Title: "父2", UpdatedAt: now},
+		{ID: "c1", Title: "子1", Tags: []string{"保留", "待删"}, MaskRects: []HighlightRect{{Page: 1, X: 0.1, Y: 0.1, W: 0.2, H: 0.1}}, UpdatedAt: now},
+		{ID: "n1", Title: "待删导入", UpdatedAt: now},
+	}
+	book.Roots = append(book.Roots, "n1")
+	storeA.mu.Lock()
+	if err := storeA.writeAllShards(Library{Books: []Book{book}}, nil); err != nil {
+		storeA.mu.Unlock()
+		t.Fatal(err)
+	}
+	storeA.mu.Unlock()
+	_, userNoteID, err := storeA.AddNoteWithMeta(book.ID, "p1", "用户笔记", "正文", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	storeB := NewStore(t.TempDir())
+	if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Delete imported + user-* notes, remove tag + clear MaskRects, and reparent c1 from p1 -> p2.
+	now += 10
+	if _, err := storeA.DeleteNote(book.ID, "n1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.DeleteNote(book.ID, userNoteID); err != nil {
+		t.Fatal(err)
+	}
+	newParent := "p2"
+	if _, err := storeA.SaveNoteWithMeta(book.ID, "c1", "子1", "已更新", nil, []string{"保留"}, &newParent); err != nil {
+		t.Fatal(err)
+	}
+	storeA.mu.Lock()
+	bk, _, err := storeA.readBookShard(book.ID)
+	if err == nil {
+		if ci := indexNote(&bk, "c1"); ci >= 0 {
+			bk.Notes[ci].MaskRects = nil
+			err = storeA.writeBook(bk)
+		}
+	}
+	storeA.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	resB, err := storeB.SyncWebDAV(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, lib := range map[string]Library{"storeA": func() Library { l, _ := storeA.Read(); return l }(), "storeB": resB.Library} {
+		if len(lib.Books) != 1 {
+			t.Fatalf("%s expected 1 book, got %d", label, len(lib.Books))
+		}
+		b := lib.Books[0]
+		if indexNote(&b, "n1") >= 0 || indexNote(&b, userNoteID) >= 0 {
+			t.Fatalf("%s deleted notes resurrected: %+v", label, b.Notes)
+		}
+		c1 := b.Notes[indexNote(&b, "c1")]
+		if !slices.Equal(c1.Tags, []string{"保留"}) {
+			t.Fatalf("%s removed tag resurrected: %v", label, c1.Tags)
+		}
+		if len(c1.MaskRects) != 0 {
+			t.Fatalf("%s cleared MaskRects resurrected: %+v", label, c1.MaskRects)
+		}
+		p1 := b.Notes[indexNote(&b, "p1")]
+		p2 := b.Notes[indexNote(&b, "p2")]
+		if slices.Contains(b.Roots, "c1") || slices.Contains(p1.Children, "c1") || !slices.Contains(p2.Children, "c1") {
+			t.Fatalf("%s expected c1 strictly under p2, roots=%v p1=%v p2=%v", label, b.Roots, p1.Children, p2.Children)
+		}
+	}
+
+	// 2. Concurrent SaveDocumentPage during slow WebDAV GET survives atomic commit re-merge.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	bookPath := "/dav/FolioSync/books/" + bookFileName(book.ID)
+	dav.mu.Lock()
+	dav.onGet = func(p string) {
+		if p == bookPath {
+			once.Do(func() {
+				close(started)
+				<-release
+			})
+		}
+	}
+	dav.mu.Unlock()
+
+	type syncRes struct {
+		res WebDAVSyncResult
+		err error
+	}
+	done := make(chan syncRes, 1)
+	go func() {
+		r, e := storeA.SyncWebDAV(ctx, cfg)
+		done <- syncRes{r, e}
+	}()
+	<-started
+	now += 20
+	if err := storeA.SaveDocumentPage(book.ID, docID, 9); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	sr := <-done
+	dav.mu.Lock()
+	dav.onGet = nil
+	dav.mu.Unlock()
+	if sr.err != nil {
+		t.Fatalf("concurrent SyncWebDAV failed: %v", sr.err)
+	}
+	if sr.res.Library.Books[0].Documents[0].LastPage != 9 {
+		t.Fatalf("expected concurrent LastPage=9 in returned Library, got %d", sr.res.Library.Books[0].Documents[0].LastPage)
+	}
+	reloadedA, err := storeA.Read()
+	if err != nil || reloadedA.Books[0].Documents[0].LastPage != 9 {
+		t.Fatalf("expected concurrent LastPage=9 persisted on disk, got %+v err=%v", reloadedA.Books, err)
+	}
+
+	// 3. Book deletion tombstone propagates across stores and survives ZIP backup/restore.
+	now += 30
+	if _, err := storeA.DeleteBook(book.ID); err != nil {
+		t.Fatal(err)
+	}
+	var backupBuf bytes.Buffer
+	if err := storeA.ExportBackupZIP(&backupBuf); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(t.TempDir(), "tombstone.zip")
+	if err := os.WriteFile(backupPath, backupBuf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restoredStore := NewStore(t.TempDir())
+	if _, _, err := restoredStore.RestoreBackupZIP(backupPath); err != nil {
+		t.Fatal(err)
+	}
+	restoredStore.mu.Lock()
+	restoredDeleted := restoredStore.readDeletedBooksLocked()
+	restoredStore.mu.Unlock()
+	if restoredDeleted[book.ID] == 0 {
+		t.Fatalf("expected book tombstone preserved through backup/restore, got %v", restoredDeleted)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	resBDel, err := storeB.SyncWebDAV(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resBDel.Library.Books) != 0 {
+		t.Fatalf("expected storeB to remove tombstoned book, got %+v", resBDel.Library.Books)
+	}
+	dav.mu.Lock()
+	_, bookExists := dav.files[bookPath]
+	_, drawExists := dav.files["/dav/FolioSync/drawings/"+drawingFileName(book.ID)]
+	dav.mu.Unlock()
+	if bookExists || drawExists {
+		t.Fatalf("expected remote book and drawing deleted (book=%v draw=%v)", bookExists, drawExists)
+	}
+
+	// 4. 90-day tombstone pruning drops expired book & note tombstones.
+	expiredAt := now + tombstoneRetentionSec + 10
+	if got := pruneTombstones(map[string]int64{"old": now, "fresh": now + 100}, expiredAt); len(got) != 1 || got["fresh"] == 0 {
+		t.Fatalf("expected expired tombstone pruned, got %v", got)
+	}
+}
+
+func TestWebDAVTombstoneConflictAndCrashRecovery(t *testing.T) {
+	now := int64(1700002000)
+	origNow := webdavNowUnix
+	webdavNowUnix = func() int64 { return now }
+	t.Cleanup(func() { webdavNowUnix = origNow })
+	ctx := context.Background()
+
+	s1 := Stroke{Color: "#111111", Width: 2, Points: []InkPoint{{X: 1, Y: 1}}}
+	s2 := Stroke{Color: "#222222", Width: 2, Points: []InkPoint{{X: 2, Y: 2}}}
+
+	// 1. Unsynced offline ink on Device B protects book from remote deletion tombstone.
+	srv, dav := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret", Client: srv.Client()}
+
+	storeA, book, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	if err := storeA.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	storeB := NewStore(t.TempDir())
+	if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Device A deletes the book and publishes tombstone.
+	now += 10
+	if _, err := storeA.DeleteBook(book.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Device B offline adds stroke s2 WITHOUT editing any notes, then syncs.
+	if err := storeB.SaveDrawing(book.ID, Drawing{Ink: []Stroke{s1, s2}}); err != nil {
+		t.Fatal(err)
+	}
+	resB, err := storeB.SyncWebDAV(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resB.Library.Books) != 1 {
+		t.Fatalf("expected unsynced offline ink to rescue book from remote tombstone, got %+v", resB.Library.Books)
+	}
+	gotBDraw, err := storeB.ReadDrawing(book.ID)
+	if err != nil || len(gotBDraw.Ink) != 2 {
+		t.Fatalf("expected both strokes preserved on storeB, got %+v err=%v", gotBDraw, err)
+	}
+	dav.mu.Lock()
+	_, rescuedRemote := dav.files["/dav/FolioSync/books/"+bookFileName(book.ID)]
+	dav.mu.Unlock()
+	if !rescuedRemote {
+		t.Fatal("expected rescued book uploaded back to remote WebDAV server")
+	}
+
+	// 2. reconcileLibraryForSync cancels deletion when the other side is strictly newer than tombstone.
+	stale := Book{ID: "b-race", Title: "旧", UpdatedAt: 100}
+	newer := Book{ID: "b-race", Title: "新", UpdatedAt: 300}
+	planRemoteWins := reconcileLibraryForSync(Library{Books: []Book{stale}}, nil, map[string]Book{"b-race": newer}, map[string]int64{"b-race": 200}, nil, 400)
+	if len(planRemoteWins.deletedLocalBooks) != 0 || len(planRemoteWins.toDeleteRemoteBooks) != 0 || len(planRemoteWins.mergedBooks) != 1 {
+		t.Fatalf("expected newer remote to cancel deletions and survive, got %+v", planRemoteWins)
+	}
+	planLocalWins := reconcileLibraryForSync(Library{Books: []Book{newer}}, map[string]int64{"b-race": 200}, map[string]Book{"b-race": stale}, nil, nil, 400)
+	if len(planLocalWins.deletedLocalBooks) != 0 || len(planLocalWins.toDeleteRemoteBooks) != 0 || len(planLocalWins.mergedBooks) != 1 {
+		t.Fatalf("expected newer local to cancel deletions and survive, got %+v", planLocalWins)
+	}
+
+	// 3. Tombstone & PendingDeletes published BEFORE DELETE; partial drawing DELETE failure retries idempotently.
+	srv2, dav2 := newMockWebDAVServer()
+	defer srv2.Close()
+	cfg2 := WebDAVConfig{BaseURL: srv2.URL + "/dav", Username: "alice", Password: "secret", Client: srv2.Client()}
+	storeC, bookC, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	if err := storeC.SaveDrawing(bookC.ID, Drawing{Ink: []Stroke{s1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeC.SyncWebDAV(ctx, cfg2); err != nil {
+		t.Fatal(err)
+	}
+	now += 20
+	if _, err := storeC.DeleteBook(bookC.ID); err != nil {
+		t.Fatal(err)
+	}
+	drawPath := "/dav/FolioSync/drawings/" + drawingFileName(bookC.ID)
+	bookPath := "/dav/FolioSync/books/" + bookFileName(bookC.ID)
+	sawManifestBeforeDelete := false
+	sawIndexBeforeDelete := false
+	failDrawingDelete := true
+	dav2.mu.Lock()
+	dav2.onDelete = func(p string) int {
+		var m webdavManifest
+		if json.Unmarshal(dav2.files["/dav/FolioSync/sync-manifest.json"], &m) == nil && m.DeletedBooks[bookC.ID] > 0 {
+			sawManifestBeforeDelete = true
+		}
+		var idx libraryIndex
+		if json.Unmarshal(dav2.files["/dav/FolioSync/index.json"], &idx) == nil && idx.DeletedBooks[bookC.ID] > 0 {
+			sawIndexBeforeDelete = true
+		}
+		if p == drawPath && failDrawingDelete {
+			failDrawingDelete = false
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	dav2.mu.Unlock()
+
+	if _, err := storeC.SyncWebDAV(ctx, cfg2); err == nil {
+		t.Fatal("expected first sync to fail on injected drawing DELETE 500")
+	}
+	if !sawManifestBeforeDelete || !sawIndexBeforeDelete {
+		t.Fatalf("expected index & manifest tombstones published BEFORE DELETE (manifest=%v index=%v)", sawManifestBeforeDelete, sawIndexBeforeDelete)
+	}
+	dav2.mu.Lock()
+	var midManifest webdavManifest
+	if err := json.Unmarshal(dav2.files["/dav/FolioSync/sync-manifest.json"], &midManifest); err != nil {
+		dav2.mu.Unlock()
+		t.Fatal(err)
+	}
+	_, bookStillExists := dav2.files[bookPath]
+	_, drawStillExists := dav2.files[drawPath]
+	dav2.mu.Unlock()
+	if !slices.Contains(midManifest.PendingDeletes, bookC.ID) || bookStillExists || !drawStillExists {
+		t.Fatalf("expected PendingDeletes recorded with orphaned drawing still present, pending=%v book=%v draw=%v",
+			midManifest.PendingDeletes, bookStillExists, drawStillExists)
+	}
+
+	// Retry sync clears PendingDeletes and removes orphaned drawing.
+	if _, err := storeC.SyncWebDAV(ctx, cfg2); err != nil {
+		t.Fatalf("expected retry sync to finish pending deletes cleanly, got %v", err)
+	}
+	dav2.mu.Lock()
+	var finalManifest webdavManifest
+	if err := json.Unmarshal(dav2.files["/dav/FolioSync/sync-manifest.json"], &finalManifest); err != nil {
+		dav2.mu.Unlock()
+		t.Fatal(err)
+	}
+	_, drawAfterRetry := dav2.files[drawPath]
+	dav2.mu.Unlock()
+	if len(finalManifest.PendingDeletes) != 0 || drawAfterRetry {
+		t.Fatalf("expected PendingDeletes cleared and remote drawing removed, pending=%v draw=%v",
+			finalManifest.PendingDeletes, drawAfterRetry)
 	}
 }

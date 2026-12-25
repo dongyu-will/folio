@@ -15,15 +15,68 @@ import (
 	"github.com/google/uuid"
 )
 
-const userNotePrefix = "user-"
+const (
+	userNotePrefix              = "user-"
+	tombstoneRetentionSec int64 = 90 * 24 * 60 * 60
+)
+
+var webdavNowUnix = func() int64 { return time.Now().Unix() }
+
+func pruneTombstones(m map[string]int64, now int64) map[string]int64 {
+	if len(m) == 0 {
+		return nil
+	}
+	var out map[string]int64
+	for k, ts := range m {
+		if ts <= 0 || (now > 0 && now-ts > tombstoneRetentionSec) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]int64, len(m))
+		}
+		out[k] = ts
+	}
+	return out
+}
+
+func mergeTombstones(a, b map[string]int64, now int64) map[string]int64 {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	merged := make(map[string]int64, len(a)+len(b))
+	for k, ts := range a {
+		if ts > merged[k] {
+			merged[k] = ts
+		}
+	}
+	for k, ts := range b {
+		if ts > merged[k] {
+			merged[k] = ts
+		}
+	}
+	return pruneTombstones(merged, now)
+}
+
+func tombstoneMapsEqual(a, b map[string]int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
 
 type Library struct {
 	Books []Book `json:"books"`
 }
 
 type libraryIndex struct {
-	Version int         `json:"version"`
-	Books   []bookEntry `json:"books"`
+	Version      int              `json:"version"`
+	Books        []bookEntry      `json:"books"`
+	DeletedBooks map[string]int64 `json:"deletedBooks,omitempty"`
 }
 
 type bookEntry struct {
@@ -37,6 +90,7 @@ type bookEntry struct {
 type Store struct {
 	dir             string
 	mu              sync.Mutex
+	rev             uint64
 	settingsMu      sync.Mutex
 	drawingMu       sync.Mutex
 	drawingJournals map[string]drawingJournal
@@ -153,8 +207,14 @@ func (s *Store) readBookFile(file string) (Book, error) {
 }
 
 func makeIndex(books []Book) libraryIndex {
+	return makeIndexWithDeleted(books, nil)
+}
+
+func makeIndexWithDeleted(books []Book, deleted map[string]int64) libraryIndex {
 	entries := make([]bookEntry, 0, len(books))
+	present := make(map[string]bool, len(books))
 	for _, b := range books {
+		present[b.ID] = true
 		entries = append(entries, bookEntry{
 			ID:           b.ID,
 			Title:        b.Title,
@@ -163,7 +223,26 @@ func makeIndex(books []Book) libraryIndex {
 			File:         bookFileName(b.ID),
 		})
 	}
-	return libraryIndex{Version: 1, Books: entries}
+	pruned := pruneTombstones(deleted, webdavNowUnix())
+	for id := range present {
+		delete(pruned, id)
+	}
+	if len(pruned) == 0 {
+		pruned = nil
+	}
+	return libraryIndex{Version: 1, Books: entries, DeletedBooks: pruned}
+}
+
+func (s *Store) readDeletedBooksLocked() map[string]int64 {
+	data, err := os.ReadFile(s.indexPath())
+	if err != nil {
+		return nil
+	}
+	var idx libraryIndex
+	if err := json.Unmarshal(data, &idx); err != nil {
+		return nil
+	}
+	return pruneTombstones(idx.DeletedBooks, webdavNowUnix())
 }
 
 func (s *Store) writeIndex(idx libraryIndex) error {
@@ -174,7 +253,11 @@ func (s *Store) writeIndex(idx libraryIndex) error {
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return err
 	}
-	return WriteFile(s.indexPath(), data)
+	if err := WriteFile(s.indexPath(), data); err != nil {
+		return err
+	}
+	s.rev++
+	return nil
 }
 
 func (s *Store) writeBook(book Book) error {
@@ -185,19 +268,29 @@ func (s *Store) writeBook(book Book) error {
 	if err := os.MkdirAll(s.booksDir(), 0700); err != nil {
 		return err
 	}
-	return WriteFile(filepath.Join(s.booksDir(), bookFileName(book.ID)), data)
+	if err := WriteFile(filepath.Join(s.booksDir(), bookFileName(book.ID)), data); err != nil {
+		return err
+	}
+	s.rev++
+	return nil
 }
 
 func (s *Store) writeAllShards(library Library, dirty map[string]bool) error {
-	for _, book := range library.Books {
+	deleted := s.readDeletedBooksLocked()
+	now := webdavNowUnix()
+	for i := range library.Books {
+		book := &library.Books[i]
 		if dirty != nil && !dirty[book.ID] {
 			continue
 		}
-		if err := s.writeBook(book); err != nil {
+		if tombTS := deleted[book.ID]; tombTS > 0 {
+			book.UpdatedAt = max(now, max(book.UpdatedAt, tombTS+1))
+		}
+		if err := s.writeBook(*book); err != nil {
 			return err
 		}
 	}
-	return s.writeIndex(makeIndex(library.Books))
+	return s.writeIndex(makeIndexWithDeleted(library.Books, deleted))
 }
 
 func (s *Store) Import(path string) (ImportResult, error) {
@@ -430,7 +523,24 @@ func mergeBookUpdate(target *Book, incoming Book) {
 		incoming.SourceTitle = incoming.Title
 		incoming.Title = target.Title
 	}
-	removeNotes(&incoming, target.DeletedNotes)
+	deletedSet := make(map[string]bool, len(target.DeletedNotes)+len(target.DeletedNoteAt))
+	var deletedIDs []string
+	for _, id := range target.DeletedNotes {
+		if id != "" && !deletedSet[id] {
+			deletedSet[id] = true
+			deletedIDs = append(deletedIDs, id)
+		}
+	}
+	for id := range target.DeletedNoteAt {
+		if id != "" && !deletedSet[id] {
+			deletedSet[id] = true
+			deletedIDs = append(deletedIDs, id)
+		}
+	}
+	removeNotes(&incoming, deletedIDs)
+	if len(target.DeletedNoteAt) > 0 {
+		incoming.DeletedNoteAt = mergeTombstones(incoming.DeletedNoteAt, target.DeletedNoteAt, webdavNowUnix())
+	}
 	oldByID := make(map[string]Note, len(target.Notes))
 	for _, n := range target.Notes {
 		oldByID[n.ID] = n
@@ -532,13 +642,35 @@ func (s *Store) RenameBook(bookID, title string) (Library, error) {
 
 func (s *Store) DeleteNote(bookID, noteID string) (Library, error) {
 	return s.editBook(bookID, func(book *Book) error {
-		if noteID == "" || indexNote(book, noteID) < 0 {
+		idx := indexNote(book, noteID)
+		if noteID == "" || idx < 0 {
 			return errors.New("找不到这条笔记")
 		}
+		now := webdavNowUnix()
+		tombTS := max(now, book.Notes[idx].UpdatedAt)
+		parentID := ""
+		for _, pn := range book.Notes {
+			if slices.Contains(pn.Children, noteID) {
+				parentID = pn.ID
+				break
+			}
+		}
+		splicedChildren := slices.Clone(book.Notes[idx].Children)
 		removeNotes(book, []string{noteID})
-		if !strings.HasPrefix(noteID, userNotePrefix) {
+		for _, cid := range splicedChildren {
+			if ci := indexNote(book, cid); ci >= 0 {
+				book.Notes[ci].ParentID = parentID
+				book.Notes[ci].ParentUpdatedAt = max(now, book.Notes[ci].ParentUpdatedAt+1)
+			}
+		}
+		if book.DeletedNoteAt == nil {
+			book.DeletedNoteAt = make(map[string]int64)
+		}
+		book.DeletedNoteAt[noteID] = tombTS
+		if !strings.HasPrefix(noteID, userNotePrefix) && !slices.Contains(book.DeletedNotes, noteID) {
 			book.DeletedNotes = append(book.DeletedNotes, noteID)
 		}
+		book.UpdatedAt = max(now, book.UpdatedAt)
 		return nil
 	}, true)
 }
@@ -560,12 +692,13 @@ func (s *Store) editBook(bookID string, edit func(*Book) error, collect bool) (L
 	if err := edit(book); err != nil {
 		return Library{}, err
 	}
+	book.UpdatedAt = max(webdavNowUnix(), book.UpdatedAt)
 	if err := s.writeBook(*book); err != nil {
 		return Library{}, err
 	}
 	if oldTitle != book.Title {
 		// The shard owns the current title; keep the index's cached title in sync.
-		if err := s.writeIndex(makeIndex(library.Books)); err != nil {
+		if err := s.writeIndex(makeIndexWithDeleted(library.Books, s.readDeletedBooksLocked())); err != nil {
 			return Library{}, fmt.Errorf("无法更新笔记本索引：%w", err)
 		}
 	}
@@ -659,8 +792,9 @@ func mergeDocuments(previous, incoming []Document) ([]Document, bool) {
 			old.Title = d.Title
 			changed = true
 		}
-		if d.LastPage > 0 && old.LastPage == 0 {
+		if d.LastPage > 0 && (old.LastPage == 0 || d.LastPageUpdatedAt > old.LastPageUpdatedAt) {
 			old.LastPage = d.LastPage
+			old.LastPageUpdatedAt = d.LastPageUpdatedAt
 			changed = true
 		}
 		if len(d.TOC) > 0 && !slices.Equal(old.TOC, d.TOC) {
@@ -714,7 +848,10 @@ func (s *Store) SaveDocumentPage(bookID, docID string, lastPage int) error {
 	for i := range book.Documents {
 		if book.Documents[i].ID == docID {
 			if book.Documents[i].LastPage != lastPage {
+				now := webdavNowUnix()
 				book.Documents[i].LastPage = lastPage
+				book.Documents[i].LastPageUpdatedAt = max(now, book.Documents[i].LastPageUpdatedAt+1)
+				book.UpdatedAt = max(now, book.UpdatedAt)
 				changed = true
 			}
 			break
@@ -813,6 +950,8 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 	if j < 0 {
 		return Library{}, errors.New("找不到这条笔记")
 	}
+	now := webdavNowUnix()
+	n := &book.Notes[j]
 	if newParentID != nil {
 		target := *newParentID
 		if target != "" {
@@ -835,8 +974,10 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 				book.Notes[p].Children = append(book.Notes[p].Children, noteID)
 			}
 		}
+		n = &book.Notes[j]
+		n.ParentID = target
+		n.ParentUpdatedAt = max(now, n.ParentUpdatedAt+1)
 	}
-	n := &book.Notes[j]
 	n.TitleEdited = n.TitleEdited || n.Title != title
 	n.BodyEdited = n.BodyEdited || n.Body != body
 	n.Title, n.Body = title, body
@@ -845,7 +986,8 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 		n.Tags = NormalizeTags(tags)
 		n.MetaEdited = true
 	}
-	n.UpdatedAt = time.Now().Unix()
+	n.UpdatedAt = max(now, n.UpdatedAt)
+	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
 		return Library{}, err
 	}
@@ -874,22 +1016,12 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 	if !found {
 		return Library{}, "", errors.New("找不到此笔记本")
 	}
-	now := time.Now().Unix()
+	now := webdavNowUnix()
 	noteID := userNotePrefix + uuid.NewString()
-	book.Notes = append(book.Notes, Note{
-		ID:          noteID,
-		Title:       title,
-		Body:        body,
-		Color:       cloneColorPtr(color),
-		Tags:        NormalizeTags(tags),
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		TitleEdited: true,
-		BodyEdited:  true,
-		MetaEdited:  true,
-	})
+	actualParent := ""
 	if parentID != "" {
 		if p := indexNote(&book, parentID); p >= 0 {
+			actualParent = parentID
 			book.Notes[p].Children = append(book.Notes[p].Children, noteID)
 		} else {
 			book.Roots = append(book.Roots, noteID)
@@ -897,6 +1029,21 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 	} else {
 		book.Roots = append(book.Roots, noteID)
 	}
+	book.Notes = append(book.Notes, Note{
+		ID:              noteID,
+		Title:           title,
+		Body:            body,
+		Color:           cloneColorPtr(color),
+		Tags:            NormalizeTags(tags),
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		TitleEdited:     true,
+		BodyEdited:      true,
+		MetaEdited:      true,
+		ParentID:        actualParent,
+		ParentUpdatedAt: now,
+	})
+	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
 		return Library{}, "", err
 	}
@@ -948,19 +1095,32 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Library, str
 		return Library{}, "", errors.New("找不到此笔记本")
 	}
 
-	now := time.Now().Unix()
+	now := webdavNowUnix()
 	noteID := userNotePrefix + uuid.NewString()
+	actualParent := ""
+	if in.ParentID != "" {
+		if p := indexNote(&book, in.ParentID); p >= 0 {
+			actualParent = in.ParentID
+			book.Notes[p].Children = append(book.Notes[p].Children, noteID)
+		} else {
+			book.Roots = append(book.Roots, noteID)
+		}
+	} else {
+		book.Roots = append(book.Roots, noteID)
+	}
 	n := Note{
-		ID:          noteID,
-		Title:       title,
-		Clip:        clipName,
-		BookMD5:     in.BookMD5,
-		BookTitle:   in.BookTitle,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		TitleEdited: true,
-		BodyEdited:  true,
-		MetaEdited:  true,
+		ID:              noteID,
+		Title:           title,
+		Clip:            clipName,
+		BookMD5:         in.BookMD5,
+		BookTitle:       in.BookTitle,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		TitleEdited:     true,
+		BodyEdited:      true,
+		MetaEdited:      true,
+		ParentID:        actualParent,
+		ParentUpdatedAt: now,
 	}
 	if in.Page > 0 {
 		page := in.Page
@@ -970,15 +1130,7 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Library, str
 		n.HighlightRects = []HighlightRect{in.Rect}
 	}
 	book.Notes = append(book.Notes, n)
-	if in.ParentID != "" {
-		if p := indexNote(&book, in.ParentID); p >= 0 {
-			book.Notes[p].Children = append(book.Notes[p].Children, noteID)
-		} else {
-			book.Roots = append(book.Roots, noteID)
-		}
-	} else {
-		book.Roots = append(book.Roots, noteID)
-	}
+	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
 		return Library{}, "", err
 	}
@@ -999,9 +1151,16 @@ func (s *Store) DeleteBook(bookID string) (Library, error) {
 	if i < 0 {
 		return Library{}, errors.New("找不到此笔记本")
 	}
-	removedFile := bookFileName(library.Books[i].ID)
+	removedBook := library.Books[i]
+	removedFile := bookFileName(removedBook.ID)
+	now := webdavNowUnix()
+	deleted := s.readDeletedBooksLocked()
+	if deleted == nil {
+		deleted = make(map[string]int64, 1)
+	}
+	deleted[removedBook.ID] = max(now, bookMaxUpdatedAt(removedBook))
 	library.Books = slices.Delete(library.Books, i, i+1)
-	if err := s.writeIndex(makeIndex(library.Books)); err != nil {
+	if err := s.writeIndex(makeIndexWithDeleted(library.Books, deleted)); err != nil {
 		return Library{}, err
 	}
 	_ = os.Remove(filepath.Join(s.booksDir(), removedFile))

@@ -93,44 +93,48 @@ func (c *contextReader) Read(p []byte) (int, error) {
 var backupSuffix = regexp.MustCompile(`\s*\(\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d\)$`)
 
 type Book struct {
-	ID           string     `json:"id"`
-	Title        string     `json:"title"`
-	Source       string     `json:"source"`
-	Roots        []string   `json:"roots"`
-	Notes        []Note     `json:"notes"`
-	MediaVersion int        `json:"mediaVersion,omitempty"`
-	SourceTitle  string     `json:"sourceTitle,omitempty"`
-	DeletedNotes []string   `json:"deletedNotes,omitempty"`
-	Documents    []Document `json:"documents,omitempty"`
-	PDFsScanned  bool       `json:"pdfsScanned,omitempty"`
+	ID            string           `json:"id"`
+	Title         string           `json:"title"`
+	Source        string           `json:"source"`
+	Roots         []string         `json:"roots"`
+	Notes         []Note           `json:"notes"`
+	MediaVersion  int              `json:"mediaVersion,omitempty"`
+	SourceTitle   string           `json:"sourceTitle,omitempty"`
+	DeletedNotes  []string         `json:"deletedNotes,omitempty"`
+	DeletedNoteAt map[string]int64 `json:"deletedNoteAt,omitempty"`
+	UpdatedAt     int64            `json:"updatedAt,omitempty"`
+	Documents     []Document       `json:"documents,omitempty"`
+	PDFsScanned   bool             `json:"pdfsScanned,omitempty"`
 }
 
 type Note struct {
-	ID             string          `json:"id"`
-	Title          string          `json:"title"`
-	Body           string          `json:"body"`
-	Excerpt        string          `json:"excerpt,omitempty"`
-	Page           *int64          `json:"page,omitempty"`
-	Children       []string        `json:"children,omitempty"`
-	Review         string          `json:"review,omitempty"` // Preserved for libraries written by earlier versions.
-	Clip           string          `json:"clip,omitempty"`
-	Blocks         []ContentBlock  `json:"blocks,omitempty"`
-	Color          *int            `json:"color,omitempty"`
-	Style          int             `json:"style,omitempty"`
-	Collapsed      bool            `json:"collapsed,omitempty"`
-	LayoutMode     *int            `json:"layoutMode,omitempty"`
-	HighlightRects []HighlightRect `json:"highlightRects,omitempty"`
-	MaskRects      []HighlightRect `json:"maskRects,omitempty"`
-	BookMD5        string          `json:"bookMD5,omitempty"`
-	BookTitle      string          `json:"bookTitle,omitempty"`
-	CreatedAt      int64           `json:"createdAt,omitempty"`
-	UpdatedAt      int64           `json:"updatedAt,omitempty"`
-	Tags           []string        `json:"tags,omitempty"`
-	Links          []string        `json:"links,omitempty"`
-	TitleEdited    bool            `json:"titleEdited,omitempty"`
-	BodyEdited     bool            `json:"bodyEdited,omitempty"`
-	MetaEdited     bool            `json:"metaEdited,omitempty"`
-	PendingMedia   bool            `json:"-"` // Used only by the temporary import preview.
+	ID              string          `json:"id"`
+	Title           string          `json:"title"`
+	Body            string          `json:"body"`
+	Excerpt         string          `json:"excerpt,omitempty"`
+	Page            *int64          `json:"page,omitempty"`
+	Children        []string        `json:"children,omitempty"`
+	Review          string          `json:"review,omitempty"` // Preserved for libraries written by earlier versions.
+	Clip            string          `json:"clip,omitempty"`
+	Blocks          []ContentBlock  `json:"blocks,omitempty"`
+	Color           *int            `json:"color,omitempty"`
+	Style           int             `json:"style,omitempty"`
+	Collapsed       bool            `json:"collapsed,omitempty"`
+	LayoutMode      *int            `json:"layoutMode,omitempty"`
+	HighlightRects  []HighlightRect `json:"highlightRects,omitempty"`
+	MaskRects       []HighlightRect `json:"maskRects,omitempty"`
+	BookMD5         string          `json:"bookMD5,omitempty"`
+	BookTitle       string          `json:"bookTitle,omitempty"`
+	CreatedAt       int64           `json:"createdAt,omitempty"`
+	UpdatedAt       int64           `json:"updatedAt,omitempty"`
+	Tags            []string        `json:"tags,omitempty"`
+	Links           []string        `json:"links,omitempty"`
+	TitleEdited     bool            `json:"titleEdited,omitempty"`
+	BodyEdited      bool            `json:"bodyEdited,omitempty"`
+	MetaEdited      bool            `json:"metaEdited,omitempty"`
+	ParentID        string          `json:"parentId,omitempty"`
+	ParentUpdatedAt int64           `json:"parentUpdatedAt,omitempty"`
+	PendingMedia    bool            `json:"-"` // Used only by the temporary import preview.
 }
 
 type sourceNote struct {
