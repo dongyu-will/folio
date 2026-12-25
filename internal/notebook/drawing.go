@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type InkPoint struct {
@@ -36,7 +37,22 @@ func (s *Store) canvasPath(bookID string) string {
 	return filepath.Join(s.dir, "drawings", fmt.Sprintf("%x.json", sha256.Sum256([]byte(bookID))))
 }
 
+// DrawingRecovery reports whether ReadDrawingWithRecovery salvaged a valid
+// prefix after isolating damaged checkpoint or journal files.
+// Recovered is true only on the read that performed quarantine; FromSalvage
+// remains true until a clean full-snapshot SaveDrawing replaces the drawing.
+type DrawingRecovery struct {
+	Recovered    bool
+	FromSalvage  bool
+	DroppedCount int
+}
+
 func (s *Store) ReadDrawing(bookID string) (Drawing, error) {
+	drawing, _, err := s.ReadDrawingWithRecovery(bookID)
+	return drawing, err
+}
+
+func (s *Store) ReadDrawingWithRecovery(bookID string) (Drawing, DrawingRecovery, error) {
 	s.drawingMu.Lock()
 	defer s.drawingMu.Unlock()
 	return s.readDrawing(s.canvasPath(bookID))
@@ -44,12 +60,14 @@ func (s *Store) ReadDrawing(bookID string) (Drawing, error) {
 
 type drawingCheckpoint struct {
 	Drawing
-	Sequence uint64 `json:"journalSequence,omitempty"`
+	Sequence  uint64 `json:"journalSequence,omitempty"`
+	Recovered bool   `json:"recovered,omitempty"`
 }
 
 type drawingJournal struct {
 	sequence, checkpoint uint64
 	bytes                int64
+	recovered            bool
 }
 
 type sliceChange[T any] struct {
@@ -82,12 +100,22 @@ func changeSlice[T any](before, after []T, equal func(T, T) bool) *sliceChange[T
 	return &sliceChange[T]{At: first, Remove: oldEnd - first, Insert: after[first:newEnd]}
 }
 
+func (c *sliceChange[T]) validate(targetLen int) error {
+	if c == nil {
+		return nil
+	}
+	if c.At < 0 || c.At > targetLen || c.Remove < 0 || c.Remove > targetLen-c.At {
+		return errors.New("手写日志位置无效")
+	}
+	return nil
+}
+
 func (c *sliceChange[T]) apply(target []T) ([]T, error) {
+	if err := c.validate(len(target)); err != nil {
+		return nil, err
+	}
 	if c == nil {
 		return target, nil
-	}
-	if c.At < 0 || c.At > len(target) || c.Remove < 0 || c.Remove > len(target)-c.At {
-		return nil, errors.New("手写日志位置无效")
 	}
 	return slices.Replace(target, c.At, c.At+c.Remove, c.Insert...), nil
 }
@@ -122,7 +150,22 @@ func diffDrawing(before, after Drawing) drawingChange {
 	return change
 }
 
+func (c drawingChange) validate(d *Drawing) error {
+	if err := c.Ink.validate(len(d.Ink)); err != nil {
+		return err
+	}
+	for key, change := range c.Pages {
+		if err := change.validate(len(d.Pages[key])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c drawingChange) apply(d *Drawing) error {
+	if err := c.validate(d); err != nil {
+		return err
+	}
 	var err error
 	if d.Ink, err = c.Ink.apply(d.Ink); err != nil {
 		return err
@@ -155,47 +198,136 @@ func journalSequence(name string) (uint64, bool) {
 	return seq, err == nil && seq > 0
 }
 
-func (s *Store) readDrawing(path string) (Drawing, error) {
+func (s *Store) quarantineDrawingFiles(basePath string, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	root := filepath.Join(s.dir, "drawings", ".quarantine")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return err
+	}
+	stem := strings.TrimSuffix(filepath.Base(basePath), ".json")
+	stamp := time.Now().UTC().Format("20060102-150405.000000000")
+	destDir, err := os.MkdirTemp(root, stem+"-"+stamp+"-*")
+	if err != nil {
+		return err
+	}
+	for _, src := range files {
+		if err := os.Rename(src, filepath.Join(destDir, filepath.Base(src))); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) nextDrawingSequenceLocked(path string) uint64 {
+	seq := s.drawingJournals[path].sequence
+	if data, err := os.ReadFile(path); err == nil {
+		var base drawingCheckpoint
+		if json.Unmarshal(data, &base) == nil && base.Sequence > seq {
+			seq = base.Sequence
+		}
+	}
+	if entries, err := os.ReadDir(journalDir(path)); err == nil {
+		for _, entry := range entries {
+			if s, ok := journalSequence(entry.Name()); ok && s > seq {
+				seq = s
+			}
+		}
+	}
+	return seq
+}
+
+func (s *Store) readDrawing(path string) (Drawing, DrawingRecovery, error) {
+	dir := journalDir(path)
 	var base drawingCheckpoint
+	baseCorrupt := false
 	if data, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(data, &base); err != nil {
-			return Drawing{}, fmt.Errorf("无法读取手写数据：%w", err)
+			baseCorrupt = true
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return Drawing{}, err
+		return Drawing{}, DrawingRecovery{}, err
 	}
-	state := drawingJournal{sequence: base.Sequence, checkpoint: base.Sequence}
-	dir := journalDir(path)
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return Drawing{}, err
+		return Drawing{}, DrawingRecovery{}, err
 	}
-	for _, entry := range entries {
+	if baseCorrupt {
+		seq := s.drawingJournals[path].sequence
+		quarantined := []string{path}
+		for _, entry := range entries {
+			if entrySeq, ok := journalSequence(entry.Name()); ok {
+				if entrySeq > seq {
+					seq = entrySeq
+				}
+				quarantined = append(quarantined, filepath.Join(dir, entry.Name()))
+			}
+		}
+		if err := s.quarantineDrawingFiles(path, quarantined); err != nil {
+			return Drawing{}, DrawingRecovery{}, err
+		}
+		if err := s.writeDrawingCheckpointWithFlag(path, Drawing{}, seq, true); err != nil {
+			return Drawing{}, DrawingRecovery{}, err
+		}
+		if s.drawingJournals == nil {
+			s.drawingJournals = make(map[string]drawingJournal)
+		}
+		s.drawingJournals[path] = drawingJournal{sequence: seq, checkpoint: seq, recovered: true}
+		return Drawing{}, DrawingRecovery{Recovered: true, FromSalvage: true, DroppedCount: len(quarantined)}, nil
+	}
+
+	state := drawingJournal{sequence: base.Sequence, checkpoint: base.Sequence, recovered: base.Recovered}
+	corruptAt := -1
+	for i, entry := range entries {
 		seq, ok := journalSequence(entry.Name())
 		if !ok || seq <= base.Sequence {
 			continue
 		}
 		if seq != state.sequence+1 {
-			return Drawing{}, errors.New("手写日志有缺失的记录")
+			corruptAt = i
+			break
 		}
 		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return Drawing{}, err
+			return Drawing{}, DrawingRecovery{}, err
 		}
 		var change drawingChange
 		if err := json.Unmarshal(data, &change); err != nil {
-			return Drawing{}, fmt.Errorf("无法读取手写日志：%w", err)
+			corruptAt = i
+			break
 		}
 		if err := change.apply(&base.Drawing); err != nil {
-			return Drawing{}, err
+			corruptAt = i
+			break
 		}
 		state.sequence, state.bytes = seq, state.bytes+int64(len(data))
+	}
+	if corruptAt >= 0 {
+		var tailFiles []string
+		for _, entry := range entries[corruptAt:] {
+			if seq, ok := journalSequence(entry.Name()); ok && seq > state.sequence {
+				tailFiles = append(tailFiles, filepath.Join(dir, entry.Name()))
+			}
+		}
+		if err := s.quarantineDrawingFiles(path, tailFiles); err != nil {
+			return Drawing{}, DrawingRecovery{}, err
+		}
+		if err := s.writeDrawingCheckpointWithFlag(path, base.Drawing, state.sequence, true); err != nil {
+			return Drawing{}, DrawingRecovery{}, err
+		}
+		state.checkpoint, state.bytes, state.recovered = state.sequence, 0, true
+		if s.drawingJournals == nil {
+			s.drawingJournals = make(map[string]drawingJournal)
+		}
+		s.drawingJournals[path] = state
+		return base.Drawing, DrawingRecovery{Recovered: true, FromSalvage: true, DroppedCount: len(tailFiles)}, nil
 	}
 	if s.drawingJournals == nil {
 		s.drawingJournals = make(map[string]drawingJournal)
 	}
 	s.drawingJournals[path] = state
-	return base.Drawing, nil
+	return base.Drawing, DrawingRecovery{FromSalvage: state.recovered}, nil
 }
 
 // SaveDrawingChange persists the transition from the last saved state.
@@ -214,7 +346,7 @@ func (s *Store) SaveDrawingChange(bookID string, before, after Drawing) error {
 	path := s.canvasPath(bookID)
 	state, ok := s.drawingJournals[path]
 	if !ok {
-		if _, err := s.readDrawing(path); err != nil {
+		if _, _, err := s.readDrawing(path); err != nil {
 			return err
 		}
 		state = s.drawingJournals[path]
@@ -229,7 +361,7 @@ func (s *Store) SaveDrawingChange(bookID string, before, after Drawing) error {
 	}
 	state.sequence, state.bytes = seq, state.bytes+int64(len(data))
 	// Each patch is already durable. A checkpoint only limits recovery work.
-	if (seq-state.checkpoint >= 128 && seq%32 == 0 || state.bytes > 8<<20 && seq%8 == 0) && s.writeDrawingCheckpoint(path, after, seq) == nil {
+	if (seq-state.checkpoint >= 128 && seq%32 == 0 || state.bytes > 8<<20 && seq%8 == 0) && s.writeDrawingCheckpointWithFlag(path, after, seq, state.recovered) == nil {
 		state.checkpoint, state.bytes = seq, 0
 	}
 	s.drawingJournals[path] = state
@@ -240,21 +372,24 @@ func (s *Store) SaveDrawing(bookID string, drawing Drawing) error {
 	s.drawingMu.Lock()
 	defer s.drawingMu.Unlock()
 	path := s.canvasPath(bookID)
-	if _, ok := s.drawingJournals[path]; !ok {
-		if _, err := s.readDrawing(path); err != nil {
-			return err
-		}
-	}
-	seq := s.drawingJournals[path].sequence
+	// Bypass readDrawing so full-snapshot overwrites (e.g. WebDAV repair) recover corrupt journals directly.
+	seq := s.nextDrawingSequenceLocked(path)
 	if err := s.writeDrawingCheckpoint(path, drawing, seq); err != nil {
 		return err
+	}
+	if s.drawingJournals == nil {
+		s.drawingJournals = make(map[string]drawingJournal)
 	}
 	s.drawingJournals[path] = drawingJournal{sequence: seq, checkpoint: seq}
 	return nil
 }
 
 func (s *Store) writeDrawingCheckpoint(path string, drawing Drawing, seq uint64) error {
-	data, err := json.Marshal(drawingCheckpoint{Drawing: drawing, Sequence: seq})
+	return s.writeDrawingCheckpointWithFlag(path, drawing, seq, false)
+}
+
+func (s *Store) writeDrawingCheckpointWithFlag(path string, drawing Drawing, seq uint64, recovered bool) error {
+	data, err := json.Marshal(drawingCheckpoint{Drawing: drawing, Sequence: seq, Recovered: recovered})
 	if err != nil {
 		return err
 	}

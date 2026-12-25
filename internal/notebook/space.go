@@ -25,6 +25,11 @@ func formatSpaceBytes(n int64) string {
 	}
 }
 
+// CheckAvailableSpace verifies that dir has room for needed bytes plus a safety reserve.
+func CheckAvailableSpace(dir string, needed int64) error {
+	return checkAvailableSpace(dir, needed)
+}
+
 func checkAvailableSpace(dir string, needed int64) error {
 	if needed <= 0 {
 		return nil

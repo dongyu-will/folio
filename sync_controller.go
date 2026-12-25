@@ -64,6 +64,9 @@ func (a *workspace) exportBackup() {
 	a.showProgress("正在打包整库备份…")
 	a.work(func() func() {
 		a.drawingWrites.wait()
+		if err := notebook.CheckAvailableSpace(os.TempDir(), a.store.StorageBytes()); err != nil {
+			return func() { a.showError(err) }
+		}
 		tmp, err := os.CreateTemp("", "folio-backup-*.zip")
 		if err != nil {
 			return func() { a.showError(err) }
@@ -134,22 +137,31 @@ func (a *workspace) restoreBackup() {
 				a.showError(err)
 				return
 			}
-			a.releaseMemoryCaches()
-			a.settings = restoredSettings
-			a.shortcutRev++
-			syncAppTheme(restoredSettings.Appearance)
-			a.webdavURL = restoredSettings.WebDAVURL
-			a.webdavUser = restoredSettings.WebDAVUsername
-			a.preferencesOpen = false
-			targetID := restoredSettings.LastBookID
-			if targetID == "" && len(lib.Books) > 0 {
-				targetID = lib.Books[0].ID
-			}
-			a.setLibrary(lib, targetID)
-			a.refreshStorageBytes()
-			a.showMessage("已从备份恢复笔记库", false)
+			a.applyRestoredLibrary(lib, restoredSettings)
 		}
 	})
+}
+
+func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings notebook.Settings) {
+	// Discard queued/failed pre-restore ink jobs so neither latest() nor OnQuit flush() replays stale strokes.
+	a.drawingWrites.reset()
+	a.releaseMemoryCaches()
+	a.settings = restoredSettings
+	a.shortcutRev++
+	syncAppTheme(restoredSettings.Appearance)
+	a.webdavURL = restoredSettings.WebDAVURL
+	a.webdavUser = restoredSettings.WebDAVUsername
+	a.preferencesOpen = false
+	targetID := restoredSettings.LastBookID
+	if targetID == "" && len(lib.Books) > 0 {
+		targetID = lib.Books[0].ID
+	}
+	// Clear bookID so setLibrary always runs loadDrawing and resetPDF even for the same book or topic key.
+	a.bookID = ""
+	a.setLibrary(lib, targetID)
+	a.refreshStorageBytes()
+	a.showMessage("已从备份恢复笔记库", false)
+	a.notifyAll()
 }
 
 func (a *workspace) testWebDAVConnection() {

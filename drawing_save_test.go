@@ -54,3 +54,34 @@ func TestDrawingWriterRecoversFailedSaveAndPreservesOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestDrawingWriterResetClearsFailedJobs(t *testing.T) {
+	dir := t.TempDir()
+	store := notebook.NewStore(dir)
+	drawingsDir := filepath.Join(dir, "drawings")
+	if err := os.WriteFile(drawingsDir, []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writer := &drawingWriter{}
+	const id = "book-a"
+	stale := notebook.Drawing{Ink: []inkStroke{{Points: []inkPoint{{X: 42}}}}}
+	writer.enqueue(store, drawingSave{bookID: id, after: stale}, func(error) {})
+	writer.wait()
+	if _, ok := writer.latest(id); !ok {
+		t.Fatal("expected failed job visible before reset")
+	}
+	writer.reset()
+	if _, ok := writer.latest(id); ok {
+		t.Fatal("expected latest() empty after reset")
+	}
+	if err := os.Remove(drawingsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.flush(store); err != nil {
+		t.Fatalf("flush after reset failed: %v", err)
+	}
+	got, err := store.ReadDrawing(id)
+	if err != nil || len(got.Ink) != 0 {
+		t.Fatalf("expected no stale strokes replayed after reset, got=%+v err=%v", got, err)
+	}
+}

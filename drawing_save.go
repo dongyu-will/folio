@@ -115,6 +115,14 @@ func (w *drawingWriter) forget(bookID string) {
 	delete(w.failed, drawingKey(bookID))
 }
 
+func (w *drawingWriter) reset() {
+	w.wait()
+	w.mu.Lock()
+	w.waiting = nil
+	w.failed = nil
+	w.mu.Unlock()
+}
+
 func (w *drawingWriter) flush(store *notebook.Store) error {
 	w.wait()
 	w.mu.Lock()

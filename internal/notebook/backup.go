@@ -24,6 +24,43 @@ type backupManifest struct {
 
 var backupDirs = []string{"books", "drawings", "media", "documents"}
 
+var (
+	backupMaxEntries    = 50000
+	backupMaxEntryBytes = int64(2 << 30) // 2 GiB per entry
+	backupMaxTotalBytes = int64(8 << 30) // 8 GiB cumulative archive cap
+	backupRenameFn      = os.Rename
+	backupPostSwapHook  func() error
+)
+
+type backupBudget struct {
+	entries int
+	total   int64
+}
+
+func (b *backupBudget) add(size int64, export bool) error {
+	if b.entries >= backupMaxEntries {
+		if export {
+			return errors.New("笔记库文件数量过多，超出备份上限")
+		}
+		return errors.New("备份包含的文件数量过多，已取消恢复")
+	}
+	if size < 0 || size > backupMaxEntryBytes {
+		if export {
+			return errors.New("笔记库存在单个文件过大，超出备份上限")
+		}
+		return errors.New("备份中存在单个文件过大，已取消恢复")
+	}
+	if size > backupMaxTotalBytes-b.total {
+		if export {
+			return errors.New("笔记库总大小超出备份上限")
+		}
+		return errors.New("备份解压后总大小超出上限，已取消恢复")
+	}
+	b.entries++
+	b.total += size
+	return nil
+}
+
 // ExportBackupZIP writes a full self-contained archive of the library index,
 // book shards, normalized drawings, settings, media attachments, and PDFs.
 func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
@@ -66,7 +103,11 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 		}
 	}()
 
+	var budget backupBudget
 	writeBytes := func(name string, data []byte, method uint16) error {
+		if err := budget.add(int64(len(data)), true); err != nil {
+			return err
+		}
 		return writeZipBytes(zw, name, data, method, time.Now())
 	}
 	writeJSON := func(name string, v any) error {
@@ -117,25 +158,25 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 				continue
 			}
 			seenDrawings[baseFile] = true
-			drawing, err := s.readDrawing(filepath.Join(drawingsDir, baseFile))
+			drawing, _, err := s.readDrawing(filepath.Join(drawingsDir, baseFile))
 			if err != nil {
 				return fmt.Errorf("读取手写数据失败：%w", err)
 			}
 			if err := writeJSON("drawings/"+baseFile, drawing); err != nil {
-				return err
+				return mapDiskSpaceError(err)
 			}
 		}
 	}
 
-	if err := copyDirToZip(zw, s.mediaDir(), "media", zip.Store); err != nil {
-		return err
+	if err := copyDirToZip(zw, s.mediaDir(), "media", zip.Store, &budget); err != nil {
+		return mapDiskSpaceError(err)
 	}
-	if err := copyDirToZip(zw, filepath.Join(s.dir, "documents"), "documents", zip.Store); err != nil {
-		return err
+	if err := copyDirToZip(zw, filepath.Join(s.dir, "documents"), "documents", zip.Store, &budget); err != nil {
+		return mapDiskSpaceError(err)
 	}
 
 	zwClosed = true
-	return zw.Close()
+	return mapDiskSpaceError(zw.Close())
 }
 
 func writeZipBytes(zw *zip.Writer, name string, data []byte, method uint16, mod time.Time) error {
@@ -151,7 +192,7 @@ func writeZipBytes(zw *zip.Writer, name string, data []byte, method uint16, mod 
 	return err
 }
 
-func copyDirToZip(zw *zip.Writer, diskDir, zipPrefix string, method uint16) error {
+func copyDirToZip(zw *zip.Writer, diskDir, zipPrefix string, method uint16, budget *backupBudget) error {
 	entries, err := os.ReadDir(diskDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -167,6 +208,9 @@ func copyDirToZip(zw *zip.Writer, diskDir, zipPrefix string, method uint16) erro
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
+		if err := budget.add(info.Size(), true); err != nil {
+			return err
+		}
 		f, err := os.Open(filepath.Join(diskDir, entry.Name()))
 		if err != nil {
 			return err
@@ -180,10 +224,18 @@ func copyDirToZip(zw *zip.Writer, diskDir, zipPrefix string, method uint16) erro
 			_ = f.Close()
 			return err
 		}
-		_, copyErr := io.Copy(w, f)
+		limit := min(backupMaxEntryBytes, backupMaxTotalBytes-(budget.total-info.Size()))
+		n, copyErr := io.Copy(w, io.LimitReader(f, limit+1))
 		if err := errors.Join(copyErr, f.Close()); err != nil {
 			return err
 		}
+		if n > limit {
+			if n > backupMaxEntryBytes {
+				return errors.New("笔记库存在单个文件过大，超出备份上限")
+			}
+			return errors.New("笔记库总大小超出备份上限")
+		}
+		budget.total += n - info.Size()
 	}
 	return nil
 }
@@ -229,22 +281,15 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	}
 	defer r.Close()
 
+	if len(r.File) > backupMaxEntries {
+		return Library{}, Settings{}, errors.New("备份包含的文件数量过多，已取消恢复")
+	}
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return Library{}, Settings{}, err
 	}
-	stageDir, err := os.MkdirTemp(s.dir, ".mgnote-restore-*")
-	if err != nil {
-		return Library{}, Settings{}, err
-	}
-	defer os.RemoveAll(stageDir)
 
-	for _, sub := range backupDirs {
-		if err := os.MkdirAll(filepath.Join(stageDir, sub), 0700); err != nil {
-			return Library{}, Settings{}, err
-		}
-	}
-
-	var hasIndex bool
+	var declaredTotal int64
+	seen := make(map[string]bool, len(r.File))
 	for _, f := range r.File {
 		if f.FileInfo().IsDir() {
 			cleanDir := strings.TrimSuffix(f.Name, "/")
@@ -260,12 +305,50 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		if !ok {
 			return Library{}, Settings{}, fmt.Errorf("备份包含非法或不受支持的路径：%s", f.Name)
 		}
+		if seen[rel] {
+			return Library{}, Settings{}, fmt.Errorf("备份包含重复文件：%s", rel)
+		}
+		seen[rel] = true
+		if f.UncompressedSize64 > uint64(backupMaxEntryBytes) {
+			return Library{}, Settings{}, errors.New("备份中存在单个文件过大，已取消恢复")
+		}
+		if f.UncompressedSize64 > uint64(backupMaxTotalBytes)-uint64(declaredTotal) {
+			return Library{}, Settings{}, errors.New("备份解压后总大小超出上限，已取消恢复")
+		}
+		declaredTotal += int64(f.UncompressedSize64)
+	}
+	if err := checkAvailableSpace(s.dir, declaredTotal); err != nil {
+		return Library{}, Settings{}, err
+	}
+
+	stageDir, err := os.MkdirTemp(s.dir, ".mgnote-restore-*")
+	if err != nil {
+		return Library{}, Settings{}, mapDiskSpaceError(err)
+	}
+	defer os.RemoveAll(stageDir)
+
+	for _, sub := range backupDirs {
+		if err := os.MkdirAll(filepath.Join(stageDir, sub), 0700); err != nil {
+			return Library{}, Settings{}, mapDiskSpaceError(err)
+		}
+	}
+
+	remainingTotal := backupMaxTotalBytes
+	var hasIndex bool
+	for _, f := range r.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		rel, ok := validateBackupEntryName(f.Name)
+		if !ok {
+			return Library{}, Settings{}, fmt.Errorf("备份包含非法或不受支持的路径：%s", f.Name)
+		}
 		dst := filepath.Join(stageDir, filepath.FromSlash(rel))
 		if !strings.HasPrefix(dst, stageDir+string(filepath.Separator)) {
 			return Library{}, Settings{}, fmt.Errorf("备份路径越界：%s", f.Name)
 		}
 
-		if err := extractBackupZipFile(f, dst); err != nil {
+		if err := extractBackupZipFile(f, dst, &remainingTotal); err != nil {
 			return Library{}, Settings{}, err
 		}
 		if rel == "index.json" {
@@ -281,6 +364,8 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		if err := json.Unmarshal(manifestData, &m); err != nil || m.Version > 1 {
 			return Library{}, Settings{}, errors.New("备份版本不受当前版本支持")
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Library{}, Settings{}, err
 	}
 	idxData, err := os.ReadFile(filepath.Join(stageDir, "index.json"))
 	if err != nil {
@@ -291,7 +376,10 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		return Library{}, Settings{}, fmt.Errorf("备份索引损坏：%w", err)
 	}
 	for _, entry := range idx.Books {
-		bookPath := filepath.Join(stageDir, "books", filepath.Base(entry.File))
+		if entry.File == "" || entry.File != filepath.Base(entry.File) {
+			return Library{}, Settings{}, errors.New("无效的笔记本索引路径")
+		}
+		bookPath := filepath.Join(stageDir, "books", entry.File)
 		data, err := os.ReadFile(bookPath)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -304,6 +392,31 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 			return Library{}, Settings{}, fmt.Errorf("备份笔记文件损坏：%w", err)
 		}
 	}
+	if settingsData, err := os.ReadFile(filepath.Join(stageDir, "settings.json")); err == nil {
+		var s Settings
+		if err := json.Unmarshal(settingsData, &s); err != nil {
+			return Library{}, Settings{}, fmt.Errorf("备份设置文件损坏：%w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Library{}, Settings{}, err
+	}
+	if entries, err := os.ReadDir(filepath.Join(stageDir, "drawings")); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(stageDir, "drawings", entry.Name()))
+			if err != nil {
+				return Library{}, Settings{}, err
+			}
+			var d drawingCheckpoint
+			if err := json.Unmarshal(data, &d); err != nil {
+				return Library{}, Settings{}, fmt.Errorf("备份手写文件损坏：%w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Library{}, Settings{}, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -314,52 +427,90 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 
 	backupOldDir, err := os.MkdirTemp(s.dir, ".mgnote-old-*")
 	if err != nil {
-		return Library{}, Settings{}, err
+		return Library{}, Settings{}, mapDiskSpaceError(err)
 	}
-	defer os.RemoveAll(backupOldDir)
 
 	swapTargets := []string{"index.json", "settings.json", "books", "drawings", "media", "documents"}
+	prevJournals := s.drawingJournals
+	var movedToOld []string
+	var promoted []string
+	rollback := func() error {
+		var errs []error
+		for i := len(promoted) - 1; i >= 0; i-- {
+			name := promoted[i]
+			dst := filepath.Join(s.dir, name)
+			if err := backupRenameFn(dst, filepath.Join(stageDir, name)); err != nil {
+				if rmErr := os.RemoveAll(dst); rmErr != nil {
+					errs = append(errs, errors.Join(err, rmErr))
+				}
+			}
+		}
+		for i := len(movedToOld) - 1; i >= 0; i-- {
+			name := movedToOld[i]
+			if err := backupRenameFn(filepath.Join(backupOldDir, name), filepath.Join(s.dir, name)); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if len(errs) == 0 {
+			s.drawingJournals = prevJournals
+		}
+		return errors.Join(errs...)
+	}
+	failWithRollback := func(cause error) (Library, Settings, error) {
+		if rbErr := rollback(); rbErr != nil {
+			// Keep backupOldDir on disk so the user can recover prior data manually.
+			return Library{}, Settings{}, fmt.Errorf("恢复备份失败且回滚未完全完成，原数据已保留在 %s：%w", backupOldDir, errors.Join(cause, rbErr))
+		}
+		_ = os.RemoveAll(backupOldDir)
+		return Library{}, Settings{}, cause
+	}
+
 	for _, name := range swapTargets {
 		dst := filepath.Join(s.dir, name)
 		oldDst := filepath.Join(backupOldDir, name)
 		if _, err := os.Stat(dst); err == nil {
-			if err := os.Rename(dst, oldDst); err != nil {
-				return Library{}, Settings{}, err
+			if err := backupRenameFn(dst, oldDst); err != nil {
+				return failWithRollback(err)
 			}
+			movedToOld = append(movedToOld, name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return failWithRollback(err)
 		}
 		src := filepath.Join(stageDir, name)
 		if _, err := os.Stat(src); err == nil {
-			if err := os.Rename(src, dst); err != nil {
-				// Best-effort rollback of previous targets.
-				for _, prev := range swapTargets {
-					if _, serr := os.Stat(filepath.Join(backupOldDir, prev)); serr == nil {
-						_ = os.RemoveAll(filepath.Join(s.dir, prev))
-						_ = os.Rename(filepath.Join(backupOldDir, prev), filepath.Join(s.dir, prev))
-					}
-				}
-				return Library{}, Settings{}, err
+			if err := backupRenameFn(src, dst); err != nil {
+				return failWithRollback(err)
 			}
+			promoted = append(promoted, name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return failWithRollback(err)
 		}
 	}
-	_ = os.Remove(s.legacyPath())
 	s.drawingJournals = nil
 
+	if backupPostSwapHook != nil {
+		if err := backupPostSwapHook(); err != nil {
+			return failWithRollback(err)
+		}
+	}
 	lib, err := s.read()
 	if err != nil {
-		return Library{}, Settings{}, err
+		return failWithRollback(err)
 	}
 	var settings Settings
 	if data, err := os.ReadFile(filepath.Join(s.dir, "settings.json")); err == nil {
 		if err := json.Unmarshal(data, &settings); err != nil {
-			return Library{}, Settings{}, fmt.Errorf("无法读取备份设置：%w", err)
+			return failWithRollback(fmt.Errorf("无法读取备份设置：%w", err))
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return Library{}, Settings{}, fmt.Errorf("无法读取备份设置：%w", err)
+		return failWithRollback(fmt.Errorf("无法读取备份设置：%w", err))
 	}
+	_ = os.Remove(s.legacyPath())
+	_ = os.RemoveAll(backupOldDir)
 	return lib, settings, nil
 }
 
-func extractBackupZipFile(f *zip.File, dst string) error {
+func extractBackupZipFile(f *zip.File, dst string, remainingTotal *int64) error {
 	rc, err := f.Open()
 	if err != nil {
 		return err
@@ -367,8 +518,22 @@ func extractBackupZipFile(f *zip.File, dst string) error {
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		_ = rc.Close()
-		return err
+		return mapDiskSpaceError(err)
 	}
-	_, copyErr := io.Copy(out, rc)
-	return errors.Join(copyErr, out.Close(), rc.Close())
+	limit := min(backupMaxEntryBytes, *remainingTotal)
+	n, copyErr := io.Copy(out, io.LimitReader(rc, limit+1))
+	closeErr := errors.Join(out.Close(), rc.Close())
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(dst)
+		return mapDiskSpaceError(errors.Join(copyErr, closeErr))
+	}
+	if n > limit {
+		_ = os.Remove(dst)
+		if n > backupMaxEntryBytes {
+			return errors.New("备份中存在单个文件过大，已取消恢复")
+		}
+		return errors.New("备份解压后总大小超出上限，已取消恢复")
+	}
+	*remainingTotal -= n
+	return nil
 }

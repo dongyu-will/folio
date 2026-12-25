@@ -264,22 +264,34 @@ func TestSaveDocumentFromPathMovesAndDeduplicates(t *testing.T) {
 func TestCleanupStaleTempFiles(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	for _, sub := range []string{"documents", "books", "media"} {
+	for _, sub := range []string{"documents", "books", "media", "drawings"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	jDir := filepath.Join(dir, "drawings", "abc123.journal")
+	qDir := filepath.Join(dir, "drawings", ".quarantine", "abc123-old")
+	if err := os.MkdirAll(jDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(qDir, 0700); err != nil {
+		t.Fatal(err)
 	}
 	oldTmp := filepath.Join(dir, "documents", ".pdf-stale")
 	freshTmp := filepath.Join(dir, "documents", ".pdf-fresh")
 	realPDF := filepath.Join(dir, "documents", strings.Repeat("a", 64)+".pdf")
 	oldMetaTmp := filepath.Join(dir, "books", ".mgnote-old")
-	for _, p := range []string{oldTmp, freshTmp, realPDF, oldMetaTmp} {
+	oldDrawTmp := filepath.Join(dir, "drawings", ".mgnote-draw-stale")
+	oldJournalTmp := filepath.Join(jDir, ".mgnote-journal-stale")
+	activeJournal := filepath.Join(jDir, "00000000000000000001.json")
+	quarantineFile := filepath.Join(qDir, "00000000000000000002.json")
+	for _, p := range []string{oldTmp, freshTmp, realPDF, oldMetaTmp, oldDrawTmp, oldJournalTmp, activeJournal, quarantineFile} {
 		if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	staleTime := time.Now().Add(-2 * time.Hour)
-	for _, p := range []string{oldTmp, realPDF, oldMetaTmp} {
+	for _, p := range []string{oldTmp, realPDF, oldMetaTmp, oldDrawTmp, oldJournalTmp, activeJournal, quarantineFile} {
 		if err := os.Chtimes(p, staleTime, staleTime); err != nil {
 			t.Fatal(err)
 		}
@@ -287,17 +299,15 @@ func TestCleanupStaleTempFiles(t *testing.T) {
 
 	store.CleanupStaleTempFiles(time.Hour)
 
-	if _, err := os.Stat(oldTmp); !os.IsNotExist(err) {
-		t.Fatalf("expected stale .pdf-* temp removed, err=%v", err)
+	for _, removed := range []string{oldTmp, oldMetaTmp, oldDrawTmp, oldJournalTmp} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected stale temp %s removed, err=%v", removed, err)
+		}
 	}
-	if _, err := os.Stat(oldMetaTmp); !os.IsNotExist(err) {
-		t.Fatalf("expected stale .mgnote-* temp removed, err=%v", err)
-	}
-	if _, err := os.Stat(freshTmp); err != nil {
-		t.Fatalf("expected fresh temp preserved, err=%v", err)
-	}
-	if _, err := os.Stat(realPDF); err != nil {
-		t.Fatalf("expected real PDF preserved, err=%v", err)
+	for _, kept := range []string{freshTmp, realPDF, activeJournal, quarantineFile} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved, err=%v", kept, err)
+		}
 	}
 }
 

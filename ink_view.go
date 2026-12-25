@@ -116,9 +116,10 @@ func (a *workspace) loadDrawing(bookID string) {
 		return
 	}
 	data, pending := a.drawingWrites.latest(bookID)
+	var rec notebook.DrawingRecovery
 	if !pending {
 		var err error
-		data, err = a.store.ReadDrawing(bookID)
+		data, rec, err = a.store.ReadDrawingWithRecovery(bookID)
 		if err != nil {
 			a.drawing.loadErr = err
 			a.showError(err)
@@ -127,6 +128,10 @@ func (a *workspace) loadDrawing(bookID string) {
 	}
 	a.drawing.data = data
 	a.drawing.saveFailed = false
+	a.drawing.loadErr = nil
+	if rec.Recovered {
+		a.showMessage("检测到受损的手写记录，已自动恢复有效笔迹", false)
+	}
 }
 
 func (d *drawingState) strokes(key string) []inkStroke {

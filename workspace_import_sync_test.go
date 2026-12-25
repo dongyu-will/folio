@@ -788,3 +788,104 @@ func TestMyGoUpgradeLifecycleMemorySessionAndBars(t *testing.T) {
 			restored.pdf.document, restored.pdf.page, restored.mode, restored.query)
 	}
 }
+
+func TestLoadDrawingSalvagesCorruptJournalAndUnlocksEdits(t *testing.T) {
+	dir := t.TempDir()
+	store := notebook.NewStore(dir)
+	book := notebook.Book{ID: "salvage-book", Title: "手写测试", Roots: []string{"n1"}, Notes: []notebook.Note{{ID: "n1", Title: "卡"}}}
+	d1 := notebook.Drawing{Ink: []inkStroke{{Color: "#1e2530", Width: 2, Points: []inkPoint{{X: 1, Y: 2}}}}}
+	if err := store.SaveDrawingChange(book.ID, notebook.Drawing{}, d1); err != nil {
+		t.Fatal(err)
+	}
+	// Inject a gapped corrupt journal entry.
+	drawingsDir := filepath.Join(dir, "drawings")
+	entries, err := os.ReadDir(drawingsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jDir string
+	for _, e := range entries {
+		if e.IsDir() && strings.HasSuffix(e.Name(), ".journal") {
+			jDir = filepath.Join(drawingsDir, e.Name())
+		}
+	}
+	if jDir == "" {
+		t.Fatal("expected drawing journal directory")
+	}
+	if err := os.WriteFile(filepath.Join(jDir, "00000000000000000003.json"), []byte("{bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	if app.drawing.loadErr != nil {
+		t.Fatalf("expected loadErr cleared after salvage, got %v", app.drawing.loadErr)
+	}
+	if len(app.drawing.data.Ink) != 1 {
+		t.Fatalf("expected 1 salvaged stroke, got %d", len(app.drawing.data.Ink))
+	}
+	if app.message == "" || app.messageError {
+		t.Fatalf("expected non-error recovery toast, got msg=%q err=%v", app.message, app.messageError)
+	}
+	d2 := notebook.Drawing{Ink: append(slices.Clone(app.drawing.data.Ink), inkStroke{Color: "#0a66ff", Width: 2, Points: []inkPoint{{X: 3, Y: 4}}})}
+	if !app.saveDrawing(d2) {
+		t.Fatal("expected saveDrawing unlocked after salvage")
+	}
+}
+
+func TestApplyRestoredLibraryResetsInkAndReloadsSameBookOrTopic(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldBookID  string
+		restoredID string
+	}{
+		{name: "same-book-id", oldBookID: "book-1", restoredID: "book-1"},
+		{name: "same-topic-key", oldBookID: "old-src/topic-1", restoredID: "new-src/topic-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := notebook.NewStore(t.TempDir())
+			oldBook := notebook.Book{
+				ID:        tc.oldBookID,
+				Title:     "旧书",
+				Roots:     []string{"n1"},
+				Notes:     []notebook.Note{{ID: "n1", Title: "旧"}},
+				Documents: []notebook.Document{{ID: "doc-old", Title: "Old"}},
+			}
+			restoredBook := notebook.Book{
+				ID:        tc.restoredID,
+				Title:     "恢复书",
+				Roots:     []string{"n1"},
+				Notes:     []notebook.Note{{ID: "n1", Title: "新"}},
+				Documents: []notebook.Document{{ID: "doc-new", Title: "New"}},
+			}
+			restoredDrawing := notebook.Drawing{Ink: []inkStroke{{Color: "#0a66ff", Width: 2, Points: []inkPoint{{X: 9, Y: 9}}}}}
+			if err := store.SaveDrawing(tc.restoredID, restoredDrawing); err != nil {
+				t.Fatal(err)
+			}
+
+			app := &workspace{store: store}
+			app.setLibrary(notebook.Library{Books: []notebook.Book{oldBook}}, oldBook.ID)
+			app.pdf.page = 7
+
+			// Simulate a failed pre-restore write sitting in drawingWrites.failed.
+			stale := notebook.Drawing{Ink: []inkStroke{{Color: "#ff0000", Width: 2, Points: []inkPoint{{X: 1, Y: 1}}}}}
+			app.drawingWrites.mu.Lock()
+			app.drawingWrites.failed = map[string]drawingSave{
+				drawingKey(tc.oldBookID): {bookID: tc.oldBookID, after: stale},
+			}
+			app.drawingWrites.mu.Unlock()
+
+			app.applyRestoredLibrary(notebook.Library{Books: []notebook.Book{restoredBook}}, notebook.Settings{LastBookID: tc.restoredID})
+
+			if _, pending := app.drawingWrites.latest(tc.restoredID); pending {
+				t.Fatal("expected pre-restore failed ink job cleared")
+			}
+			if len(app.drawing.data.Ink) != 1 || app.drawing.data.Ink[0].Points[0].X != 9 {
+				t.Fatalf("expected restored drawing loaded, got %+v", app.drawing.data)
+			}
+			if app.pdf.document != "doc-new" || app.pdf.page != 0 {
+				t.Fatalf("expected PDF state reloaded for restored book, got doc=%q page=%d", app.pdf.document, app.pdf.page)
+			}
+		})
+	}
+}

@@ -350,7 +350,8 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 	// Sync per-book drawings by content hash & richness.
 	newDrawingHashes := make(map[string]string, len(mergedBooks))
 	for _, b := range mergedBooks {
-		localDrawing, err := s.ReadDrawing(b.ID)
+		localDrawing, rec, err := s.ReadDrawingWithRecovery(b.ID)
+		localSalvaged := rec.Recovered || rec.FromSalvage
 		if err != nil {
 			localDrawing = Drawing{}
 		}
@@ -396,6 +397,22 @@ func (s *Store) SyncWebDAV(ctx context.Context, cfg WebDAVConfig) (WebDAVSyncRes
 			}
 			res.DownloadedFiles++
 			newDrawingHashes[fileKey] = remoteHash
+		case localSalvaged && !remoteEmpty:
+			// Never overwrite an intact remote drawing with a salvaged local prefix.
+			repaired := mergeSalvagedDrawing(localDrawing, remoteDrawing)
+			repairedData, _ := json.Marshal(repaired)
+			repairedHash := sha256Hex(repairedData)
+			if err := s.SaveDrawing(b.ID, repaired); err != nil {
+				return WebDAVSyncResult{}, err
+			}
+			res.DownloadedFiles++
+			if repairedHash != remoteHash {
+				if err := cfg.putBytes(ctx, client, remoteURL, repairedData, "application/json"); err != nil {
+					return WebDAVSyncResult{}, err
+				}
+				res.UploadedFiles++
+			}
+			newDrawingHashes[fileKey] = repairedHash
 		case (remoteEmpty && !localEmpty) || (prevHash == remoteHash && prevHash != localHash):
 			if err := cfg.putBytes(ctx, client, remoteURL, localData, "application/json"); err != nil {
 				return WebDAVSyncResult{}, err
@@ -620,6 +637,37 @@ func mergeDrawingsForSync(local, remote Drawing) Drawing {
 	for k, rv := range remote.Pages {
 		if lv, ok := out.Pages[k]; !ok || len(rv) > len(lv) {
 			out.Pages[k] = slices.Clone(rv)
+		}
+	}
+	return out
+}
+
+func appendMissingStrokes(dst, extra []Stroke) []Stroke {
+	for _, st := range extra {
+		if !slices.ContainsFunc(dst, func(existing Stroke) bool { return sameStroke(existing, st) }) {
+			dst = append(dst, st)
+		}
+	}
+	return dst
+}
+
+func mergeSalvagedDrawing(local, remote Drawing) Drawing {
+	out := Drawing{
+		Ink: appendMissingStrokes(slices.Clone(remote.Ink), local.Ink),
+	}
+	if len(remote.Pages) > 0 || len(local.Pages) > 0 {
+		out.Pages = make(map[string][]Stroke, len(remote.Pages)+len(local.Pages))
+		for k, v := range remote.Pages {
+			out.Pages[k] = slices.Clone(v)
+		}
+		for k, lv := range local.Pages {
+			if len(lv) == 0 {
+				continue
+			}
+			out.Pages[k] = appendMissingStrokes(out.Pages[k], lv)
+		}
+		if len(out.Pages) == 0 {
+			out.Pages = nil
 		}
 	}
 	return out

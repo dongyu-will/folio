@@ -1240,11 +1240,21 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 		return
 	}
 	cutoff := time.Now().Add(-maxAge)
+	drawingsDir := filepath.Join(s.dir, "drawings")
 	dirs := []string{
 		s.dir,
 		s.booksDir(),
 		s.mediaDir(),
 		filepath.Join(s.dir, "documents"),
+		drawingsDir,
+	}
+	if entries, err := os.ReadDir(drawingsDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() && !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".journal") {
+				dirs = append(dirs, filepath.Join(drawingsDir, name))
+			}
+		}
 	}
 	prefixes := []string{".pdf-", ".mgnote-", ".mgnote-media-"}
 	for _, dir := range dirs {

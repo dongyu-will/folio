@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -330,4 +332,395 @@ func TestWebDAVSyncBidirectionalAndHeadSkip(t *testing.T) {
 	if len(resA3.Library.Books) != 1 || resA3.Library.Books[0].Notes[0].Title != "牛顿第二定律（修订）" {
 		t.Fatalf("expected storeA to receive updated note from storeB, got %+v", resA3.Library.Books[0].Notes[0])
 	}
+}
+
+func makeBackupZip(t *testing.T, files map[string][]byte) string {
+	t.Helper()
+	zipPath := filepath.Join(t.TempDir(), "test-backup.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return zipPath
+}
+
+func TestExportBackupZIPSalvagesCorruptDrawingAndSkipsQuarantine(t *testing.T) {
+	srcDir := t.TempDir()
+	src, book, _, _ := seedStoreForBackupTest(t, srcDir)
+	jDir := journalDir(src.canvasPath(book.ID))
+	if err := os.WriteFile(filepath.Join(jDir, "00000000000000000002.json"), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := src.ExportBackupZIP(&buf); err != nil {
+		t.Fatalf("ExportBackupZIP failed on corrupt journal tail: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range zr.File {
+		if strings.Contains(f.Name, ".quarantine") {
+			t.Fatalf("backup archive must not contain quarantine files: %s", f.Name)
+		}
+	}
+
+	dst := NewStore(t.TempDir())
+	zipPath := filepath.Join(t.TempDir(), "salvaged.zip")
+	if err := os.WriteFile(zipPath, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dst.RestoreBackupZIP(zipPath); err != nil {
+		t.Fatalf("RestoreBackupZIP failed: %v", err)
+	}
+	drawing, err := dst.ReadDrawing(book.ID)
+	if err != nil || len(drawing.Ink) != 1 {
+		t.Fatalf("expected 1 salvaged stroke in restored backup, got=%+v err=%v", drawing, err)
+	}
+}
+
+func TestRestoreBackupZIPLimitsAndPreSwapValidation(t *testing.T) {
+	baseIndex := []byte(`{"version":1,"books":[]}`)
+	t.Run("entry-count-cap", func(t *testing.T) {
+		orig := backupMaxEntries
+		backupMaxEntries = 2
+		t.Cleanup(func() { backupMaxEntries = orig })
+		z := makeBackupZip(t, map[string][]byte{
+			"index.json":    baseIndex,
+			"settings.json": []byte(`{}`),
+			"books/a.json":  []byte(`{"id":"a"}`),
+		})
+		store := NewStore(t.TempDir())
+		if _, _, err := store.RestoreBackupZIP(z); err == nil {
+			t.Fatal("expected entry-count cap error")
+		}
+	})
+
+	t.Run("per-entry-and-total-cap", func(t *testing.T) {
+		origEntry, origTotal := backupMaxEntryBytes, backupMaxTotalBytes
+		backupMaxEntryBytes = 32
+		backupMaxTotalBytes = 64
+		t.Cleanup(func() {
+			backupMaxEntryBytes = origEntry
+			backupMaxTotalBytes = origTotal
+		})
+		zEntry := makeBackupZip(t, map[string][]byte{
+			"index.json":    baseIndex,
+			"settings.json": bytes.Repeat([]byte("a"), 40),
+		})
+		if _, _, err := NewStore(t.TempDir()).RestoreBackupZIP(zEntry); err == nil {
+			t.Fatal("expected per-entry cap error")
+		}
+		zTotal := makeBackupZip(t, map[string][]byte{
+			"index.json":    baseIndex,
+			"settings.json": bytes.Repeat([]byte("a"), 25),
+			"books/a.json":  bytes.Repeat([]byte("b"), 25),
+		})
+		if _, _, err := NewStore(t.TempDir()).RestoreBackupZIP(zTotal); err == nil {
+			t.Fatal("expected cumulative cap error")
+		}
+	})
+
+	t.Run("insufficient-disk-space", func(t *testing.T) {
+		orig := availableSpaceFn
+		availableSpaceFn = func(string) (int64, error) { return 1024, nil }
+		t.Cleanup(func() { availableSpaceFn = orig })
+		z := makeBackupZip(t, map[string][]byte{"index.json": baseIndex})
+		if _, _, err := NewStore(t.TempDir()).RestoreBackupZIP(z); !errors.Is(err, errNoDiskSpace) {
+			t.Fatalf("expected errNoDiskSpace, got %v", err)
+		}
+	})
+
+	t.Run("invalid-pre-swap-files-leave-store-intact", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			files map[string][]byte
+		}{
+			{
+				name:  "non-base-book-file",
+				files: map[string][]byte{"index.json": []byte(`{"version":1,"books":[{"id":"a","file":"../evil.json"}]}`)},
+			},
+			{
+				name:  "malformed-settings",
+				files: map[string][]byte{"index.json": baseIndex, "settings.json": []byte("{bad")},
+			},
+			{
+				name:  "malformed-drawing",
+				files: map[string][]byte{"index.json": baseIndex, "drawings/abc.json": []byte("{bad")},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				storeDir := t.TempDir()
+				sentinel := filepath.Join(storeDir, "settings.json")
+				if err := os.WriteFile(sentinel, []byte(`{"appearance":"light"}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				z := makeBackupZip(t, tc.files)
+				if _, _, err := NewStore(storeDir).RestoreBackupZIP(z); err == nil {
+					t.Fatalf("expected rejection for %s", tc.name)
+				}
+				got, err := os.ReadFile(sentinel)
+				if err != nil || string(got) != `{"appearance":"light"}` {
+					t.Fatalf("store mutated on rejected archive %s: got=%q err=%v", tc.name, got, err)
+				}
+			})
+		}
+	})
+}
+
+func TestRestoreBackupZIPRollbackAndPreserveBackupOldDir(t *testing.T) {
+	prepare := func(t *testing.T) (*Store, string, string) {
+		t.Helper()
+		src, _, _, _ := seedStoreForBackupTest(t, t.TempDir())
+		zipPath := filepath.Join(t.TempDir(), "backup.zip")
+		f, err := os.Create(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := src.ExportBackupZIP(f); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		dstDir := t.TempDir()
+		dst := NewStore(dstDir)
+		if err := dst.SaveSettings(Settings{Appearance: "light", WebDAVUsername: "original"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dst.SaveNoteWithMeta("orig-book", "orig-n", "原笔记", "原正文", nil, nil, nil); err != nil {
+			// Book may not exist yet; create explicitly.
+			if err := dst.writeAllShards(Library{Books: []Book{{ID: "orig-book", Title: "原笔记本"}}}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dst, dstDir, zipPath
+	}
+
+	assertOriginalIntact := func(t *testing.T, dst *Store) {
+		t.Helper()
+		settings, err := dst.ReadSettings()
+		if err != nil || settings.Appearance != "light" || settings.WebDAVUsername != "original" {
+			t.Fatalf("original settings damaged: %+v err=%v", settings, err)
+		}
+		lib, err := dst.Read()
+		if err != nil || len(lib.Books) != 1 || lib.Books[0].ID != "orig-book" {
+			t.Fatalf("original library damaged: %+v err=%v", lib.Books, err)
+		}
+	}
+
+	t.Run("fail-move-dst-to-old", func(t *testing.T) {
+		dst, _, zipPath := prepare(t)
+		orig := backupRenameFn
+		t.Cleanup(func() { backupRenameFn = orig })
+		backupRenameFn = func(oldp, newp string) error {
+			if strings.Contains(newp, ".mgnote-old-") && filepath.Base(oldp) == "books" {
+				return errors.New("injected move-to-old error")
+			}
+			return orig(oldp, newp)
+		}
+		if _, _, err := dst.RestoreBackupZIP(zipPath); err == nil {
+			t.Fatal("expected injected rename error")
+		}
+		assertOriginalIntact(t, dst)
+	})
+
+	t.Run("fail-promote-src-to-dst", func(t *testing.T) {
+		dst, _, zipPath := prepare(t)
+		orig := backupRenameFn
+		t.Cleanup(func() { backupRenameFn = orig })
+		backupRenameFn = func(oldp, newp string) error {
+			if strings.Contains(oldp, ".mgnote-restore-") && filepath.Base(newp) == "drawings" {
+				return errors.New("injected promote error")
+			}
+			return orig(oldp, newp)
+		}
+		if _, _, err := dst.RestoreBackupZIP(zipPath); err == nil {
+			t.Fatal("expected injected promote error")
+		}
+		assertOriginalIntact(t, dst)
+	})
+
+	t.Run("fail-post-swap-reload", func(t *testing.T) {
+		dst, _, zipPath := prepare(t)
+		orig := backupPostSwapHook
+		t.Cleanup(func() { backupPostSwapHook = orig })
+		backupPostSwapHook = func() error { return errors.New("injected post-swap error") }
+		if _, _, err := dst.RestoreBackupZIP(zipPath); err == nil {
+			t.Fatal("expected post-swap error")
+		}
+		assertOriginalIntact(t, dst)
+	})
+
+	t.Run("rollback-failure-preserves-backup-old-dir", func(t *testing.T) {
+		dst, dstDir, zipPath := prepare(t)
+		orig := backupRenameFn
+		t.Cleanup(func() { backupRenameFn = orig })
+		failedPromote := false
+		backupRenameFn = func(oldp, newp string) error {
+			if !failedPromote && strings.Contains(oldp, ".mgnote-restore-") && filepath.Base(newp) == "books" {
+				failedPromote = true
+				return errors.New("injected promote error")
+			}
+			if failedPromote && strings.Contains(oldp, ".mgnote-old-") {
+				return errors.New("injected rollback error")
+			}
+			return orig(oldp, newp)
+		}
+		_, _, err := dst.RestoreBackupZIP(zipPath)
+		if err == nil || !strings.Contains(err.Error(), ".mgnote-old-") {
+			t.Fatalf("expected error referencing preserved backupOldDir, got %v", err)
+		}
+		entries, readErr := os.ReadDir(dstDir)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		found := false
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".mgnote-old-") && e.IsDir() {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal(fmt.Sprintf("expected .mgnote-old-* preserved in %s after rollback failure", dstDir))
+		}
+	})
+}
+
+func TestSyncWebDAVDoesNotOverwriteRemoteWithSalvagedPrefix(t *testing.T) {
+	srv, _ := newMockWebDAVServer()
+	defer srv.Close()
+	cfg := WebDAVConfig{BaseURL: srv.URL + "/dav", Username: "alice", Password: "secret"}
+	ctx := context.Background()
+
+	s1 := Stroke{Color: "#1e2530", Width: 2, Points: []InkPoint{{X: 1, Y: 1}}}
+	s2 := Stroke{Color: "#0a66ff", Width: 2, Points: []InkPoint{{X: 2, Y: 2}}}
+	s3 := Stroke{Color: "#dc2626", Width: 2, Points: []InkPoint{{X: 3, Y: 3}}}
+	book := Book{ID: "sync-salvage", Title: "同步手写", Roots: []string{"n1"}, Notes: []Note{{ID: "n1", Title: "卡"}}}
+
+	// Push intact 2-stroke drawing from storeA to WebDAV.
+	storeA := NewStore(t.TempDir())
+	if err := storeA.writeAllShards(Library{Books: []Book{book}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d1 := Drawing{Ink: []Stroke{s1}}
+	d2 := Drawing{Ink: []Stroke{s1, s2}}
+	if err := storeA.SaveDrawingChange(book.ID, Drawing{}, d1); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeA.SaveDrawingChange(book.ID, d1, d2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.SyncWebDAV(ctx, cfg); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+
+	// Corrupt journal entry 2 locally (both immediate sync and open-then-sync must repair from remote).
+	seedCorruptStore := func(t *testing.T) *Store {
+		t.Helper()
+		st := NewStore(t.TempDir())
+		if err := st.writeAllShards(Library{Books: []Book{book}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveDrawingChange(book.ID, Drawing{}, d1); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveDrawingChange(book.ID, d1, d2); err != nil {
+			t.Fatal(err)
+		}
+		jDir := journalDir(st.canvasPath(book.ID))
+		if err := os.WriteFile(filepath.Join(jDir, "00000000000000000002.json"), []byte("{corrupt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return NewStore(st.dir)
+	}
+
+	t.Run("sync-immediately-on-corrupt-journal", func(t *testing.T) {
+		reopened := seedCorruptStore(t)
+		if _, err := reopened.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatalf("sync after corruption failed: %v", err)
+		}
+		got, rec, err := NewStore(reopened.dir).ReadDrawingWithRecovery(book.ID)
+		if err != nil || rec.Recovered || rec.FromSalvage || len(got.Ink) != 2 {
+			t.Fatalf("expected repaired 2-stroke clean drawing, got=%+v rec=%+v err=%v", got, rec, err)
+		}
+	})
+
+	t.Run("salvage-locally-edit-then-sync", func(t *testing.T) {
+		reopened := seedCorruptStore(t)
+		salvaged, rec, err := reopened.ReadDrawingWithRecovery(book.ID)
+		if err != nil || !rec.Recovered || !rec.FromSalvage || len(salvaged.Ink) != 1 {
+			t.Fatalf("expected 1-stroke salvage, got=%+v rec=%+v err=%v", salvaged, rec, err)
+		}
+		// Add a post-salvage stroke locally before syncing.
+		withLocal := Drawing{Ink: []Stroke{s1, s3}}
+		if err := reopened.SaveDrawingChange(book.ID, salvaged, withLocal); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reopened.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatalf("sync after local salvage edit failed: %v", err)
+		}
+		got, rec2, err := NewStore(reopened.dir).ReadDrawingWithRecovery(book.ID)
+		if err != nil || rec2.FromSalvage || len(got.Ink) != 3 {
+			t.Fatalf("expected remote s1,s2 plus local s3 merged and flag cleared, got=%+v rec=%+v err=%v", got, rec2, err)
+		}
+		// Verify a clean second device receives all 3 strokes.
+		storeB := NewStore(t.TempDir())
+		if _, err := storeB.SyncWebDAV(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		gotB, err := storeB.ReadDrawing(book.ID)
+		if err != nil || len(gotB.Ink) != 3 {
+			t.Fatalf("expected storeB to get 3 strokes, got=%+v err=%v", gotB, err)
+		}
+	})
+}
+
+func TestExportBackupZIPEnforcesSameLimitsAsRestore(t *testing.T) {
+	store, _, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	t.Run("entry-count-cap", func(t *testing.T) {
+		orig := backupMaxEntries
+		backupMaxEntries = 2
+		t.Cleanup(func() { backupMaxEntries = orig })
+		var buf bytes.Buffer
+		if err := store.ExportBackupZIP(&buf); err == nil {
+			t.Fatal("expected export entry-count cap error")
+		}
+	})
+	t.Run("per-entry-cap", func(t *testing.T) {
+		orig := backupMaxEntryBytes
+		backupMaxEntryBytes = 8
+		t.Cleanup(func() { backupMaxEntryBytes = orig })
+		var buf bytes.Buffer
+		if err := store.ExportBackupZIP(&buf); err == nil {
+			t.Fatal("expected export per-entry cap error")
+		}
+	})
+	t.Run("total-bytes-cap", func(t *testing.T) {
+		orig := backupMaxTotalBytes
+		backupMaxTotalBytes = 64
+		t.Cleanup(func() { backupMaxTotalBytes = orig })
+		var buf bytes.Buffer
+		if err := store.ExportBackupZIP(&buf); err == nil {
+			t.Fatal("expected export total-bytes cap error")
+		}
+	})
 }
