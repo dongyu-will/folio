@@ -69,6 +69,10 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 			trail:    strings.Join(a.currentTrail(), "\x00"),
 		}
 	})
+	mediaRevMemo := ui.NewMemo(func() uint64 {
+		a.trackUI()
+		return a.media.rev
+	})
 
 	var sizeAttr s.Attr
 	if !modal {
@@ -248,7 +252,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 						})
 					} else {
 						ui.Column().Key("recite-detail-revealed").Style(s.Width(s.Fill), s.Gap(18), s.NoShrink(true), trCrossfade).Children(func() {
-							a.noteContent(p, n, width-padX*2-2)
+							a.noteContent(p, n, width-padX*2-2, mediaRevMemo)
 							pillButton(p, "重新遮盖", icBook, false, false, func() {
 								a.setNoteRevealed(n.ID, false)
 								a.notify()
@@ -256,7 +260,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 						})
 					}
 				} else {
-					a.noteContent(p, n, width-padX*2-2)
+					a.noteContent(p, n, width-padX*2-2, mediaRevMemo)
 				}
 
 				if len(n.Links) > 0 {
@@ -365,41 +369,52 @@ func (a *workspace) childRow(p palette, key, label string, onClick func()) {
 	})
 }
 
-func (a *workspace) noteContent(p palette, n notebook.Note, width float32) {
-	text := noteText(n)
-	if a.addImage(p, n.Clip, noteTitle(n)+"的原始摘录", width) {
-		text = n.Body
-	} else if n.Body != "" && n.Excerpt != n.Body {
-		copyText(p, n.Excerpt)
-	}
-	useBlocks := n.BlocksCoverBody(text)
-	opts := richRenderOpts{maxWidth: width, onOpenFigra: a.openFigraPreview, onCopy: a.copyText}
-	if !useBlocks {
-		renderNoteRichText(p, text, 14.5, 1.68, true, opts)
-	}
-	renderedBlocks := 0
-	for bi, b := range n.Blocks {
-		if b.Image != "" {
-			if w, h := a.imageDims(b.Image); w <= 0 || h <= 0 {
+func (a *workspace) noteContent(p palette, n notebook.Note, width float32, mediaRev *ui.Memo[uint64]) {
+	render := func() {
+		text := noteText(n)
+		if n.Clip != "" {
+			w, h := a.imageDims(n.Clip)
+			if a.addImage(p, n.Clip, noteTitle(n)+"的原始摘录", width) && w > 0 && h > 0 {
+				text = n.Body
+			} else if n.Body != "" && n.Excerpt != n.Body {
+				copyText(p, n.Excerpt)
+			}
+		} else if n.Body != "" && n.Excerpt != n.Body {
+			copyText(p, n.Excerpt)
+		}
+		useBlocks := n.BlocksCoverBody(text)
+		opts := richRenderOpts{maxWidth: width, onOpenFigra: a.openFigraPreview, onCopy: a.copyText}
+		if !useBlocks {
+			renderNoteRichText(p, text, 14.5, 1.68, true, opts)
+		}
+		renderedBlocks := 0
+		for bi, b := range n.Blocks {
+			if b.Image != "" {
+				if renderedBlocks > 0 && useBlocks && len(n.Blocks) > 1 {
+					ui.Box().Key(fmt.Sprintf("ndiv-%d", bi)).Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(p.rule))
+				}
+				if a.addImage(p, b.Image, noteTitle(n)+"的笔记图片", width) {
+					renderedBlocks++
+				}
 				continue
 			}
-			if renderedBlocks > 0 && useBlocks && len(n.Blocks) > 1 {
+			if !useBlocks || blockPlainText(b) == "" {
+				continue
+			}
+			if renderedBlocks > 0 && len(n.Blocks) > 1 {
 				ui.Box().Key(fmt.Sprintf("ndiv-%d", bi)).Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(p.rule))
 			}
-			if a.addImage(p, b.Image, noteTitle(n)+"的笔记图片", width) {
-				renderedBlocks++
-			}
-			continue
+			renderNoteRichBlock(p, b, b.Text, 14.5, 1.68, true, opts)
+			renderedBlocks++
 		}
-		if !useBlocks || blockPlainText(b) == "" {
-			continue
-		}
-		if renderedBlocks > 0 && len(n.Blocks) > 1 {
-			ui.Box().Key(fmt.Sprintf("ndiv-%d", bi)).Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(p.rule))
-		}
-		renderNoteRichBlock(p, b, b.Text, 14.5, 1.68, true, opts)
-		renderedBlocks++
 	}
+	if mediaRev != nil && noteHasImage(n) {
+		ui.DynamicOn(mediaRev.Get, func(_ uint64) {
+			render()
+		})
+		return
+	}
+	render()
 }
 
 func copyText(p palette, text string) {
@@ -408,10 +423,27 @@ func copyText(p palette, text string) {
 	}
 }
 
+func (a *workspace) brokenMediaPlaceholder(p palette, ref, keyPrefix string) {
+	ui.Row().Key(keyPrefix+ref).Style(
+		s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(10), s.Align(s.Center), s.NoShrink(true),
+		s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.rule),
+	).Children(func() {
+		ui.Icon(icAlert).Style(s.Width(15), s.Height(15), s.TextColor(p.quiet), s.NoShrink(true))
+		ui.Text(a.mediaFailureReason(ref)).Style(s.FontSize(12.5), s.TextColor(p.secondary), s.Grow(1), s.MinWidth(0))
+		pillButton(p, "重试", icUpdateRefresh, true, false, func() {
+			a.retryMedia(ref)
+		}).Style(s.Height(28))
+	})
+}
+
 func (a *workspace) addImage(p palette, ref, label string, width float32) bool {
+	if ref == "" {
+		return false
+	}
 	w, h := a.imageDims(ref)
 	if w <= 0 || h <= 0 {
-		return false
+		a.brokenMediaPlaceholder(p, ref, "rimg-err-")
+		return true
 	}
 	imgW := min(width-20, float32(w))
 	imgH := max(8, imgW*float32(h)/float32(w))
@@ -434,8 +466,8 @@ func (a *workspace) addImage(p palette, ref, label string, width float32) bool {
 		a.preview = ref
 		a.notify()
 	}).Children(func() {
-		ui.Box().Style(s.Width(imgW), s.Height(imgH)).Draw(func(p *ui.Painter, rect ui.Rect) {
-			a.paintMediaThumbnail(p, rect, ref)
+		ui.Box().Style(s.Width(imgW), s.Height(imgH)).Draw(func(pr *ui.Painter, rect ui.Rect) {
+			a.paintMediaThumbnail(pr, rect, ref, p)
 		})
 	})
 	return true
@@ -537,11 +569,12 @@ func (a *workspace) imageView(p palette, width, height float32) {
 		ref    string
 		bitmap *ui.Bitmap
 		ready  bool
+		fail   mediaFailKind
 	}
 	bmpKey := ui.NewMemo(func() previewBitmapKey {
 		a.trackUI()
 		bitmap, ready := a.originalMedia(a.preview)
-		return previewBitmapKey{ref: a.preview, bitmap: bitmap, ready: ready}
+		return previewBitmapKey{ref: a.preview, bitmap: bitmap, ready: ready, fail: a.media.original.fail}
 	})
 	maxZoomMemo := ui.NewMemo(func() float32 {
 		bk := bmpKey.Get()
@@ -704,15 +737,25 @@ func (a *workspace) imageView(p palette, width, height float32) {
 		ui.Dynamic(func() {
 			bk := bmpKey.Get()
 			if bk.bitmap == nil {
-				ui.Row().Key("img-loading").Style(s.Gap(8), s.Align(s.Center), trCrossfade).Children(func() {
-					if !bk.ready {
+				if !bk.ready {
+					ui.Row().Key("img-loading").Style(s.Gap(8), s.Align(s.Center), trCrossfade).Children(func() {
 						ui.Spinner().Style(s.Width(15), s.Height(15), s.TextColor(p.quiet), s.NoShrink(true))
-					}
-					message := "正在加载原图…"
-					if bk.ready {
-						message = "无法加载原图"
-					}
-					ui.Text(message).Style(s.FontSize(13), s.TextColor(p.quiet))
+						ui.Text("正在加载原图…").Style(s.FontSize(13), s.TextColor(p.quiet))
+					})
+					return
+				}
+				ui.Column().Key("img-error-card").Style(
+					s.MaxWidth(360), s.Padding(24, 28), s.Gap(10), s.Radius(14), s.Align(s.Center),
+					s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.border),
+					s.Shadow(s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -8, Color: p.shadow}),
+					trModalCard,
+				).Children(func() {
+					ui.Icon(icAlert).Style(s.Width(24), s.Height(24), s.TextColor(p.danger), s.NoShrink(true))
+					ui.Text("无法加载原图").Style(s.FontSize(15), s.FontWeight(650), s.TextColor(p.ink))
+					ui.Text(a.mediaFailureReason(bk.ref)).Style(s.FontSize(12.5), s.TextColor(p.secondary))
+					primaryButton(p, "重试", icUpdateRefresh, false, func() {
+						a.retryMedia(bk.ref)
+					})
 				})
 				return
 			}

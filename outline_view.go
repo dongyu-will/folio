@@ -232,6 +232,10 @@ func (a *workspace) outlineView(p palette, width, height float32) {
 		return a.selected
 	})
 	isSelected := ui.NewSelector(selectedMemo)
+	mediaRevMemo := ui.NewMemo(func() uint64 {
+		a.trackUI()
+		return a.media.rev
+	})
 
 	ui.Column().Key("outline-scroll").Style(
 		s.Width(s.Fill), s.Height(s.Fill),
@@ -270,7 +274,7 @@ func (a *workspace) outlineView(p palette, width, height float32) {
 				a.notify()
 			})
 			list := ui.List(itemsMemo, func(it outlineRowItem) string { return it.id }, func(it outlineRowItem, _ ui.ListRow) {
-				a.outlineCard(p, outlineItem{id: it.id, depth: it.depth}, streamW, it.animate, isSelected)
+				a.outlineCard(p, outlineItem{id: it.id, depth: it.depth}, streamW, it.animate, isSelected, mediaRevMemo)
 			}).
 				EstimatedRowHeight(110).
 				Overscan(4).
@@ -307,7 +311,7 @@ func (a *workspace) outlineView(p palette, width, height float32) {
 	})
 }
 
-func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, animateRow bool, isSelected *ui.Selector[string]) {
+func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, animateRow bool, isSelected *ui.Selector[string], mediaRev *ui.Memo[uint64]) {
 	n := a.tree.notes[item.id]
 	title := noteTitle(n)
 	rawTitle := strings.TrimSpace(n.Title)
@@ -465,30 +469,43 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 				imgMaxW := max(140, cardW-44)
 				ui.Column().Key("obody-"+item.id).Style(s.Width(s.Fill), s.Gap(10), s.Padding(12, 16, 14), trCrossfade).Children(func() {
 					renderOutlineImg := func(ref string) bool {
-						iw, ih := a.imageDims(ref)
-						if iw <= 0 || ih <= 0 {
+						if ref == "" {
 							return false
 						}
-						dispW := min(imgMaxW, float32(iw))
-						dispH := max(16, dispW*float32(ih)/float32(max(1, iw)))
-						if dispH > 340 {
-							dispH = 340
-							dispW = max(16, dispH*float32(iw)/float32(max(1, ih)))
-						}
-						ui.ButtonBase().Key("oimg-"+ref).Style(
-							s.AlignSelf(s.Start), s.Radius(8), s.Padding(8),
-							s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(ct.border.Alpha(.5)),
-							s.Hover(s.BorderColor(p.accent.Alpha(.65))),
-							s.Pressed(s.BorderColor(p.accent)),
-							pressPoseAttr(false),
-						).Label("放大" + title + "的附图").OnClick(func() {
-							a.preview = ref
-							a.notify()
-						}).Children(func() {
-							ui.Box().Style(s.Width(dispW), s.Height(dispH)).Draw(func(p *ui.Painter, rect ui.Rect) {
-								a.paintMediaThumbnail(p, rect, ref)
+						render := func() {
+							iw, ih := a.imageDims(ref)
+							if iw <= 0 || ih <= 0 {
+								a.brokenMediaPlaceholder(p, ref, "oimg-err-")
+								return
+							}
+							dispW := min(imgMaxW, float32(iw))
+							dispH := max(16, dispW*float32(ih)/float32(max(1, iw)))
+							if dispH > 340 {
+								dispH = 340
+								dispW = max(16, dispH*float32(iw)/float32(max(1, ih)))
+							}
+							ui.ButtonBase().Key("oimg-"+ref).Style(
+								s.AlignSelf(s.Start), s.Radius(8), s.Padding(8),
+								s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(ct.border.Alpha(.5)),
+								s.Hover(s.BorderColor(p.accent.Alpha(.65))),
+								s.Pressed(s.BorderColor(p.accent)),
+								pressPoseAttr(false),
+							).Label("放大" + title + "的附图").OnClick(func() {
+								a.preview = ref
+								a.notify()
+							}).Children(func() {
+								ui.Box().Style(s.Width(dispW), s.Height(dispH)).Draw(func(pr *ui.Painter, rect ui.Rect) {
+									a.paintMediaThumbnail(pr, rect, ref, p)
+								})
 							})
-						})
+						}
+						if mediaRev != nil {
+							ui.DynamicOn(mediaRev.Get, func(_ uint64) {
+								render()
+							})
+						} else {
+							render()
+						}
 						return true
 					}
 
@@ -508,11 +525,9 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 					}
 					for bi, blk := range n.Blocks {
 						if blk.Image != "" {
-							if w, h := a.imageDims(blk.Image); w > 0 && h > 0 {
-								addBlockDivider(bi)
-								if renderOutlineImg(blk.Image) {
-									renderedBlocks++
-								}
+							addBlockDivider(bi)
+							if renderOutlineImg(blk.Image) {
+								renderedBlocks++
 							}
 						} else if useBlocks && blockPlainText(blk) != "" {
 							addBlockDivider(bi)

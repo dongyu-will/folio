@@ -308,9 +308,26 @@ func (a *workspace) richGraphNode(
 						framePad := float32(4.5)
 						frameW := max(12, innerW)
 						imgW := max(8, frameW-2*framePad)
-						ui.Box().Key("img-"+ref).Style(style.Width(frameW), style.NoShrink(true), style.Padding(framePad), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Background(p.mediaPaper), style.BorderWidth(1), style.BorderColor(ct.border.Alpha(.45))).Children(func() {
-							ui.Box().Style(style.Width(imgW), style.Height(max(6, dispH))).Draw(func(p *ui.Painter, rect ui.Rect) {
-								a.paintMediaThumbnail(p, rect, ref)
+						imgBtn := ui.ButtonBase().Key("img-"+ref).Label("放大"+title+"的附图").Disabled(editingMemo).FocusRingColor(p.accent).Style(
+							style.Width(frameW), style.NoShrink(true), style.Padding(framePad), style.Radius(6),
+							style.Align(style.Center), style.Justify(style.Center), style.Background(p.mediaPaper),
+							style.BorderWidth(1), style.BorderColor(ct.border.Alpha(.45)),
+							style.Hover(style.BorderColor(p.accent.Alpha(.65))),
+							style.Pressed(style.BorderColor(p.accent)),
+							pressPoseAttr(false),
+						).OnClick(func() {
+							if a.drawing.strokeConsumed {
+								a.drawing.strokeConsumed = false
+								return
+							}
+							a.previewDir = 0
+							a.preview = ref
+							a.notify()
+						})
+						a.attachCardOverlayHandlers(imgBtn, vpEl, true)
+						imgBtn.Children(func() {
+							ui.Box().Style(style.Width(imgW), style.Height(max(6, dispH))).Draw(func(pr *ui.Painter, rect ui.Rect) {
+								a.paintMediaThumbnail(pr, rect, ref, p)
 							})
 						})
 					}
