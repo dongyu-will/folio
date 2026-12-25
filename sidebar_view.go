@@ -111,66 +111,71 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 			a.filterButton(p)
 		})
 
-		searchState := func() (queryActive, filtering bool, searchIDs []string, kicker string) {
-			a.trackUI()
-			q := a.sigQuery.Get()
-			a.query = q
-			queryActive = strings.TrimSpace(q) != ""
-			filtering = a.hasActiveFilter()
-			kicker = "分组目录"
-			if queryActive || filtering {
-				searchIDs = a.searchNotes()
-				switch {
-				case queryActive && filtering:
-					kicker = fmt.Sprintf("搜索与筛选 · %d", len(searchIDs))
-				case filtering:
-					kicker = fmt.Sprintf("筛选结果 · %d", len(searchIDs))
-				default:
-					kicker = fmt.Sprintf("搜索结果 · %d", len(searchIDs))
-				}
-			}
-			return
+		type sidebarRowsKey struct {
+			treeID         uint64
+			query          string
+			filterColorSet bool
+			filterColor    int
+			filterTag      string
+			filterHasImage bool
+			filterHasPage  bool
+			editing        bool
 		}
-
-		ui.Text(func() string {
-			_, _, _, kicker := searchState()
-			return kicker
-		}).Style(s.FontSize(11), s.FontWeight(600), s.LetterSpacing(0.45), s.TextColor(p.quiet), s.NoShrink(true), s.Padding(8, 10, 4)).
-			ContentTransition(ctNumeric(false))
+		rowsKeyMemo := ui.NewMemo(func() sidebarRowsKey {
+			a.trackUI()
+			k := sidebarRowsKey{
+				treeID:         a.tree.id,
+				query:          a.sigQuery.Get(),
+				filterColorSet: a.filterColorSet,
+				filterTag:      a.filterTag,
+				filterHasImage: a.filterHasImage,
+				filterHasPage:  a.filterHasPage,
+				editing:        a.editing(),
+			}
+			if a.filterColorSet {
+				k.filterColor = a.filterColor
+			}
+			return k
+		})
 
 		type sidebarRowItem struct {
 			key      string
 			targetID string
 			isSearch bool
+			treeID   uint64
+			query    string
 			label    string
-			subtitle string
 			icon     *ui.SVG
 			count    string
 			editing  bool
 		}
 		rowsMemo := ui.NewMemoFunc(func() []sidebarRowItem {
-			queryActive, filtering, searchIDs, _ := searchState()
-			editing := a.editing()
+			k := rowsKeyMemo.Get()
+			queryActive := strings.TrimSpace(k.query) != ""
+			filtering := k.filterColorSet || k.filterTag != "" || k.filterHasImage || k.filterHasPage
 			if queryActive || filtering {
+				searchIDs := a.searchNotesFor(k.query)
 				rows := make([]sidebarRowItem, 0, len(searchIDs))
 				for _, id := range searchIDs {
 					rows = append(rows, sidebarRowItem{
 						key:      "sr-" + id,
 						targetID: id,
 						isSearch: true,
+						treeID:   k.treeID,
+						query:    k.query,
 						label:    noteTitle(a.tree.notes[id]),
-						subtitle: a.searchResultSubtitle(id, a.query),
-						editing:  editing,
+						editing:  k.editing,
 					})
 				}
 				return rows
 			}
 			rows := []sidebarRowItem{{
 				key:     "root-all",
+				treeID:  k.treeID,
 				label:   "全部笔记",
 				icon:    icLayers,
 				count:   fmt.Sprint(len(a.tree.order)),
-				editing: editing,
+				editing: k.editing,
 			}}
 			for _, id := range a.tree.kids[a.tree.root] {
 				n := a.tree.notes[id]
@@ -184,17 +189,42 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 				rows = append(rows, sidebarRowItem{
 					key:      "kid-" + id,
 					targetID: id,
+					treeID:   k.treeID,
 					label:    noteTitle(n),
 					icon:     icFolder,
 					count:    countLabel,
-					editing:  editing,
+					editing:  k.editing,
 				})
 			}
 			return rows
 		}, func(x, y []sidebarRowItem) bool { return slices.Equal(x, y) })
 
+		kickerMemo := ui.NewMemo(func() string {
+			k := rowsKeyMemo.Get()
+			queryActive := strings.TrimSpace(k.query) != ""
+			filtering := k.filterColorSet || k.filterTag != "" || k.filterHasImage || k.filterHasPage
+			if !queryActive && !filtering {
+				return "分组目录"
+			}
+			n := len(rowsMemo.Get())
+			switch {
+			case queryActive && filtering:
+				return fmt.Sprintf("搜索与筛选 · %d", n)
+			case filtering:
+				return fmt.Sprintf("筛选结果 · %d", n)
+			default:
+				return fmt.Sprintf("搜索结果 · %d", n)
+			}
+		})
+
+		ui.Text(kickerMemo).Style(s.FontSize(11), s.FontWeight(600), s.LetterSpacing(0.45), s.TextColor(p.quiet), s.NoShrink(true), s.Padding(8, 10, 4)).
+			ContentTransition(ctNumeric(false))
+
 		activeRowMemo := ui.NewMemo(func() string {
-			queryActive, filtering, _, _ := searchState()
+			a.trackUI()
+			k := rowsKeyMemo.Get()
+			queryActive := strings.TrimSpace(k.query) != ""
+			filtering := k.filterColorSet || k.filterTag != "" || k.filterHasImage || k.filterHasPage
 			if queryActive || filtering {
 				return "sr-" + a.selected
 			}
@@ -212,7 +242,9 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 
 		ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
 			ui.Dynamic(func() {
-				queryActive, filtering, _, _ := searchState()
+				k := rowsKeyMemo.Get()
+				queryActive := strings.TrimSpace(k.query) != ""
+				filtering := k.filterColorSet || k.filterTag != "" || k.filterHasImage || k.filterHasPage
 				ui.Column().Style(s.Width(s.Fill), s.Padding(16, 10), s.Gap(10), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 					ui.Text("没有匹配的笔记").Style(s.FontSize(12.5), s.TextColor(p.quiet))
 					clearLabel := "清空搜索"
@@ -251,8 +283,21 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 					}
 				}
 			})
+			var lastSubQuery string
+			var lastSubWords []string
+			subtitleWords := func(q string) []string {
+				if q != lastSubQuery {
+					lastSubQuery = q
+					lastSubWords = strings.Fields(strings.ToLower(q))
+				}
+				return lastSubWords
+			}
 			list := ui.List(rowsMemo, func(it sidebarRowItem) string { return it.key }, func(it sidebarRowItem, _ ui.ListRow) {
-				row := a.sidebarRow(p, it.key, it.label, it.subtitle, it.icon, it.count, func() bool {
+				subtitle := ""
+				if it.isSearch {
+					subtitle = a.searchResultSubtitleWords(it.targetID, subtitleWords(it.query))
+				}
+				row := a.sidebarRow(p, it.key, it.label, subtitle, it.icon, it.count, it.editing, func() bool {
 					return isRowSelected.Is(it.key)
 				}, func() {
 					if it.isSearch {
@@ -318,7 +363,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 	})
 }
 
-func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.SVG, count string, selected func() bool, onClick func()) ui.Element {
+func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.SVG, count string, editing bool, selected func() bool, onClick func()) ui.Element {
 	layoutAttr := s.Of(s.MinHeight(36), s.Padding(0, 10), s.Gap(8), s.Justify(s.Start))
 	if subtitle != "" {
 		layoutAttr = s.Of(s.MinHeight(46), s.Padding(6, 10), s.Gap(2), s.Justify(s.Center))
@@ -368,8 +413,8 @@ func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.
 		s.BorderWidth(1),
 		selStateAttr,
 		s.Checked(s.Background(p.selectedBg), s.BorderColor(p.rule), s.TextColor(p.ink)),
-		pressPoseAttr(a.editing()),
-	).Label(label).Disabled(a.editing()).Selected(selected).FocusRingColor(p.accent).OnClick(onClick)
+		pressPoseAttr(editing),
+	).Label(label).Disabled(editing).Selected(selected).FocusRingColor(p.accent).OnClick(onClick)
 	row.Children(func() {
 		if subtitle != "" {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {

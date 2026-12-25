@@ -104,6 +104,7 @@ type workspace struct {
 	secTitleCache                  map[secTitleKey]func(*ui.Painter, float32, float32, style.Color)
 	secTitleCacheGen               uint64
 	outlineCache                   outlineRowCache
+	branchCache                    branchStateCache
 	cardMenuOpen                   bool
 
 	cachedQuery      string
@@ -181,6 +182,7 @@ type workspace struct {
 	importFileFn        func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
 	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
 	writeClipboardFn    func(string)
+	onSearchSubtitle    func(id string)
 
 	updateMu                    sync.Mutex
 	update                      updateUIState
@@ -329,61 +331,112 @@ func buildSearchText(n notebook.Note) string {
 }
 
 func (a *workspace) searchResultSubtitle(id, query string) string {
+	return a.searchResultSubtitleWords(id, strings.Fields(strings.ToLower(query)))
+}
+
+func (a *workspace) searchResultSubtitleWords(id string, words []string) string {
+	if a.onSearchSubtitle != nil {
+		a.onSearchSubtitle(id)
+	}
 	n := a.tree.notes[id]
-	words := strings.Fields(strings.ToLower(query))
-	var sources []string
-	if strings.TrimSpace(n.Body) != "" {
-		sources = append(sources, n.Body)
-	}
-	if strings.TrimSpace(n.Excerpt) != "" {
-		sources = append(sources, n.Excerpt)
-	}
-	for _, blk := range n.Blocks {
-		if txt := blockPlainText(blk); txt != "" {
-			sources = append(sources, txt)
+	title := strings.TrimSpace(n.Title)
+	formatPreview := func(line string) string {
+		runes := []rune(line)
+		if len(runes) > 40 {
+			return string(runes[:40]) + "…"
 		}
+		return line
 	}
-	for _, src := range sources {
+	parentFallback := func() string {
+		if pid := a.tree.parent[id]; pid != "" {
+			if pNote, ok := a.tree.notes[pid]; ok && pNote.ID != a.tree.root {
+				return noteTitle(pNote)
+			}
+		}
+		return ""
+	}
+	normalize := func(src string) string {
+		if strings.TrimSpace(src) == "" {
+			return ""
+		}
 		line := strings.Join(strings.Fields(src), " ")
-		if line == "" || line == strings.TrimSpace(n.Title) {
-			continue
+		if line == "" || line == title {
+			return ""
+		}
+		return line
+	}
+
+	if len(words) == 0 {
+		if pf := parentFallback(); pf != "" {
+			return pf
+		}
+		if line := normalize(n.Body); line != "" {
+			return formatPreview(line)
+		}
+		if line := normalize(n.Excerpt); line != "" {
+			return formatPreview(line)
+		}
+		for _, blk := range n.Blocks {
+			if line := normalize(blockPlainText(blk)); line != "" {
+				return formatPreview(line)
+			}
+		}
+		return ""
+	}
+
+	firstLine := ""
+	checkSrc := func(src string) (string, bool) {
+		line := normalize(src)
+		if line == "" {
+			return "", false
+		}
+		if firstLine == "" {
+			firstLine = line
 		}
 		low := strings.ToLower(line)
 		for _, w := range words {
-			if w != "" && strings.Contains(low, w) {
-				runes := []rune(line)
-				if len(runes) > 42 {
-					idx := strings.Index(low, w)
-					runeIdx := len([]rune(line[:max(0, idx)]))
-					start := max(0, runeIdx-10)
-					end := min(len(runes), start+40)
-					snippet := string(runes[start:end])
-					if start > 0 {
-						snippet = "…" + snippet
-					}
-					if end < len(runes) {
-						snippet += "…"
-					}
-					return snippet
-				}
-				return line
+			if w == "" {
+				continue
 			}
-		}
-	}
-	if pid := a.tree.parent[id]; pid != "" {
-		if pNote, ok := a.tree.notes[pid]; ok && pNote.ID != a.tree.root {
-			return noteTitle(pNote)
-		}
-	}
-	for _, src := range sources {
-		line := strings.Join(strings.Fields(src), " ")
-		if line != "" && line != strings.TrimSpace(n.Title) {
+			idx := strings.Index(low, w)
+			if idx < 0 {
+				continue
+			}
 			runes := []rune(line)
-			if len(runes) > 40 {
-				return string(runes[:40]) + "…"
+			if len(runes) > 42 {
+				runeIdx := min(len([]rune(low[:idx])), len(runes))
+				start := max(0, runeIdx-10)
+				end := min(len(runes), start+40)
+				snippet := string(runes[start:end])
+				if start > 0 {
+					snippet = "…" + snippet
+				}
+				if end < len(runes) {
+					snippet += "…"
+				}
+				return snippet, true
 			}
-			return line
+			return line, true
 		}
+		return "", false
+	}
+
+	if s, ok := checkSrc(n.Body); ok {
+		return s
+	}
+	if s, ok := checkSrc(n.Excerpt); ok {
+		return s
+	}
+	for _, blk := range n.Blocks {
+		if s, ok := checkSrc(blockPlainText(blk)); ok {
+			return s
+		}
+	}
+	if pf := parentFallback(); pf != "" {
+		return pf
+	}
+	if firstLine != "" {
+		return formatPreview(firstLine)
 	}
 	return ""
 }
@@ -738,11 +791,15 @@ func (a *workspace) noteMatchesFilter(n notebook.Note) bool {
 }
 
 func (a *workspace) searchNotes() []string {
+	return a.searchNotesFor(a.query)
+}
+
+func (a *workspace) searchNotesFor(query string) []string {
 	sig := a.filterSignature()
-	if a.cachedQueryReady && a.cachedQuery == a.query && a.cachedFilterSig == sig {
+	if a.cachedQueryReady && a.cachedQuery == query && a.cachedFilterSig == sig {
 		return a.cachedHits
 	}
-	words := strings.Fields(strings.ToLower(a.query))
+	words := strings.Fields(strings.ToLower(query))
 	filtering := a.hasActiveFilter()
 	var ids []string
 	for _, id := range a.tree.order {
@@ -764,7 +821,7 @@ func (a *workspace) searchNotes() []string {
 		}
 		ids = append(ids, id)
 	}
-	a.cachedQuery = a.query
+	a.cachedQuery = query
 	a.cachedFilterSig = sig
 	a.cachedHits = ids
 	a.cachedQueryReady = true

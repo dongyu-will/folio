@@ -214,6 +214,10 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 	rtKey := ui.NewMemo(func() rightKey {
 		a.trackUI()
 		a.trackPDF()
+		var hasExpand, hasCollapsed bool
+		if a.mode != pdfMode {
+			hasExpand, hasCollapsed = a.branchState()
+		}
 		return rightKey{
 			mode:         a.mode,
 			layout:       a.settings.LayoutMode(),
@@ -221,8 +225,8 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 			recite:       a.reciteMode,
 			editing:      a.editing(),
 			marginOpen:   a.pdf.marginOpen,
-			hasExpand:    a.hasExpandableBranches(),
-			hasCollapsed: a.hasCollapsedBranches(),
+			hasExpand:    hasExpand,
+			hasCollapsed: hasCollapsed,
 			showPrefs:    a.lastViewWide && (a.settings.SidebarCollapsed || a.sidebarHiddenForSplit || !a.lastViewSidebar),
 			hasBadge:     a.hasUpdateBadge(),
 		}

@@ -1893,3 +1893,83 @@ func TestStickyEditorDiscardGuardColorsAndVirtualizedParentPicker(t *testing.T) 
 		t.Fatalf("editor static effects: %v", se)
 	}
 }
+
+func TestSidebarSearchLazySubtitlesAndVirtualization(t *testing.T) {
+	const total = 1000
+	roots := make([]string, 0, total)
+	notes := make([]notebook.Note, 0, total)
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("n-%d", i)
+		roots = append(roots, id)
+		notes = append(notes, notebook.Note{
+			ID:    id,
+			Title: fmt.Sprintf("笔记 %d", i),
+			Body:  "示例正文内容",
+		})
+	}
+	book := notebook.Book{ID: "lazy-sb", Title: "懒加载侧边栏", Roots: roots, Notes: notes}
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	calls := 0
+	app.onSearchSubtitle = func(string) { calls++ }
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	if calls != 0 {
+		t.Fatalf("expected zero subtitle calls without search, got %d", calls)
+	}
+
+	app.sigQuery.Set("示例")
+	tester.Frame()
+	if !tester.HasText("搜索结果 · 1000") {
+		t.Fatalf("expected 1000 search hits kicker, texts=%v", tester.Texts())
+	}
+	if calls == 0 || calls > 50 {
+		t.Fatalf("expected virtualized lazy subtitle calls in (0, 50], got %d", calls)
+	}
+
+	// Selecting notes or clicking a visible search row must not rebuild rowsMemo or recompute subtitles.
+	calls = 0
+	app.setNote("n-5")
+	app.notify()
+	tester.Frame()
+	app.setNote("n-1")
+	app.notify()
+	tester.Frame()
+	if err := tester.Click("笔记 2"); err != nil {
+		t.Fatalf("click visible search row: %v", err)
+	}
+	tester.Frame()
+	if calls != 0 {
+		t.Fatalf("expected zero subtitle recomputations on selection changes, got %d", calls)
+	}
+
+	// Narrowing query updates visible rows lazily.
+	calls = 0
+	app.sigQuery.Set("笔记 5")
+	tester.Frame()
+	if !tester.HasText("笔记 5") || calls == 0 || calls > 50 {
+		t.Fatalf("expected narrowed search results with lazy calls in (0, 50], got %d", calls)
+	}
+
+	// Reloading the book bumps tree.id and remounts visible rows with updated subtitle.
+	calls = 0
+	book.Notes[5].Body = "示例已更新内容"
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("示例已更新内容") || calls == 0 || calls > 50 {
+		t.Fatalf("expected updated visible row subtitle after tree reload (calls=%d), texts=%v", calls, tester.Texts())
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("sidebar lazy search untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("sidebar lazy search owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("sidebar lazy search static effects: %v", se)
+	}
+}

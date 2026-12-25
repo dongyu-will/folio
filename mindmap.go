@@ -102,12 +102,16 @@ const (
 	cardBlockDividerH = 9
 )
 
+func (a *workspace) isVisibleNote(cid string) bool {
+	n := a.tree.notes[cid]
+	return n.Title != "" || hasNoteContent(n) || len(a.tree.kids[cid]) > 0 || cid == a.selected
+}
+
 func (a *workspace) visibleKids(id string) []string {
 	children := a.tree.kids[id]
 	shown := make([]string, 0, len(children))
 	for _, cid := range children {
-		n := a.tree.notes[cid]
-		if n.Title != "" || hasNoteContent(n) || len(a.tree.kids[cid]) > 0 || cid == a.selected {
+		if a.isVisibleNote(cid) {
 			shown = append(shown, cid)
 		}
 	}
@@ -143,42 +147,86 @@ func (a *workspace) activeRootID() string {
 	return a.tree.root
 }
 
-func (a *workspace) walkBranchState(visit func(id string, hasKids bool) bool) bool {
+type branchStateCache struct {
+	valid        bool
+	treeID       uint64
+	scope        string
+	expandedNil  bool
+	expandedSig  uint64
+	emptySelID   string
+	hasExpand    bool
+	hasCollapsed bool
+}
+
+func (a *workspace) branchState() (hasExpand, hasCollapsed bool) {
+	expandedNil := a.expanded == nil
+	expSig := a.expandedSignature()
+	emptySelID := ""
+	if a.selected != "" {
+		if n, ok := a.tree.notes[a.selected]; ok && n.Title == "" && !hasNoteContent(n) && len(a.tree.kids[a.selected]) == 0 {
+			emptySelID = a.selected
+		}
+	}
+	bc := &a.branchCache
+	if bc.valid &&
+		bc.treeID == a.tree.id &&
+		bc.scope == a.scope &&
+		bc.expandedNil == expandedNil &&
+		bc.expandedSig == expSig &&
+		bc.emptySelID == emptySelID {
+		return bc.hasExpand, bc.hasCollapsed
+	}
 	rootID := a.activeRootID()
-	seen := make(map[string]bool, len(a.tree.order))
+	seen := make(map[string]bool, min(len(a.tree.order)+1, 32))
 	var walk func(id string) bool
 	walk = func(id string) bool {
 		if seen[id] {
 			return false
 		}
 		seen[id] = true
-		kids := a.visibleKids(id)
-		if id != rootID && len(kids) > 0 && visit(id, true) {
-			return true
-		}
-		for _, cid := range kids {
+		checkedSelf := false
+		for _, cid := range a.tree.kids[id] {
+			if !a.isVisibleNote(cid) {
+				continue
+			}
+			if id != rootID && !checkedSelf {
+				checkedSelf = true
+				hasExpand = true
+				if !expandedNil && !a.expanded[id] {
+					hasCollapsed = true
+				}
+				if expandedNil || hasCollapsed {
+					return true
+				}
+			}
 			if walk(cid) {
 				return true
 			}
 		}
 		return false
 	}
-	return walk(rootID)
+	walk(rootID)
+	*bc = branchStateCache{
+		valid:        true,
+		treeID:       a.tree.id,
+		scope:        a.scope,
+		expandedNil:  expandedNil,
+		expandedSig:  expSig,
+		emptySelID:   emptySelID,
+		hasExpand:    hasExpand,
+		hasCollapsed: hasCollapsed,
+	}
+	return hasExpand, hasCollapsed
 }
 
 func (a *workspace) hasExpandableBranches() bool {
-	return a.walkBranchState(func(_ string, hasKids bool) bool {
-		return hasKids
-	})
+	hasExpand, _ := a.branchState()
+	return hasExpand
 }
 
 func (a *workspace) hasCollapsedBranches() bool {
-	if a.expanded == nil {
-		return false
-	}
-	return a.walkBranchState(func(id string, hasKids bool) bool {
-		return hasKids && !a.expanded[id]
-	})
+	_, hasCollapsed := a.branchState()
+	return hasCollapsed
 }
 
 func (a *workspace) toggleBranch(id string) {

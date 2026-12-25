@@ -174,6 +174,7 @@ func (a *workspace) releaseMemoryCaches() {
 	a.secTitleCache = nil
 	a.secTitleCacheGen = 0
 	a.outlineCache = outlineRowCache{}
+	a.branchCache = branchStateCache{}
 	a.clearMediaCache()
 	mathfmt.ClearCaches()
 	clearMathGlyphCache()

@@ -182,3 +182,32 @@ func BenchmarkIdleFrameCost(b *testing.B) {
 		tt.Frame()
 	}
 }
+
+func BenchmarkSidebarSearch1000NotesTyping(b *testing.B) {
+	app := newBenchWorkspace(b, 1000)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	queries := []string{"示例", "笔记", "示例 1", "笔记 5"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		app.sigQuery.Set(queries[i%len(queries)])
+		tt.Frame()
+	}
+}
+
+func BenchmarkSidebarSearch1000NotesSelect(b *testing.B) {
+	app := newBenchWorkspace(b, 1000)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	app.sigQuery.Set("示例")
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		id := app.tree.order[i%len(app.tree.order)]
+		app.setNoteAt(id, app.tree.trail(id), false)
+		app.notify()
+		tt.Frame()
+	}
+}

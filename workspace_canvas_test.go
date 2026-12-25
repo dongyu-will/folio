@@ -1137,3 +1137,121 @@ func TestTouchZoomHitTargetsAndMinimapInvalidation(t *testing.T) {
 		t.Fatalf("minimap static effects: %v", se)
 	}
 }
+
+func TestBranchStateCacheAndSinglePass(t *testing.T) {
+	book := notebook.Book{
+		ID:        "branch-cache",
+		Title:     "分支缓存测试",
+		Documents: []notebook.Document{{ID: "doc-bc", Title: "讲义.pdf", LastPage: 1}},
+		Roots:     []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "根", Children: []string{"b1", "b2"}},
+			{ID: "b1", Title: "分支1", Children: []string{"c1"}},
+			{ID: "c1", Title: "叶子1", Body: "正文"},
+			{ID: "b2", Title: "分支2"},
+		},
+	}
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.setAllExpanded(true)
+
+	hasExpand, hasCollapsed := app.branchState()
+	if !hasExpand || hasCollapsed || !app.branchCache.valid {
+		t.Fatalf("expected expandable=true collapsed=false cached, got expand=%v collapsed=%v valid=%v", hasExpand, hasCollapsed, app.branchCache.valid)
+	}
+	app.setNote("c1")
+	if allocs := testing.AllocsPerRun(20, func() { _, _ = app.branchState() }); allocs != 0 {
+		t.Fatalf("expected 0 allocs on branchState cache hit, got %v", allocs)
+	}
+
+	app.toggleBranch("b1")
+	if _, collapsed := app.branchState(); !collapsed {
+		t.Fatal("expected toggleBranch(b1) to invalidate cache and report collapsed=true")
+	}
+	app.setAllExpanded(true)
+	if _, collapsed := app.branchState(); collapsed {
+		t.Fatal("expected setAllExpanded(true) to report collapsed=false")
+	}
+	app.setAllExpanded(false)
+	if _, collapsed := app.branchState(); !collapsed {
+		t.Fatal("expected setAllExpanded(false) to report collapsed=true")
+	}
+
+	// Scope change to leaf-bearing branch b1 has no nested expandable sub-branches.
+	app.selectScope("b1")
+	if exp, col := app.branchState(); exp || col {
+		t.Fatalf("expected scoped b1 to have expand=false collapsed=false, got %v/%v", exp, col)
+	}
+	app.selectScope("")
+	if exp, _ := app.branchState(); !exp {
+		t.Fatal("expected clearing scope to restore expand=true")
+	}
+
+	// expandedNil distinction: nil map means never collapsed; empty non-nil map means collapsed.
+	app.expanded = nil
+	if exp, col := app.branchState(); !exp || col {
+		t.Fatalf("expected nil expanded to report expand=true collapsed=false, got %v/%v", exp, col)
+	}
+	app.expanded = map[string]bool{}
+	if exp, col := app.branchState(); !exp || !col {
+		t.Fatalf("expected empty non-nil expanded to report expand=true collapsed=true, got %v/%v", exp, col)
+	}
+
+	// Reloading library updates cached treeID.
+	prevTreeID := app.branchCache.treeID
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.branchState()
+	if app.branchCache.treeID == prevTreeID {
+		t.Fatal("expected branchCache.treeID to update after setLibrary")
+	}
+
+	// Empty-leaf selection makes its parent expandable (emptySelID key).
+	emptyBook := notebook.Book{
+		ID:    "empty-leaf-bc",
+		Title: "空叶子测试",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "根", Children: []string{"p"}},
+			{ID: "p", Title: "父", Children: []string{"empty"}},
+			{ID: "empty"},
+		},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{emptyBook}}, emptyBook.ID)
+	app.setAllExpanded(true)
+	app.setNote("p")
+	if exp, _ := app.branchState(); exp {
+		t.Fatal("expected parent of unselected empty leaf to be non-expandable")
+	}
+	app.setNote("empty")
+	if exp, _ := app.branchState(); !exp {
+		t.Fatal("expected selecting empty leaf to invalidate branchCache and make parent expandable")
+	}
+
+	// Cyclic DAG terminates safely.
+	cyclicBook := notebook.Book{
+		ID:    "cyclic-bc",
+		Title: "循环图测试",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "根", Children: []string{"a"}},
+			{ID: "a", Title: "A", Children: []string{"b"}},
+			{ID: "b", Title: "B", Children: []string{"a"}},
+		},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{cyclicBook}}, cyclicBook.ID)
+	app.setAllExpanded(true)
+	if exp, _ := app.branchState(); !exp {
+		t.Fatal("expected cyclic DAG branchState to terminate and report expand=true")
+	}
+
+	// pdfMode skips branchState computation in rtKey.
+	pdfApp := &workspace{store: notebook.NewStore(t.TempDir())}
+	pdfApp.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	pdfApp.mode = pdfMode
+	pdfApp.branchCache = branchStateCache{}
+	tester := ui.NewTester(pdfApp.view, 1280, 800)
+	tester.Frame()
+	if pdfApp.branchCache.valid {
+		t.Fatal("expected pdfMode not to compute/populate branchCache")
+	}
+}

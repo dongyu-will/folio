@@ -390,3 +390,53 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		t.Fatalf("task progress mismatch:\n got=%+v\nwant=%+v", emitted, wantBars)
 	}
 }
+
+func TestSearchResultSubtitleVariants(t *testing.T) {
+	longPrefix := strings.Repeat("甲", 20)
+	longBody := longPrefix + "关键公式Alpha" + strings.Repeat("乙", 30)
+	veryLongPreview := strings.Repeat("预", 50)
+	unicodeBody := strings.Repeat("İ", 30) + "target" + strings.Repeat("尾", 25)
+
+	book := notebook.Book{
+		ID:    "sub/test",
+		Title: "摘要测试本",
+		Roots: []string{"root", "preview", "empty-filter-root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "父章节", Children: []string{"multi", "long", "title-hit", "unicode", "filter-child"}},
+			{ID: "multi", Title: "多词标题", Body: "Prefix Alpha Beta Suffix"},
+			{ID: "long", Title: "长正文", Body: longBody},
+			{ID: "title-hit", Title: "标签与标题命中词", Body: "这里没有查询关键词"},
+			{ID: "unicode", Title: "大小写折叠", Body: unicodeBody},
+			{ID: "filter-child", Title: "筛选子节点", Body: "子节点正文"},
+			{ID: "preview", Title: "同名内容", Body: "同名内容", Excerpt: veryLongPreview},
+			{ID: "empty-filter-root", Title: "空查询根", Body: "同名根外正文预览"},
+		},
+	}
+	app := &workspace{}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	if got := app.searchResultSubtitle("multi", "BETA alpha"); got != "Prefix Alpha Beta Suffix" {
+		t.Fatalf("multi-word match mismatch: %q", got)
+	}
+	longGot := app.searchResultSubtitle("long", "alpha")
+	if !strings.HasPrefix(longGot, "…") || !strings.HasSuffix(longGot, "…") || !strings.Contains(longGot, "关键公式Alpha") {
+		t.Fatalf("expected windowed long-body snippet with ellipses, got %q", longGot)
+	}
+	if got := app.searchResultSubtitle("title-hit", "标题命中词"); got != "父章节" {
+		t.Fatalf("expected parent-title fallback, got %q", got)
+	}
+	previewGot := app.searchResultSubtitle("preview", "不存在的词")
+	if !strings.HasSuffix(previewGot, "…") || len([]rune(previewGot)) != 41 {
+		t.Fatalf("expected 40-rune preview + ellipsis skipping body==title, got %q (runes=%d)", previewGot, len([]rune(previewGot)))
+	}
+	if got := app.searchResultSubtitle("filter-child", ""); got != "父章节" {
+		t.Fatalf("expected empty-query filter mode parent fallback, got %q", got)
+	}
+	if got := app.searchResultSubtitle("empty-filter-root", ""); got != "同名根外正文预览" {
+		t.Fatalf("expected empty-query filter mode body preview fallback, got %q", got)
+	}
+	uniGot := app.searchResultSubtitle("unicode", "target")
+	if !strings.Contains(uniGot, "target") || !strings.HasPrefix(uniGot, "…") {
+		t.Fatalf("expected safe unicode case-fold windowing, got %q", uniGot)
+	}
+}
