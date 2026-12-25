@@ -989,20 +989,20 @@ func TestSearchPDFTextPureGo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hits, err := searchPDFTextPureGo(pdfPath, "newton second", 50)
+	hits, truncated, err := searchPDFTextPureGo(pdfPath, "newton second", 50)
 	if err != nil {
 		t.Fatalf("searchPDFTextPureGo failed: %v", err)
 	}
-	if len(hits) != 1 || hits[0].Page != 0 || !strings.Contains(hits[0].Snippet, "Newton Second Law") {
-		t.Fatalf("unexpected compressed stream hits: %+v", hits)
+	if truncated || len(hits) != 1 || hits[0].Page != 0 || !strings.Contains(hits[0].Snippet, "Newton Second Law") {
+		t.Fatalf("unexpected compressed stream hits: truncated=%v hits=%+v", truncated, hits)
 	}
 
-	hits2, err := searchPDFTextPureGo(pdfPath, "gauss law", 50)
+	hits2, truncated2, err := searchPDFTextPureGo(pdfPath, "gauss law", 50)
 	if err != nil {
 		t.Fatalf("searchPDFTextPureGo plain stream failed: %v", err)
 	}
-	if len(hits2) != 1 || hits2[0].Page != 1 || !strings.Contains(hits2[0].Snippet, "Gauss Law") {
-		t.Fatalf("unexpected page 2 hits: %+v", hits2)
+	if truncated2 || len(hits2) != 1 || hits2[0].Page != 1 || !strings.Contains(hits2[0].Snippet, "Gauss Law") {
+		t.Fatalf("unexpected page 2 hits: truncated=%v hits=%+v", truncated2, hits2)
 	}
 }
 
@@ -1050,7 +1050,7 @@ func TestPhase2PDFThumbsAndSearchInteraction(t *testing.T) {
 	app.applyPDFSearchResult(app.pdf.searchSeq, docID, []pdfSearchHit{
 		{Page: 0, Snippet: "第 1 页命中摘要"},
 		{Page: 3, Snippet: "第 4 页命中摘要"},
-	}, nil)
+	}, false, nil)
 	tester.Frame()
 	if !tester.HasText("1/2") || app.pdf.page != 0 {
 		t.Fatalf("expected first search hit jumped to page 0 and counter 1/2, page=%d", app.pdf.page)
@@ -1089,5 +1089,102 @@ func TestPDFDaemonRequestEncodesPageZero(t *testing.T) {
 	}
 	if strings.Contains(string(searchRaw), `"page"`) {
 		t.Fatalf("expected search request with nil Page to omit page field, got %s", searchRaw)
+	}
+}
+
+func TestPDFSearchSanitizedErrorsTruncationAndPageClamp(t *testing.T) {
+	// 1. Truncation detection in pure-Go PDF search (205 hits > 200 cap).
+	var pdf bytes.Buffer
+	pdf.WriteString("%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\nstream\n")
+	pdf.WriteString(strings.Repeat("BT (alpha) Tj ET\n", 205))
+	pdf.WriteString("endstream\nendobj\n")
+	pdfPath := filepath.Join(t.TempDir(), "many-hits.pdf")
+	if err := os.WriteFile(pdfPath, pdf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hits, truncated, err := searchPDFTextPureGo(pdfPath, "alpha", 200)
+	if err != nil {
+		t.Fatalf("searchPDFTextPureGo failed: %v", err)
+	}
+	if !truncated || len(hits) != 200 {
+		t.Fatalf("expected truncated=true and 200 hits, got truncated=%v len=%d", truncated, len(hits))
+	}
+
+	// 2. UI truncation banner + counter ("1/200+").
+	docID := "doc-invalid-for-empty-path"
+	missingHexID := strings.Repeat("a", 64)
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	book := notebook.Book{
+		ID:        "b-clamp",
+		Title:     "PDF 边界测试",
+		Documents: []notebook.Document{{ID: docID, Title: "讲义.pdf", LastPage: 10}, {ID: missingHexID, Title: "缺失.pdf", LastPage: 1}},
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "笔记", Body: "正文"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.mode = pdfMode
+	app.pdf.searchOpen = true
+	if app.pdf.page != 9 {
+		t.Fatalf("expected initial page from LastPage=10 to be 9, got %d", app.pdf.page)
+	}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	app.applyPDFSearchResult(app.pdf.searchSeq, docID, hits, truncated, nil)
+	tester.Frame()
+	if !tester.HasText("1/200+") {
+		t.Fatalf("expected truncated counter 1/200+, texts=%v", tester.Texts())
+	}
+	if !tester.HasText("仅显示前 200 处匹配，可输入更精确关键词缩小范围") {
+		t.Fatalf("expected truncation banner text, texts=%v", tester.Texts())
+	}
+
+	// 3. Empty DocumentPath surfaces sanitized friendly error + inline retry button.
+	app.sigPDFSearch.Set("alpha")
+	app.startPDFSearch()
+	tester.Frame()
+	wantErr := friendlyError(os.ErrNotExist)
+	if app.pdf.searchErr != wantErr || app.pdf.searchTruncated {
+		t.Fatalf("expected sanitized empty-path error %q and truncated=false, got err=%q truncated=%v", wantErr, app.pdf.searchErr, app.pdf.searchTruncated)
+	}
+	if !tester.HasText(wantErr) || !tester.HasText("重试") {
+		t.Fatalf("expected inline error and retry button, texts=%v", tester.Texts())
+	}
+
+	// 4. Unreadable/missing PDF file path also sanitizes error without leaking OS path.
+	app.setPDFDocument(missingHexID)
+	app.pdf.searchOpen = true
+	app.sigPDFSearch.Set("alpha")
+	app.startPDFSearch()
+	tester.Frame()
+	if app.pdf.searchErr != wantErr || strings.Contains(app.pdf.searchErr, missingHexID) || strings.Contains(strings.ToLower(app.pdf.searchErr), "open ") {
+		t.Fatalf("expected sanitized unreadable-file error %q without raw path, got %q", wantErr, app.pdf.searchErr)
+	}
+	if !tester.HasText("重试") {
+		t.Fatalf("expected inline retry button after file error, texts=%v", tester.Texts())
+	}
+
+	// 5. Upper-bound clamp in setPDFPage and scNextPage shortcut.
+	app.pdf.counts = map[string]int{missingHexID: 4}
+	app.setPDFPage(999)
+	if app.pdf.page != 3 {
+		t.Fatalf("expected setPDFPage(999) clamped to 3, got %d", app.pdf.page)
+	}
+	tester.Frame()
+	tester.Key(0, ui.KeyPageDown)
+	tester.Frame()
+	if app.pdf.page != 3 {
+		t.Fatalf("expected scNextPage at last page to stay at 3, got %d", app.pdf.page)
+	}
+
+	// 6. Reactive hygiene check.
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
 	}
 }

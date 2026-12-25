@@ -65,19 +65,20 @@ type pdfState struct {
 	focusedHighlightNoteID   string
 	highlightSelectedAt      string
 
-	thumbsOpen   bool
-	thumbScroll  *ui.ScrollState
-	searchOpen   bool
-	searchQuery  string
-	searchHits   []pdfSearchHit
-	searchIndex  int
-	searchBusy   bool
-	searchDoc    string
-	searchDone   bool
-	searchErr    string
-	searchSeq    uint64
-	searchScroll *ui.ScrollState
-	now          time.Time
+	thumbsOpen      bool
+	thumbScroll     *ui.ScrollState
+	searchOpen      bool
+	searchQuery     string
+	searchHits      []pdfSearchHit
+	searchTruncated bool
+	searchIndex     int
+	searchBusy      bool
+	searchDoc       string
+	searchDone      bool
+	searchErr       string
+	searchSeq       uint64
+	searchScroll    *ui.ScrollState
+	now             time.Time
 }
 
 type pdfDisplay struct {
@@ -258,6 +259,10 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 					p.counts = make(map[string]int)
 				}
 				p.counts[ref.document] = item.count
+				if ref.document == p.document && p.page >= item.count {
+					a.setPDFPage(item.count - 1)
+					return
+				}
 			}
 			cache, recent, limit := &p.cache, &p.recent, 3
 			if request == pdfThumbnail {
@@ -371,6 +376,9 @@ func (a *workspace) setPDFPage(page int) {
 		ds.ScrollTo(sx, sy)
 	}
 	nextPage := max(0, page)
+	if count := a.pdf.counts[a.pdf.document]; count > 0 && nextPage >= count {
+		nextPage = count - 1
+	}
 	a.pdf.page = nextPage
 	a.androidInk.pdf = penZone{}
 	ensurePDFScroll(&a.pdf.scroll).ScrollTo(0, 0)
@@ -717,6 +725,7 @@ func (a *workspace) pdfResolution(ref pageRef, width, height float32) (fitSide, 
 func (a *workspace) clearPDFSearch() {
 	a.pdf.searchSeq++
 	a.pdf.searchHits = nil
+	a.pdf.searchTruncated = false
 	a.pdf.searchIndex = 0
 	a.pdf.searchBusy = false
 	a.pdf.searchDoc = ""
@@ -752,6 +761,14 @@ func (a *workspace) startPDFSearch() {
 	docID := a.pdf.document
 	docPath := a.store.DocumentPath(docID)
 	if docPath == "" {
+		a.pdf.searchSeq++
+		a.pdf.searchBusy = false
+		a.pdf.searchDone = true
+		a.pdf.searchHits = nil
+		a.pdf.searchTruncated = false
+		a.pdf.searchIndex = 0
+		a.pdf.searchErr = friendlyError(os.ErrNotExist)
+		a.notifyPDF()
 		return
 	}
 	a.pdf.searchSeq++
@@ -761,38 +778,41 @@ func (a *workspace) startPDFSearch() {
 	a.pdf.searchErr = ""
 	a.pdf.searchDoc = docID
 	a.pdf.searchHits = nil
+	a.pdf.searchTruncated = false
 	a.pdf.searchIndex = 0
 	ensurePDFScroll(&a.pdf.searchScroll).ScrollTo(0, 0)
 	a.notifyPDF()
 
 	win := a.window()
 	if win == nil {
-		hits, err := searchPDFText(docPath, query, 200)
-		a.applyPDFSearchResult(seq, docID, hits, err)
+		hits, truncated, err := searchPDFText(docPath, query, 200)
+		a.applyPDFSearchResult(seq, docID, hits, truncated, err)
 		return
 	}
 	go func() {
-		hits, err := searchPDFText(docPath, query, 200)
+		hits, truncated, err := searchPDFText(docPath, query, 200)
 		win.Update(func() {
-			a.applyPDFSearchResult(seq, docID, hits, err)
+			a.applyPDFSearchResult(seq, docID, hits, truncated, err)
 		})
 	}()
 }
 
-func (a *workspace) applyPDFSearchResult(seq uint64, docID string, hits []pdfSearchHit, err error) {
+func (a *workspace) applyPDFSearchResult(seq uint64, docID string, hits []pdfSearchHit, truncated bool, err error) {
 	if seq != a.pdf.searchSeq || a.pdf.document != docID {
 		return
 	}
 	a.pdf.searchBusy = false
 	a.pdf.searchDone = true
 	if err != nil {
-		a.pdf.searchErr = err.Error()
+		a.pdf.searchErr = friendlyError(err)
 		a.pdf.searchHits = nil
+		a.pdf.searchTruncated = false
 		a.notifyPDF()
 		return
 	}
 	a.pdf.searchErr = ""
 	a.pdf.searchHits = hits
+	a.pdf.searchTruncated = truncated
 	a.pdf.searchIndex = 0
 	if len(hits) > 0 {
 		a.jumpPDFSearchHit(0)

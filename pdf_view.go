@@ -525,6 +525,11 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 		if len(a.pdf.searchHits) > 0 || a.pdf.searchDone || a.pdf.searchErr != "" {
 			if len(a.pdf.searchHits) > 0 {
 				h += min(116, float32(len(a.pdf.searchHits))*32+8)
+				if a.pdf.searchTruncated {
+					h += 28
+				}
+			} else if a.pdf.searchErr != "" {
+				h += 36
 			} else {
 				h += 30
 			}
@@ -923,35 +928,39 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 
 func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 	type searchRowKey struct {
-		busy     bool
-		canStart bool
-		hitCount int
-		hitIdx   int
+		busy      bool
+		canStart  bool
+		hitCount  int
+		hitIdx    int
+		truncated bool
 	}
 	rowKey := ui.NewMemo(func() searchRowKey {
 		a.trackPDF()
 		q := a.sigPDFSearch.Get()
 		a.pdf.searchQuery = q
 		return searchRowKey{
-			busy:     a.pdf.searchBusy,
-			canStart: strings.TrimSpace(q) != "",
-			hitCount: len(a.pdf.searchHits),
-			hitIdx:   a.pdf.searchIndex,
+			busy:      a.pdf.searchBusy,
+			canStart:  strings.TrimSpace(q) != "",
+			hitCount:  len(a.pdf.searchHits),
+			hitIdx:    a.pdf.searchIndex,
+			truncated: a.pdf.searchTruncated,
 		}
 	})
 	type resultsKey struct {
-		err      string
-		done     bool
-		hitCount int
-		seq      uint64
+		err       string
+		done      bool
+		hitCount  int
+		truncated bool
+		seq       uint64
 	}
 	resKey := ui.NewMemo(func() resultsKey {
 		a.trackPDF()
 		return resultsKey{
-			err:      a.pdf.searchErr,
-			done:     a.pdf.searchDone,
-			hitCount: len(a.pdf.searchHits),
-			seq:      a.pdf.searchSeq,
+			err:       a.pdf.searchErr,
+			done:      a.pdf.searchDone,
+			hitCount:  len(a.pdf.searchHits),
+			truncated: a.pdf.searchTruncated,
+			seq:       a.pdf.searchSeq,
 		}
 	})
 	type pdfHitRow struct {
@@ -997,9 +1006,15 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 				}
 				pillButton(p, searchLabel, nil, false, k.busy || !k.canStart, a.startPDFSearch).Style(s.Height(26))
 				if k.hitCount > 0 {
-					ui.Textf("%d/%d", k.hitIdx+1, k.hitCount).
-						Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
-						ContentTransition(ctNumeric(false))
+					if k.truncated {
+						ui.Textf("%d/%d+", k.hitIdx+1, k.hitCount).
+							Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
+							ContentTransition(ctNumeric(false))
+					} else {
+						ui.Textf("%d/%d", k.hitIdx+1, k.hitCount).
+							Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
+							ContentTransition(ctNumeric(false))
+					}
 					designToolbarButton(p, icChevronLeft, "上一处", 24, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex - 1) })
 					designToolbarButton(p, icChevronRight, "下一处", 24, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex + 1) })
 				}
@@ -1009,11 +1024,28 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 		ui.Dynamic(func() {
 			k := resKey.Get()
 			if k.err != "" {
-				ui.Text(k.err).Style(s.Padding(4, 12, 8), s.FontSize(11.5), s.TextColor(p.danger))
+				ui.Row().Key("pdf-search-error").Style(
+					s.Width(s.Fill), s.Height(36), s.Padding(4, 10, 8, 12), s.Gap(8), s.Align(s.Center),
+				).Children(func() {
+					ui.Text(k.err).Style(s.FontSize(11.5), s.TextColor(p.danger), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+					pillButton(p, "重试", icUpdateRefresh, true, false, a.startPDFSearch).Style(s.Height(24))
+				})
 			} else if k.done && k.hitCount == 0 {
 				ui.Text("未找到匹配内容（纯图片扫描版 PDF 暂不支持全文检索）").
 					Style(s.Padding(4, 12, 8), s.FontSize(11.5), s.TextColor(p.quiet))
 			} else if k.hitCount > 0 {
+				if k.truncated {
+					ui.Box().Style(s.Width(s.Fill), s.Height(28), s.Padding(0, 10, 4, 10)).Children(func() {
+						ui.Row().Key("pdf-search-truncated").Style(
+							s.Width(s.Fill), s.Height(24), s.Padding(0, 8, 0, 8),
+							s.Radius(6), s.Align(s.Center),
+							s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+						).Children(func() {
+							ui.Textf("仅显示前 %d 处匹配，可输入更精确关键词缩小范围", k.hitCount).
+								Style(s.FontSize(11), s.TextColor(p.accent), s.SingleLine(true), s.Ellipsis("…"))
+						})
+					})
+				}
 				listH := min(116, float32(k.hitCount)*32+8)
 				var hitList *ui.ListElement[pdfHitRow, int]
 				hitList = ui.List(hitsMemo, func(h pdfHitRow) int { return h.idx }, func(h pdfHitRow, _ ui.ListRow) {

@@ -453,6 +453,17 @@ func mergeBookUpdate(target *Book, incoming Book) {
 				n.Body = old.Body
 				n.BodyEdited = true
 			}
+			if old.MetaEdited {
+				n.Color = cloneColorPtr(old.Color)
+				n.Tags = slices.Clone(old.Tags)
+				n.MetaEdited = true
+			}
+			if old.CreatedAt > 0 && n.CreatedAt == 0 {
+				n.CreatedAt = old.CreatedAt
+			}
+			if (old.TitleEdited || old.BodyEdited || old.MetaEdited) && old.UpdatedAt > n.UpdatedAt {
+				n.UpdatedAt = old.UpdatedAt
+			}
 			for _, childID := range old.Children {
 				if strings.HasPrefix(childID, userNotePrefix) && !inSet[childID] && !slices.Contains(n.Children, childID) {
 					if _, exists := oldByID[childID]; exists {

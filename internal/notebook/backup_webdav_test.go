@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -723,4 +724,46 @@ func TestExportBackupZIPEnforcesSameLimitsAsRestore(t *testing.T) {
 			t.Fatal("expected export total-bytes cap error")
 		}
 	})
+}
+
+func TestMergeBooksForSyncKeepsReimportedLocalMetadataEdit(t *testing.T) {
+	store, seededBook, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	remote := seededBook
+
+	editedCol := 5
+	lib, err := store.SaveNoteWithMeta(seededBook.ID, "n1", "牛顿第二定律", "F = ma", &editedCol, []string{"重点", "同步"}, nil)
+	if err != nil {
+		t.Fatalf("SaveNoteWithMeta failed: %v", err)
+	}
+	local := lib.Books[0]
+
+	incomingCol := 3
+	incoming := Book{
+		ID:        local.ID,
+		Title:     local.Title,
+		Source:    local.Source,
+		Roots:     []string{"n1"},
+		Documents: slices.Clone(local.Documents),
+		Notes: []Note{{
+			ID:        "n1",
+			Title:     "牛顿第二定律",
+			Body:      "F = ma",
+			Color:     &incomingCol,
+			Tags:      []string{"旧导出"},
+			UpdatedAt: 1700000100,
+		}},
+	}
+	mergeBookUpdate(&local, incoming)
+
+	merged, _, remoteChanged := mergeBooksForSync(local, remote)
+	if !remoteChanged {
+		t.Fatal("expected local metadata edit to win over older remote (remoteChanged=true)")
+	}
+	if len(merged.Notes) != 1 || !merged.Notes[0].MetaEdited || merged.Notes[0].Color == nil || *merged.Notes[0].Color != editedCol {
+		t.Fatalf("expected color=%d and MetaEdited=true after sync merge, got %+v", editedCol, merged.Notes)
+	}
+	wantTags := NormalizeTags([]string{"重点", "同步", "物理"})
+	if !slices.Equal(merged.Notes[0].Tags, wantTags) {
+		t.Fatalf("expected merged tags %v (without stale reimport tag), got %v", wantTags, merged.Notes[0].Tags)
+	}
 }

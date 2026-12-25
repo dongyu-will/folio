@@ -642,7 +642,7 @@ func TestBatch3VirtualizationAndReactiveGuards(t *testing.T) {
 	for i := range hits {
 		hits[i] = pdfSearchHit{Page: i, Snippet: fmt.Sprintf("第 %d 页命中摘要", i+1)}
 	}
-	app.applyPDFSearchResult(app.pdf.searchSeq, docID, hits, nil)
+	app.applyPDFSearchResult(app.pdf.searchSeq, docID, hits, false, nil)
 	app.notifyAll()
 	tester.Frame()
 

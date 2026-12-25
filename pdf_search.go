@@ -18,19 +18,22 @@ type pdfSearchHit struct {
 	Snippet string `json:"snippet"`
 }
 
-func searchPDFText(docPath, query string, maxHits int) ([]pdfSearchHit, error) {
+func searchPDFText(docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || docPath == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	if maxHits <= 0 {
 		maxHits = 200
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	hits, ok := searchPDFPlatform(ctx, docPath, query, maxHits)
+	hits, ok := searchPDFPlatform(ctx, docPath, query, maxHits+1)
 	cancel()
 	if ok {
-		return hits, nil
+		if len(hits) > maxHits {
+			return hits[:maxHits], true, nil
+		}
+		return hits, false, nil
 	}
 	return searchPDFTextPureGo(docPath, query, maxHits)
 }
@@ -42,17 +45,18 @@ var (
 
 // searchPDFTextPureGo scans raw and FlateDecode PDF content streams for text
 // literals and hex strings as a zero-CGO fallback when native PDFKit is unavailable.
-func searchPDFTextPureGo(docPath, query string, maxHits int) ([]pdfSearchHit, error) {
+func searchPDFTextPureGo(docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	if maxHits <= 0 {
 		maxHits = 200
 	}
+	limit := maxHits + 1
 	raw, err := os.ReadFile(docPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	pageStarts := pdfPageMarkerRe.FindAllIndex(raw, -1)
@@ -60,13 +64,17 @@ func searchPDFTextPureGo(docPath, query string, maxHits int) ([]pdfSearchHit, er
 	if len(matches) == 0 {
 		// Fall back to direct literal extraction if no stream wrapper exists.
 		text := extractPDFTextStrings(raw)
-		return findQueryHitsInText(0, text, query, maxHits), nil
+		hits := findQueryHitsInText(0, text, query, limit)
+		if len(hits) > maxHits {
+			return hits[:maxHits], true, nil
+		}
+		return hits, false, nil
 	}
 
 	var hits []pdfSearchHit
 	queryLower := strings.ToLower(query)
 	for idx, loc := range matches {
-		if len(hits) >= maxHits {
+		if len(hits) >= limit {
 			break
 		}
 		streamBytes := raw[loc[2]:loc[3]]
@@ -76,10 +84,13 @@ func searchPDFTextPureGo(docPath, query string, maxHits int) ([]pdfSearchHit, er
 			continue
 		}
 		page := inferPageForOffset(loc[0], idx, pageStarts)
-		pageHits := findQueryHitsInText(page, extracted, query, maxHits-len(hits))
+		pageHits := findQueryHitsInText(page, extracted, query, limit-len(hits))
 		hits = append(hits, pageHits...)
 	}
-	return hits, nil
+	if len(hits) > maxHits {
+		return hits[:maxHits], true, nil
+	}
+	return hits, false, nil
 }
 
 func inferPageForOffset(offset, streamIndex int, pageStarts [][]int) int {

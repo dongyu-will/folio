@@ -276,7 +276,12 @@ func (a *workspace) view() {
 				}
 				if k.mode != canvasMode && !k.pdfTOC {
 					bindShortcut(a.shortcutFor(scPrevPage), func() { a.setPDFPage(a.pdf.page - 1) })
-					bindShortcut(a.shortcutFor(scNextPage), func() { a.setPDFPage(a.pdf.page + 1) })
+					bindShortcut(a.shortcutFor(scNextPage), func() {
+						if count := a.pdf.counts[a.pdf.document]; count > 0 && a.pdf.page+1 >= count {
+							return
+						}
+						a.setPDFPage(a.pdf.page + 1)
+					})
 				}
 				if k.mode == pdfMode {
 					bindShortcut(a.shortcutFor(scZoomIn), func() { a.zoomPDF(1.18) })

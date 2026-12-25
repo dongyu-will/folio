@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -700,5 +701,137 @@ func TestImportContextCanceled(t *testing.T) {
 	cancel()
 	if _, err := store.ImportWithOptions(dbPath, ImportOptions{Ctx: ctx}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestMergeBookUpdatePreservesLocalMetadataAndTimestamps(t *testing.T) {
+	col1, col2 := 1, 2
+	oldTags := []string{"重点", "错题"}
+	target := Book{
+		ID:    "book-meta",
+		Title: "元数据保留",
+		Roots: []string{"n-edited", "n-cleared", "n-unedited", "n-created"},
+		Notes: []Note{
+			{
+				ID:          "n-edited",
+				Title:       "本地标题",
+				Body:        "本地正文",
+				Color:       &col1,
+				Tags:        oldTags,
+				CreatedAt:   1000,
+				UpdatedAt:   2000,
+				TitleEdited: true,
+				BodyEdited:  true,
+				MetaEdited:  true,
+			},
+			{
+				ID:         "n-cleared",
+				Title:      "清空元数据",
+				Body:       "正文",
+				Color:      nil,
+				Tags:       nil,
+				CreatedAt:  1100,
+				UpdatedAt:  2500,
+				MetaEdited: true,
+			},
+			{
+				ID:        "n-unedited",
+				Title:     "未编辑",
+				Body:      "旧正文",
+				Color:     &col1,
+				Tags:      []string{"旧标签"},
+				CreatedAt: 1200,
+				UpdatedAt: 1300,
+			},
+			{
+				ID:         "n-created",
+				Title:      "保留传入创建时间",
+				Body:       "正文",
+				CreatedAt:  1000,
+				UpdatedAt:  1500,
+				MetaEdited: true,
+			},
+		},
+	}
+
+	incoming := Book{
+		ID:    "book-meta",
+		Title: "元数据保留",
+		Roots: []string{"n-edited", "n-cleared", "n-unedited", "n-created"},
+		Notes: []Note{
+			{
+				ID:        "n-edited",
+				Title:     "导出标题",
+				Body:      "导出正文",
+				Color:     &col2,
+				Tags:      []string{"导出"},
+				CreatedAt: 0,
+				UpdatedAt: 1500,
+			},
+			{
+				ID:        "n-cleared",
+				Title:     "清空元数据",
+				Body:      "正文",
+				Color:     &col2,
+				Tags:      []string{"来自导出"},
+				CreatedAt: 1100,
+				UpdatedAt: 2600,
+			},
+			{
+				ID:        "n-unedited",
+				Title:     "未编辑新标题",
+				Body:      "新正文",
+				Color:     &col2,
+				Tags:      []string{"新标签"},
+				CreatedAt: 1200,
+				UpdatedAt: 1800,
+			},
+			{
+				ID:        "n-created",
+				Title:     "保留传入创建时间",
+				Body:      "正文",
+				CreatedAt: 900,
+				UpdatedAt: 1400,
+			},
+		},
+	}
+
+	mergeBookUpdate(&target, incoming)
+	// Mutate original local references to prove clone isolation.
+	col1 = 9
+	oldTags[0] = "已篡改"
+
+	byID := make(map[string]Note, len(target.Notes))
+	for _, n := range target.Notes {
+		byID[n.ID] = n
+	}
+
+	edited := byID["n-edited"]
+	if !edited.MetaEdited || edited.Color == nil || *edited.Color != 1 {
+		t.Fatalf("expected cloned local color=1 preserved, got metaEdited=%v color=%v", edited.MetaEdited, edited.Color)
+	}
+	if !slices.Equal(edited.Tags, []string{"重点", "错题"}) {
+		t.Fatalf("expected cloned local tags preserved, got %v", edited.Tags)
+	}
+	if edited.CreatedAt != 1000 || edited.UpdatedAt != 2000 {
+		t.Fatalf("expected CreatedAt=1000 UpdatedAt=2000 preserved, got %d/%d", edited.CreatedAt, edited.UpdatedAt)
+	}
+
+	cleared := byID["n-cleared"]
+	if !cleared.MetaEdited || cleared.Color != nil || len(cleared.Tags) != 0 {
+		t.Fatalf("expected explicit metadata clear preserved, got metaEdited=%v color=%v tags=%v", cleared.MetaEdited, cleared.Color, cleared.Tags)
+	}
+	if cleared.UpdatedAt != 2600 {
+		t.Fatalf("expected strictly newer incoming UpdatedAt=2600 kept, got %d", cleared.UpdatedAt)
+	}
+
+	unedited := byID["n-unedited"]
+	if unedited.MetaEdited || unedited.Color == nil || *unedited.Color != 2 || !slices.Equal(unedited.Tags, []string{"新标签"}) || unedited.UpdatedAt != 1800 {
+		t.Fatalf("expected unedited note to adopt incoming metadata and timestamp, got %+v", unedited)
+	}
+
+	created := byID["n-created"]
+	if created.CreatedAt != 900 || created.UpdatedAt != 1500 {
+		t.Fatalf("expected incoming non-zero CreatedAt=900 and newer local UpdatedAt=1500, got %d/%d", created.CreatedAt, created.UpdatedAt)
 	}
 }
