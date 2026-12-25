@@ -13,11 +13,13 @@ type drawingSave struct {
 }
 
 type drawingWriter struct {
-	mu      sync.Mutex
-	waiting map[string]drawingSave
-	failed  map[string]drawingSave
-	active  *drawingSave
-	idle    chan struct{}
+	flushMu     sync.Mutex
+	mu          sync.Mutex
+	flushPaused bool
+	waiting     map[string]drawingSave
+	failed      map[string]drawingSave
+	active      *drawingSave
+	idle        chan struct{}
 }
 
 func drawingKey(bookID string) string {
@@ -123,16 +125,58 @@ func (w *drawingWriter) reset() {
 	w.mu.Unlock()
 }
 
+func (w *drawingWriter) suspendFlush() {
+	w.wait()
+	w.flushMu.Lock()
+	w.mu.Lock()
+	w.flushPaused = true
+	w.mu.Unlock()
+	w.flushMu.Unlock()
+}
+
+func (w *drawingWriter) resumeFlush(discardFailed bool) {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+	w.mu.Lock()
+	if discardFailed {
+		w.waiting = nil
+		w.failed = nil
+	}
+	w.flushPaused = false
+	w.mu.Unlock()
+}
+
 func (w *drawingWriter) flush(store *notebook.Store) error {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
 	w.wait()
 	w.mu.Lock()
+	if w.flushPaused {
+		w.mu.Unlock()
+		return nil
+	}
 	failed := w.failed
 	w.failed = nil
 	w.mu.Unlock()
 	var errs []error
-	for _, job := range failed {
+	for key, job := range failed {
 		if err := store.SaveDrawingChange(job.bookID, job.before, job.after); err != nil {
 			errs = append(errs, err)
+			// Restore failed retry so ink-save-retry and future flushes never drop strokes.
+			w.mu.Lock()
+			if next, ok := w.waiting[key]; ok {
+				next.before = job.before
+				w.waiting[key] = next
+			} else if next, ok := w.failed[key]; ok {
+				next.before = job.before
+				w.failed[key] = next
+			} else {
+				if w.failed == nil {
+					w.failed = make(map[string]drawingSave)
+				}
+				w.failed[key] = job
+			}
+			w.mu.Unlock()
 		}
 	}
 	return errors.Join(errs...)

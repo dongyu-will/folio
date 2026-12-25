@@ -85,3 +85,41 @@ func TestDrawingWriterResetClearsFailedJobs(t *testing.T) {
 		t.Fatalf("expected no stale strokes replayed after reset, got=%+v err=%v", got, err)
 	}
 }
+
+func TestDrawingWriterFlushRetainsFailedJobsAndMergesNewEdits(t *testing.T) {
+	dir := t.TempDir()
+	store := notebook.NewStore(dir)
+	drawingsDir := filepath.Join(dir, "drawings")
+	if err := os.WriteFile(drawingsDir, []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writer := &drawingWriter{}
+	const id = "retry-book"
+	s1 := notebook.Drawing{Ink: []inkStroke{{Points: []inkPoint{{X: 1}}}}}
+	s2 := notebook.Drawing{Ink: []inkStroke{{Points: []inkPoint{{X: 1}}}, {Points: []inkPoint{{X: 2}}}}}
+	writer.enqueue(store, drawingSave{bookID: id, after: s1}, func(error) {})
+	writer.wait()
+
+	// First flush fails and must retain the failed job in w.failed instead of dropping it.
+	if err := writer.flush(store); err == nil {
+		t.Fatal("expected flush to return disk error")
+	}
+	if latest, ok := writer.latest(id); !ok || len(latest.Ink) != 1 {
+		t.Fatalf("expected failed job retained after failed flush, got ok=%v len=%d", ok, len(latest.Ink))
+	}
+
+	// Simulate a second edit arriving while the earlier stroke is still in failed.
+	writer.enqueue(store, drawingSave{bookID: id, before: s1, after: s2}, func(error) {})
+	writer.wait()
+
+	if err := os.Remove(drawingsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.flush(store); err != nil {
+		t.Fatalf("second flush after disk recovery failed: %v", err)
+	}
+	got, err := notebook.NewStore(dir).ReadDrawing(id)
+	if err != nil || len(got.Ink) != 2 {
+		t.Fatalf("expected both strokes saved after recovery, got=%+v err=%v", got, err)
+	}
+}

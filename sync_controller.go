@@ -129,9 +129,23 @@ func (a *workspace) restoreBackup() {
 			a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 			a.showProgress("正在恢复整库备份…")
 		})
-		a.drawingWrites.wait()
+		a.restoreInFlight.Store(true)
+		a.drawingWrites.suspendFlush()
+		restoredOK := false
+		defer func() {
+			if restoredOK {
+				a.clearPendingSaves()
+				a.drawingWrites.resumeFlush(true)
+			} else {
+				a.drawingWrites.resumeFlush(false)
+			}
+			a.restoreInFlight.Store(false)
+		}()
 		closePDFRendererCache()
 		lib, restoredSettings, err := a.store.RestoreBackupZIP(chosen)
+		if err == nil {
+			restoredOK = true
+		}
 		return func() {
 			if err != nil {
 				a.showError(err)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/ui"
 	"image"
@@ -1645,5 +1646,250 @@ func TestCommandPaletteFlow(t *testing.T) {
 	}
 	if timers := tester.Timers(); timers != 0 {
 		t.Fatalf("expected 0 pending timers after command palette closed, got %d", timers)
+	}
+}
+
+func TestLifecycleFlushAndDesktopExitGuards(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:        "life-book",
+		Title:     "生命周期测试",
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "笔记", Body: "初始"}},
+		Documents: []notebook.Document{{ID: "doc-1", Title: "讲义"}},
+	}
+	_ = store.SaveSettings(notebook.Settings{LastBookID: book.ID, SplitRatioH: 0.5})
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+
+	// 1. marshalSessionState flushes pendingPDFSave, pendingSplitSave, and failed drawingWrites.
+	app.pdfPageSaveMu.Lock()
+	app.pendingPDFSave = struct {
+		bookID string
+		docID  string
+		page   int
+	}{bookID: book.ID, docID: "doc-1", page: 5}
+	app.pdfPageSaveMu.Unlock()
+	app.splitSaveMu.Lock()
+	app.pendingSplitSave = struct {
+		valid    bool
+		vertical bool
+		ratio    float32
+	}{valid: true, vertical: false, ratio: 0.62}
+	app.splitSaveMu.Unlock()
+	d1 := notebook.Drawing{Ink: []inkStroke{{Color: "#0a66ff", Width: 2, Points: []inkPoint{{X: 7, Y: 8}}}}}
+	app.drawingWrites.mu.Lock()
+	app.drawingWrites.failed = map[string]drawingSave{drawingKey(book.ID): {bookID: book.ID, after: d1}}
+	app.drawingWrites.mu.Unlock()
+
+	_ = app.marshalSessionState()
+
+	settings, err := store.ReadSettings()
+	if err != nil || settings.SplitRatioH != 0.62 {
+		t.Fatalf("expected SplitRatioH=0.62 flushed by marshalSessionState, got=%v err=%v", settings.SplitRatioH, err)
+	}
+	gotDrawing, err := store.ReadDrawing(book.ID)
+	if err != nil || len(gotDrawing.Ink) != 1 || gotDrawing.Ink[0].Points[0].X != 7 {
+		t.Fatalf("expected drawing flushed by marshalSessionState, got=%+v err=%v", gotDrawing, err)
+	}
+
+	// 2. Desktop close/quit guards block dirty drafts, clear on continue, complete on discard or second close/quit.
+	closed, quitted := 0, 0
+	app.closeWindowFn = func() { closed++ }
+	app.quitAppFn = func() { quitted++ }
+	app.selected = "n1"
+	app.startEditNote()
+	app.draftBody = "未保存草稿"
+
+	if !app.handleWindowClose(false) || !app.discardPrompt || app.pendingExit != exitCloseWindow {
+		t.Fatalf("expected dirty close prevented with prompt, prompt=%v intent=%v", app.discardPrompt, app.pendingExit)
+	}
+	app.continueEditing()
+	if app.discardPrompt || app.pendingExit != exitNone || !app.editing() {
+		t.Fatalf("expected continueEditing to clear prompt and intent while keeping editor open")
+	}
+	if !app.handleWindowClose(false) {
+		t.Fatal("expected dirty close prevented again")
+	}
+	app.confirmDiscardEdit()
+	if closed != 1 || app.editing() || app.pendingExit != exitNone {
+		t.Fatalf("expected confirmDiscardEdit to trigger closeWindowFn once, closed=%d editing=%v intent=%v", closed, app.editing(), app.pendingExit)
+	}
+
+	// Second quit while discardPrompt is already active allows exit directly.
+	app.startEditNote()
+	app.draftBody = "另一段草稿"
+	if !app.handleBeforeQuit(false) || app.pendingExit != exitQuitApp {
+		t.Fatalf("expected dirty quit prevented with exitQuitApp intent")
+	}
+	if app.handleBeforeQuit(false) || app.editing() {
+		t.Fatal("expected second quit while prompt active to discard and allow quit")
+	}
+	// Quitting=true on window close and SessionEnding=true on quit never block.
+	app.startEditNote()
+	app.draftBody = "系统注销草稿"
+	if app.handleWindowClose(true) {
+		t.Fatal("expected window close with Quitting=true not to double-block")
+	}
+	if app.handleBeforeQuit(true) {
+		t.Fatal("expected SessionEnding quit not to block")
+	}
+	app.startEditNote()
+	app.draftBody = "确认放弃退出草稿"
+	if !app.handleBeforeQuit(false) {
+		t.Fatal("expected dirty quit prevented")
+	}
+	app.confirmDiscardEdit()
+	if quitted != 1 {
+		t.Fatalf("expected confirmDiscardEdit to trigger quitAppFn once, got %d", quitted)
+	}
+
+	// Starting a new edit session clears stale pendingExit so later cancel/discard does not quit.
+	app.startEditNote()
+	app.draftBody = "准备保存的草稿"
+	if !app.handleBeforeQuit(false) || app.pendingExit != exitQuitApp {
+		t.Fatal("expected dirty quit to set exitQuitApp")
+	}
+	app.startEditNote()
+	if app.pendingExit != exitNone {
+		t.Fatalf("expected startEditNote to clear stale pendingExit, got %v", app.pendingExit)
+	}
+	app.draftBody = "下次草稿"
+	app.requestCancelEdit()
+	app.confirmDiscardEdit()
+	if quitted != 1 {
+		t.Fatalf("expected stale pendingExit not to fire quitAppFn again, got %d", quitted)
+	}
+
+	// Lifecycle flush is paused during backup restore and preserves failed jobs on failed restore.
+	restoreStore := notebook.NewStore(t.TempDir())
+	app.store = restoreStore
+	app.bookID = book.ID
+	staleStroke := notebook.Drawing{Ink: []inkStroke{{Color: "#ff0000", Width: 2, Points: []inkPoint{{X: 99, Y: 99}}}}}
+	app.drawingWrites.mu.Lock()
+	app.drawingWrites.failed = map[string]drawingSave{drawingKey(book.ID): {bookID: book.ID, after: staleStroke}}
+	app.drawingWrites.mu.Unlock()
+	app.restoreInFlight.Store(true)
+	app.drawingWrites.suspendFlush()
+	if err := app.flushPendingWrites(); err != nil {
+		t.Fatalf("expected paused flush to return nil, got %v", err)
+	}
+	if got, err := restoreStore.ReadDrawing(book.ID); err != nil || len(got.Ink) != 0 {
+		t.Fatalf("expected paused flush not to write pre-restore strokes, got=%+v err=%v", got, err)
+	}
+	// Failed restore resumes without discarding failed jobs.
+	app.drawingWrites.resumeFlush(false)
+	app.restoreInFlight.Store(false)
+	if _, pending := app.drawingWrites.latest(book.ID); !pending {
+		t.Fatal("expected failed restore resume to keep pending failed ink job")
+	}
+	// Successful restore discards failed jobs before resuming flushes.
+	app.restoreInFlight.Store(true)
+	app.drawingWrites.suspendFlush()
+	app.drawingWrites.resumeFlush(true)
+	app.restoreInFlight.Store(false)
+	if _, pending := app.drawingWrites.latest(book.ID); pending {
+		t.Fatal("expected successful restore resume to discard pre-restore failed ink job")
+	}
+}
+
+func TestStickyEditorDiscardGuardColorsAndVirtualizedParentPicker(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	notes := make([]notebook.Note, 0, 501)
+	rootID := "root-0"
+	var rootKids []string
+	longBody := strings.Repeat("这是一段很长的笔记正文，用于触发编辑器垂直滚动。\n", 40)
+	for i := 1; i <= 500; i++ {
+		id := fmt.Sprintf("n-%03d", i)
+		rootKids = append(rootKids, id)
+		notes = append(notes, notebook.Note{
+			ID:    id,
+			Title: fmt.Sprintf("章节笔记 %03d", i),
+			Body:  longBody,
+		})
+	}
+	notes = append([]notebook.Note{{ID: rootID, Title: "总纲", Body: longBody, Children: rootKids}}, notes...)
+	book := notebook.Book{
+		ID:    "big-editor-book",
+		Title: "大本编辑器测试",
+		Roots: []string{rootID},
+		Notes: notes,
+	}
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n-001"
+	app.page = detail
+	app.startEditNote()
+	app.draftBody = longBody + "\n新增未保存内容"
+
+	tester := ui.NewTester(app.view, 1280, 680)
+	tester.Frame()
+
+	// Scroll editor down to the bottom so 移动归属分组 is visible and discard guard stays sticky.
+	tester.Scroll(ui.Point{X: 640, Y: 360}, 0, 1200)
+	tester.Frame()
+
+	// Top-right close button stays enabled while editing and triggers discard guard visibly inside viewport.
+	closeInfo, ok := tester.AccessNamed("关闭笔记卡片")
+	if !ok || closeInfo.Disabled {
+		t.Fatalf("expected 关闭笔记卡片 enabled while editing; ok=%v info=%+v", ok, closeInfo)
+	}
+	if err := tester.Click("关闭笔记卡片"); err != nil {
+		t.Fatalf("click 关闭笔记卡片: %v", err)
+	}
+	tester.Frame()
+	if !app.discardPrompt {
+		t.Fatal("expected 关闭笔记卡片 to trigger discardPrompt on dirty draft")
+	}
+	// Verify discard banner buttons are inside the 680px viewport (sticky footer, never scrolled out).
+	for _, label := range []string{"继续编辑", "放弃修改"} {
+		info, ok := tester.AccessNamed(label)
+		if !ok || info.Bounds.Y < 0 || info.Bounds.Y+info.Bounds.H > 680 {
+			t.Fatalf("expected %s visible inside sticky footer viewport; ok=%v bounds=%+v", label, ok, info.Bounds)
+		}
+	}
+	if err := tester.Click("继续编辑"); err != nil {
+		t.Fatalf("click 继续编辑: %v", err)
+	}
+	tester.Frame()
+
+	// Verify semantic Chinese color swatch labels exist.
+	if _, ok := tester.AccessNamed("卡片颜色：天蓝"); !ok {
+		t.Fatal("expected semantic color swatch label 卡片颜色：天蓝")
+	}
+
+	// Open searchable virtualized parent picker and filter among 500 notes.
+	tester.Scroll(ui.Point{X: 640, Y: 360}, 0, 1200)
+	tester.Frame()
+	beforeMade := tester.Stats().Made
+	if err := tester.Click("移动归属分组"); err != nil {
+		t.Fatalf("open parent picker: %v", err)
+	}
+	tester.Frame()
+	if delta := tester.Stats().Made - beforeMade; delta > 160 {
+		t.Fatalf("expected virtualized parent picker to bound rows made, delta=%d", delta)
+	}
+	if err := tester.Click("搜索归属分组"); err != nil {
+		t.Fatalf("focus parent search input: %v", err)
+	}
+	tester.Type("499")
+	tester.Frame()
+	if err := tester.Click("章节笔记 499"); err != nil {
+		t.Fatalf("select filtered parent 章节笔记 499: %v", err)
+	}
+	tester.Frame()
+	if app.draftParent != "n-499" {
+		t.Fatalf("expected draftParent=n-499, got %q", app.draftParent)
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("editor untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("editor owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("editor static effects: %v", se)
 	}
 }

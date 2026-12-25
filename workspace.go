@@ -29,6 +29,14 @@ const (
 
 type editorMode uint8
 
+type exitIntent uint8
+
+const (
+	exitNone exitIntent = iota
+	exitCloseWindow
+	exitQuitApp
+)
+
 const (
 	editNone editorMode = iota
 	editNote
@@ -65,6 +73,12 @@ type workspace struct {
 	draftTagQuery                  string
 	draftParent, origParent        string
 	discardPrompt                  bool
+	pendingExit                    exitIntent
+	restoreInFlight                atomic.Bool
+	docEditedSet                   bool
+	docEditedVal                   bool
+	closeWindowFn                  func()
+	quitAppFn                      func()
 	preview                        string
 	previewZoom                    float32
 	figraPreview                   string
@@ -212,6 +226,7 @@ type workspace struct {
 		docID  string
 		page   int
 	}
+	splitSaveMu      sync.Mutex
 	pendingSplitSave struct {
 		valid    bool
 		vertical bool
@@ -1279,12 +1294,155 @@ func (a *workspace) bumpRev() {
 }
 
 func (a *workspace) notify() {
+	a.syncDocumentEdited()
 	a.syncAppMenu()
 	if a.rev == nil {
 		return
 	}
 	a.syncSignals()
 	a.bumpRev()
+}
+
+func (a *workspace) syncDocumentEdited() {
+	win := a.window()
+	if win == nil {
+		return
+	}
+	dirty := a.editing() && a.editorDirty()
+	if !a.docEditedSet || a.docEditedVal != dirty {
+		a.docEditedSet = true
+		a.docEditedVal = dirty
+		win.SetDocumentEdited(dirty)
+	}
+}
+
+func (a *workspace) clearPendingSaves() {
+	a.pdfPageSaveMu.Lock()
+	if a.pdfPageSaveTimer != nil {
+		a.pdfPageSaveTimer.Stop()
+		a.pdfPageSaveTimer = nil
+	}
+	a.pendingPDFSave = struct {
+		bookID string
+		docID  string
+		page   int
+	}{}
+	a.pdfPageSaveMu.Unlock()
+	a.splitSaveMu.Lock()
+	a.pendingSplitSave = struct {
+		valid    bool
+		vertical bool
+		ratio    float32
+	}{}
+	a.splitSaveMu.Unlock()
+}
+
+func (a *workspace) flushPendingWrites() error {
+	if a.restoreInFlight.Load() {
+		return nil
+	}
+	if a.window() != nil {
+		release := mygo.Power.KeepRunning("正在保存手写与阅读进度")
+		defer release()
+	}
+	a.flushPendingPDFPageSave()
+	a.flushPendingSplitSave()
+	if a.store == nil {
+		return nil
+	}
+	if err := a.drawingWrites.flush(a.store); err != nil {
+		log.Print(err)
+		return err
+	}
+	return nil
+}
+
+func (a *workspace) handleWindowClose(quitting bool) bool {
+	if quitting {
+		_ = a.flushPendingWrites()
+		return false
+	}
+	if a.editing() && a.editorDirty() {
+		if !a.discardPrompt {
+			a.pendingExit = exitCloseWindow
+			a.discardPrompt = true
+			a.discardShakeRun++
+			a.focusWindow()
+			a.notify()
+			return true
+		}
+		a.editMode = editNone
+		a.draftTagQuery = ""
+		a.discardPrompt = false
+		a.pendingExit = exitNone
+		a.syncDocumentEdited()
+	} else {
+		a.pendingExit = exitNone
+	}
+	_ = a.flushPendingWrites()
+	return false
+}
+
+func (a *workspace) handleBeforeQuit(sessionEnding bool) bool {
+	if sessionEnding {
+		_ = a.flushPendingWrites()
+		return false
+	}
+	if a.editing() && a.editorDirty() {
+		if !a.discardPrompt {
+			a.pendingExit = exitQuitApp
+			a.discardPrompt = true
+			a.discardShakeRun++
+			a.focusWindow()
+			a.notify()
+			return true
+		}
+		a.editMode = editNone
+		a.draftTagQuery = ""
+		a.discardPrompt = false
+		a.pendingExit = exitNone
+		a.syncDocumentEdited()
+	} else {
+		a.pendingExit = exitNone
+	}
+	_ = a.flushPendingWrites()
+	return false
+}
+
+func (a *workspace) continueEditing() {
+	a.discardPrompt = false
+	a.pendingExit = exitNone
+	a.notify()
+}
+
+func (a *workspace) confirmDiscardEdit() {
+	intent := a.pendingExit
+	a.editMode = editNone
+	a.draftTagQuery = ""
+	a.discardPrompt = false
+	a.pendingExit = exitNone
+	a.syncDocumentEdited()
+	if intent != exitNone {
+		_ = a.flushPendingWrites()
+		a.notify()
+		switch intent {
+		case exitCloseWindow:
+			if a.closeWindowFn != nil {
+				a.closeWindowFn()
+			} else if win := a.window(); win != nil {
+				win.Close()
+			}
+		case exitQuitApp:
+			if a.quitAppFn != nil {
+				a.quitAppFn()
+			} else {
+				mygo.App.Quit()
+			}
+		}
+		return
+	}
+	a.flushImports()
+	a.notify()
 }
 
 func (a *workspace) notifyCanvas() {
@@ -1372,6 +1530,7 @@ type savedWorkspaceState struct {
 }
 
 func (a *workspace) marshalSessionState() []byte {
+	_ = a.flushPendingWrites()
 	if a.bookID == "" {
 		return nil
 	}

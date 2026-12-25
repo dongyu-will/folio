@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"runtime"
@@ -249,7 +250,7 @@ func colorSwatchDot(p palette, key, label string, size, dotSize float32, borderW
 		style.Width(size), style.Height(size), style.Radius(99),
 		style.Align(style.Center), style.Justify(style.Center),
 		selectScalePoseAttr(func() bool { return selected }),
-	).Label(label).OnClick(onClick).Children(func() {
+	).Label(label).Tooltip(label).FocusRingColor(p.accent).OnClick(onClick).Children(func() {
 		var borderAttr style.Attr
 		if selected {
 			borderAttr = style.Of(style.BorderWidth(borderW), style.BorderColor(p.ink))
@@ -296,6 +297,32 @@ func pillButton(p palette, label string, icon *ui.SVG, elevated, disabled bool, 
 	return b
 }
 
+// dangerPillButton renders a destructive pill action using theme danger tokens.
+func dangerPillButton(p palette, label string, icon *ui.SVG, disabled bool, pressed func()) ui.Element {
+	minH := float32(34)
+	if isMobilePlatform() {
+		minH = 38
+	}
+	b := ui.ButtonBase().Label(label).Tooltip(label).Style(
+		style.MinHeight(minH), style.Padding(0, 10), style.Radius(8),
+		style.Align(style.Center), style.Justify(style.Center), style.Gap(5),
+		style.TextColor(p.danger),
+		style.Background(p.dangerWash),
+		style.BorderWidth(1), style.BorderColor(p.danger.Alpha(.35)),
+		style.Hover(style.Background(p.danger.Alpha(.16)), style.TextColor(p.danger)),
+		style.Pressed(style.Background(p.danger.Alpha(.24)), style.TextColor(p.danger)),
+		style.Disabled(style.TextColor(p.quiet.Alpha(.45))),
+		pressPoseAttr(disabled),
+	).Disabled(disabled).FocusRingColor(p.danger).OnClick(pressed)
+	b.Children(func() {
+		if icon != nil {
+			ui.Icon(icon).Style(style.Width(14), style.Height(14))
+		}
+		ui.Text(label).Style(style.FontSize(12.5), style.FontWeight(550), style.LetterSpacing(-0.1), style.SingleLine(true))
+	})
+	return b
+}
+
 // iconButton renders a tactile icon button (or danger icon button).
 func iconButton(p palette, icon *ui.SVG, label string, danger, disabled bool, pressed func()) ui.Element {
 	sz := float32(34)
@@ -330,6 +357,20 @@ type noteCardTheme struct {
 	headerInk style.Color
 	accent    style.Color
 	tinted    bool
+}
+
+var mnCardColorNames = [16]string{
+	"浅黄", "浅绿", "天蓝", "玫粉",
+	"琥珀黄", "鼠尾草绿", "深天蓝", "珊瑚红",
+	"杏橙", "青绿", "暖桃", "钢青",
+	"框架蓝", "暖沙", "绯红", "石板灰",
+}
+
+func cardColorName(ci int) string {
+	if ci >= 0 && ci < len(mnCardColorNames) {
+		return mnCardColorNames[ci]
+	}
+	return fmt.Sprintf("颜色 %d", ci)
 }
 
 var mnCardLight = [16]noteCardTheme{

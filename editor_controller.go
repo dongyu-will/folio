@@ -56,6 +56,18 @@ func (a *workspace) validParentCandidates(noteID string) []string {
 	return out
 }
 
+func (a *workspace) noteDepth(id string) int {
+	depth := 0
+	seen := map[string]bool{id: true}
+	cur := a.tree.parent[id]
+	for cur != "" && cur != a.tree.root && !seen[cur] {
+		seen[cur] = true
+		depth++
+		cur = a.tree.parent[cur]
+	}
+	return depth
+}
+
 func (a *workspace) startEditNote() {
 	n := a.tree.notes[a.selected]
 	a.cardMenuOpen = false
@@ -83,6 +95,7 @@ func (a *workspace) startEditNote() {
 	}
 	a.draftParent, a.origParent = parent, parent
 	a.discardPrompt = false
+	a.pendingExit = exitNone
 	a.notify()
 }
 
@@ -104,6 +117,7 @@ func (a *workspace) startAddChild() {
 	}
 	a.draftParent, a.origParent = parent, parent
 	a.discardPrompt = false
+	a.pendingExit = exitNone
 	a.notify()
 }
 
@@ -125,6 +139,7 @@ func (a *workspace) requestCancelEdit() {
 		a.editMode = editNone
 		a.draftTagQuery = ""
 		a.discardPrompt = false
+		a.pendingExit = exitNone
 		a.flushImports()
 		return
 	}
@@ -166,6 +181,7 @@ func (a *workspace) saveEditor() {
 				a.editMode = editNone
 				a.draftTagQuery = ""
 				a.discardPrompt = false
+				a.pendingExit = exitNone
 				nextTrail := append(prevTrail, newID)
 				a.setNoteWithTrail(newID, nextTrail)
 				a.page = detail
@@ -182,6 +198,7 @@ func (a *workspace) saveEditor() {
 			a.editMode = editNone
 			a.draftTagQuery = ""
 			a.discardPrompt = false
+			a.pendingExit = exitNone
 			if moveParent != nil {
 				a.setNote(id)
 			} else {

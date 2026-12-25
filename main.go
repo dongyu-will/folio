@@ -115,13 +115,19 @@ func main() {
 	enqueueManualImportArgs(app, os.Args[1:], wd)
 
 	mygo.App.OnQuit(func() {
-		app.flushPendingPDFPageSave()
-		app.flushPendingSplitSave()
+		_ = app.flushPendingWrites()
 		closePDFRendererCache()
-		if err := app.drawingWrites.flush(store); err != nil {
-			log.Print(err)
-		}
 	})
+	mygo.App.OnDidResignActive(func() {
+		_ = app.flushPendingWrites()
+	})
+	if !isMobilePlatform() {
+		mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+			if app.handleBeforeQuit(e.SessionEnding) {
+				e.PreventDefault()
+			}
+		})
+	}
 	var startupErr error
 	settings, err := store.ReadSettings()
 	if err != nil {
@@ -183,6 +189,13 @@ func main() {
 		}
 		win := mygo.NewWindow(winOpts)
 		app.setWindow(win)
+		if !isMobilePlatform() {
+			win.OnClose(func(e *mygo.CloseEvent) {
+				if app.handleWindowClose(e.Quitting) {
+					e.PreventDefault()
+				}
+			})
+		}
 		if startupErr != nil {
 			err := startupErr
 			win.Update(func() { app.showError(err) })

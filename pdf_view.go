@@ -51,7 +51,10 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		ui.OnCleanup(func() {
 			stopSplitSave()
 			a.splitDragging = false
-			if a.pendingSplitSave.valid {
+			a.splitSaveMu.Lock()
+			valid := a.pendingSplitSave.valid
+			a.splitSaveMu.Unlock()
+			if valid {
 				c.Post(func() { a.flushPendingSplitSave() })
 			}
 		})
@@ -99,11 +102,13 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 				ratio := clamp(pct/100, minR, maxR)
 				a.splitRatio = ratio
 				a.splitDragging = true
+				a.splitSaveMu.Lock()
 				a.pendingSplitSave = struct {
 					valid    bool
 					vertical bool
 					ratio    float32
 				}{valid: true, vertical: k.vertical, ratio: ratio}
+				a.splitSaveMu.Unlock()
 				stopSplitSave()
 				stopSplitSave = c.After(splitSaveDebounce, func() {
 					a.splitDragging = false

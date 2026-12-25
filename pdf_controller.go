@@ -425,6 +425,9 @@ func (a *workspace) recordDocumentPage(bookID, docID string, pageNo int) {
 }
 
 func (a *workspace) flushPendingPDFPageSave() {
+	if a.restoreInFlight.Load() {
+		return
+	}
 	a.pdfPageSaveMu.Lock()
 	if a.pdfPageSaveTimer != nil {
 		a.pdfPageSaveTimer.Stop()
@@ -446,11 +449,17 @@ func (a *workspace) flushPendingPDFPageSave() {
 }
 
 func (a *workspace) flushPendingSplitSave() {
+	if a.restoreInFlight.Load() {
+		return
+	}
+	a.splitSaveMu.Lock()
 	if !a.pendingSplitSave.valid {
+		a.splitSaveMu.Unlock()
 		return
 	}
 	pending := a.pendingSplitSave
 	a.pendingSplitSave.valid = false
+	a.splitSaveMu.Unlock()
 	next := a.settings
 	if pending.vertical {
 		if next.SplitRatioV == pending.ratio {

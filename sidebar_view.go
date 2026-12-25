@@ -617,7 +617,7 @@ func (a *workspace) filterButton(p palette) {
 									ct = mnCardDark[ci]
 								}
 								sel := a.filterColorSet && a.filterColor == ci
-								colorSwatchDot(p, fmt.Sprintf("fcol-%d", ci), fmt.Sprintf("筛选颜色 %d", ci), 24, 16, 2, ct.accent, sel, func() {
+								colorSwatchDot(p, fmt.Sprintf("fcol-%d", ci), "筛选颜色："+cardColorName(ci), 24, 16, 2, ct.accent, sel, func() {
 									if sel {
 										a.filterColorSet, a.filterColor = false, 0
 									} else {
