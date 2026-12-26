@@ -53,6 +53,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	refs := &appMenuRefs{}
 	refs.checkUpdate = &mygo.MenuItem{
 		Label: "检查更新…",
+		Icon:  mustMenuIcon("updates", icUpdateRefresh),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openPreferencesAtUpdate()
@@ -64,6 +65,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.prefs = &mygo.MenuItem{
 		Label: "设置…",
+		Icon:  mustMenuIcon("settings", icSettings),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openPreferences()
@@ -74,6 +76,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.importItem = &mygo.MenuItem{
 		Label: "导入笔记或 PDF…",
+		Icon:  miImport,
 		Click: runUI(func() {
 			if !a.editing() && !a.busy {
 				a.chooseImport()
@@ -85,6 +88,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.exportMD = &mygo.MenuItem{
 		Label: "导出 Markdown（.zip）…",
+		Icon:  miExport,
 		Click: runUI(func() {
 			if !a.editing() && !a.busy && a.bookID != "" && len(a.tree.book.Notes) > 0 {
 				a.exportMarkdown()
@@ -96,6 +100,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.exportBackup = &mygo.MenuItem{
 		Label: "导出整库备份…",
+		Icon:  mustMenuIcon("backup", icStorage),
 		Click: runUI(func() {
 			if !a.editing() && !a.busy && a.store != nil {
 				a.exportBackup()
@@ -107,6 +112,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.syncWebDAV = &mygo.MenuItem{
 		Label: "WebDAV 立即同步",
+		Icon:  mustMenuIcon("sync", icCloud),
 		Click: runUI(func() {
 			if !a.editing() && !a.busy && !a.webdavBusy && a.store != nil && strings.TrimSpace(a.settings.WebDAVURL) != "" {
 				a.syncSavedWebDAV()
@@ -118,6 +124,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.commandPalette = &mygo.MenuItem{
 		Label: "命令面板…",
+		Icon:  mustMenuIcon("commands", icShortcut),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openCommandPalette()
@@ -128,6 +135,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.modeCanvas = &mygo.MenuItem{
 		Label: "画布",
+		Icon:  mustMenuIcon("canvas", icCanvas),
 		Type:  mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {
@@ -143,6 +151,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.modeSplit = &mygo.MenuItem{
 		Label: "分屏",
+		Icon:  mustMenuIcon("split", icSplitColumns),
 		Type:  mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" && a.pdf.document != "" {
@@ -158,6 +167,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.modePDF = &mygo.MenuItem{
 		Label: "PDF",
+		Icon:  miPDF,
 		Type:  mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" && a.pdf.document != "" {
@@ -173,6 +183,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.sidebar = &mygo.MenuItem{
 		Label: "显示侧边栏",
+		Icon:  mustMenuIcon("sidebar", icSidebar),
 		Type:  mygo.MenuItemCheckbox,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {
@@ -183,6 +194,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.recite = &mygo.MenuItem{
 		Label: "背诵模式",
+		Icon:  mustMenuIcon("recite", icBook),
 		Type:  mygo.MenuItemCheckbox,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {

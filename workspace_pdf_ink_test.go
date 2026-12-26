@@ -631,6 +631,231 @@ func TestAndroidTabletStylusBrowseAndMultiTouchGestures(t *testing.T) {
 	}
 }
 
+func visibleControl(t *testing.T, tt *ui.Tester, name string) ui.AccessInfo {
+	t.Helper()
+	info, ok := tt.AccessNamed(name)
+	if !ok || info.Offscreen || info.Bounds.W+0.1 < info.UnclippedBounds.W || info.Bounds.H+0.1 < info.UnclippedBounds.H {
+		t.Fatalf("%q missing or clipped: visible=%+v full=%+v", name, info.Bounds, info.UnclippedBounds)
+	}
+	return info
+}
+
+func clickVisibleControl(t *testing.T, tt *ui.Tester, name string) {
+	t.Helper()
+	visibleControl(t, tt, name)
+	if err := tt.Click(name); err != nil {
+		t.Fatal(err)
+	}
+	settleFrames(tt, time.Second)
+}
+
+func TestWorkspaceModeAndLayoutIcons(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	book := notebook.Book{ID: "views", Title: "高等数学", Roots: []string{"a"},
+		Notes: []notebook.Note{{ID: "a", Title: "极限", Children: []string{"b"}}, {ID: "b", Title: "连续性"}}}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	tt := ui.NewTester(app.view, 320, 740)
+	defer tt.Close()
+	visible := func(name string) ui.AccessInfo {
+		t.Helper()
+		return visibleControl(t, tt, name)
+	}
+	click := func(name string) {
+		t.Helper()
+		clickVisibleControl(t, tt, name)
+	}
+	// Only the glyph at the start of an active control uses the accent color.
+	checkIcon := func(name string) {
+		t.Helper()
+		r := visible(name).Bounds
+		frame := tt.Image()
+		blue := 0
+		for y := int(r.Y); y < int(r.Y+r.H); y++ {
+			for x := int(r.X); x < int(r.X+24); x++ {
+				c := frame.RGBAAt(x, y)
+				if int(c.B)-int(c.R) > 60 {
+					blue++
+				}
+			}
+		}
+		if blue < 8 {
+			t.Fatalf("no active icon beside %q (%d accent pixels)", name, blue)
+		}
+	}
+
+	if _, ok := tt.Find("分屏"); ok {
+		t.Fatal("a notebook without a PDF must not offer document modes")
+	}
+	// An incremental import can attach a PDF without changing the book ID.
+	app.tree.book.Documents = []notebook.Document{{ID: "doc1", Title: "教材"}}
+	app.resetPDF(app.tree.book.Documents)
+	page := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 600, 800)))
+	app.pdf.cache = map[pageRef]renderedPDFPage{{"doc1", 0}: {light: page, night: page, count: 1}}
+	settleFrames(tt, time.Second)
+	for _, name := range []string{"PDF", "分屏", "画布"} {
+		if !visible(name).Segment {
+			t.Fatalf("%q lost its mode segment", name)
+		}
+		click(name)
+		if !tt.Checked(name) {
+			t.Fatalf("%q is not checked after selecting it", name)
+		}
+		checkIcon(name)
+	}
+	for _, change := range [][2]string{{"卡片树", "专题框架"}, {"专题框架", "大纲流"}, {"大纲流", "卡片树"}} {
+		trigger := "视图样式：" + change[0]
+		checkIcon(trigger)
+		click(trigger)
+		if !visible(change[0]).Checked || visible(change[1]).Bounds.H < 36 {
+			t.Fatalf("wrong active layout or undersized touch target for %v", change)
+		}
+		click(change[1])
+	}
+	visible("适应视图")
+	app.scope = "a"
+	app.settings.SidebarCollapsed = true
+	app.notify()
+	for _, w := range []float32{320, 700, 800, 960, 1080} {
+		tt.Resize(w, 960)
+		settleFrames(tt, time.Second)
+		for _, name := range []string{"返回全部", "PDF", "分屏", "画布", "视图样式：卡片树", "背诵", "适应视图", "设置"} {
+			visible(name)
+		}
+	}
+	click("返回全部")
+	tt.SetDark(true)
+	tt.Resize(1280, 800)
+	click("分屏")
+	checkIcon("分屏")
+	checkIcon("视图样式：卡片树")
+	assertReactiveClean(t, tt)
+}
+
+func TestPDFNavigationWithIconsAtNarrowWidths(t *testing.T) {
+	a := &workspace{forceTouchUI: true}
+	book := notebook.Book{ID: "nav", Title: "教材", Documents: []notebook.Document{
+		{ID: "a", Title: "第一册 线性代数的基本原理与应用", TOC: []notebook.TOCEntry{{Title: "矩阵", Page: 2}}},
+		{ID: "b", Title: "习题册"},
+	}}
+	a.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	a.mode = pdfMode
+	page := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 200, 300)))
+	a.pdf.cache = map[pageRef]renderedPDFPage{}
+	a.pdf.thumbs = map[pageRef]renderedPDFPage{}
+	for _, ref := range []pageRef{{"a", 0}, {"a", 1}, {"b", 0}} {
+		rendered := renderedPDFPage{light: page, night: page, count: 2, side: 300, aspect: 1.5}
+		a.pdf.cache[ref], a.pdf.thumbs[ref] = rendered, rendered
+	}
+	tt := ui.NewTester(a.view, 320, 740)
+	defer tt.Close()
+	tt.SetDark(true)
+	settleFrames(tt, time.Second)
+	click := func(label string) { t.Helper(); clickVisibleControl(t, tt, label) }
+	click("缩略图")
+	click("第 2 页")
+	if a.pdf.page != 1 {
+		t.Fatal("thumbnail did not navigate to page two")
+	}
+	click("缩略图")
+	click("搜全文")
+	visibleControl(t, tt, "搜索")
+	visibleControl(t, tt, "收起笔盒")
+	click("关闭全文搜索")
+	click("切换 PDF")
+	if !visibleControl(t, tt, book.Documents[0].Title).Checked {
+		t.Fatal("document menu lost the current selection")
+	}
+	click("习题册")
+	if a.pdf.document != "b" {
+		t.Fatal("document menu did not switch PDFs")
+	}
+	a.setPDFDocument("a")
+	a.pdf.counts = map[string]int{"a": 120345}
+	a.notifyPDF()
+	for _, w := range []float32{144, 320, 360, 380, 480, 820, 1280} {
+		tt.Resize(w, 740)
+		settleFrames(tt, time.Second)
+		for _, name := range []string{"目录", "切换 PDF", "上一页", "页码", "下一页"} {
+			visibleControl(t, tt, name)
+		}
+		if w >= 320 {
+			visibleControl(t, tt, "缩略图")
+			visibleControl(t, tt, "搜全文")
+			visibleControl(t, tt, "钢笔")
+			visibleControl(t, tt, "收起笔盒")
+		}
+		if w >= 380 {
+			visibleControl(t, tt, "适应视图 PDF")
+		}
+	}
+	// Dragging the divider can narrow the PDF pane while a search is open.
+	click("搜全文")
+	a.sigPDFSearch.Set("矩阵")
+	a.applyPDFSearchResult(a.pdf.searchSeq, "a", []pdfSearchHit{
+		{Page: 0, Snippet: "矩阵"}, {Page: 1, Snippet: "矩阵求逆"},
+	}, false, nil)
+	for _, w := range []float32{820, 320, 144} {
+		tt.Resize(w, 740)
+		settleFrames(tt, time.Second)
+		for _, name := range []string{"搜索 PDF 全文", "搜索", "上一处", "下一处", "关闭全文搜索"} {
+			visibleControl(t, tt, name)
+		}
+		if w >= 320 {
+			visibleControl(t, tt, "收起笔盒")
+		}
+	}
+	click("下一处")
+	if a.pdf.searchIndex != 1 || a.pdf.page != 1 || a.sigPDFSearch.Peek() != "矩阵" {
+		t.Fatal("narrowing the PDF pane broke search navigation or lost the query")
+	}
+	click("关闭全文搜索")
+	if a.pdf.searchOpen {
+		t.Fatal("search stayed open after clicking close")
+	}
+	assertReactiveClean(t, tt)
+}
+
+func TestNarrowSplitInkActions(t *testing.T) {
+	for _, layout := range []string{notebook.LayoutCards, notebook.LayoutOutline} {
+		t.Run(layout, func(t *testing.T) {
+			a := &workspace{forceTouchUI: true}
+			book := notebook.Book{ID: "ink", Title: "数学", Roots: []string{"n"}, Notes: []notebook.Note{{ID: "n", Title: "数列"}}, Documents: []notebook.Document{{ID: "p", Title: "教材"}}}
+			a.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+			a.mode, a.settings.GraphLayout = splitMode, layout
+			// The ink dock belongs to the graph in card mode and to the PDF in outline mode.
+			a.splitRatio = .8
+			if layout == notebook.LayoutOutline {
+				a.splitRatio = .2
+			}
+			page := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 200, 300)))
+			a.pdf.cache = map[pageRef]renderedPDFPage{{"p", 0}: {light: page, count: 1, aspect: 1.5}}
+			a.drawing.tool, a.drawing.toolPrefs = strokeEraser, true
+			tt := ui.NewTester(a.view, 480, 480)
+			defer tt.Close()
+			settleFrames(tt, time.Second)
+			for _, name := range []string{"浏览与选择", "整笔橡皮", "局部橡皮", "收起笔盒"} {
+				visibleControl(t, tt, name)
+			}
+			clickVisibleControl(t, tt, "局部橡皮")
+			if a.drawing.tool != partialEraser {
+				t.Fatal("partial eraser was unreachable in narrow split")
+			}
+			clickVisibleControl(t, tt, "钢笔")
+			clickVisibleControl(t, tt, "钢笔")
+			visibleControl(t, tt, "默认色")
+			clickVisibleControl(t, tt, "粗")
+			snapOff := a.drawing.shapeOff
+			clickVisibleControl(t, tt, "图形吸附")
+			if a.drawing.shapeOff == snapOff || tt.Checked("图形吸附") == a.drawing.shapeOff || a.drawing.penWidth != penWidths[2] {
+				t.Fatal("narrow split lost the pen options")
+			}
+			clickVisibleControl(t, tt, "收起笔盒")
+			visibleControl(t, tt, "打开笔盒")
+			assertReactiveClean(t, tt)
+		})
+	}
+}
+
 func TestAndroidTabletPortraitSplitAndTouchTargets(t *testing.T) {
 	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
 	book := notebook.Book{
@@ -2041,5 +2266,97 @@ func TestCommandPalettePDFCommandsInSplitAndPDFMode(t *testing.T) {
 		if app.pdf.zoom != 1 {
 			t.Fatalf("mode=%d: cmd:pdf-zoom-fit expected zoom=1, got %v", mode, app.pdf.zoom)
 		}
+	}
+}
+
+func TestPDFSplitTiny144AndSixDigitPagesPreserveSearch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		touch bool
+	}{
+		{name: "desktop", touch: false},
+		{name: "touch", touch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, docID := makeTestPDFWorkspace(t, 120345, true, true)
+			app.forceTouchUI = tc.touch
+			app.settings.Appearance = "dark"
+			app.mode = splitMode
+
+			paneW := ui.NewSignal[float32](144)
+			tt := ui.NewTester(func() {
+				app.ensureReactive()
+				ui.Box().Style(style.Width(func() style.Length { return style.Px(paneW.Get()) }), style.Height(style.Fill)).Children(func() {
+					app.pdfPane(dark, paneW.Get, func() float32 { return 700 })
+				})
+			}, 640, 700)
+			defer tt.Close()
+			tt.SetDark(true)
+			settleFrames(tt, time.Second)
+
+			wantNavH := float32(38)
+			if tc.touch {
+				wantNavH = 46
+			}
+			navRect, ok := tt.Find("PDF 导航栏")
+			if !ok || navRect.H != wantNavH {
+				t.Fatalf("expected single-row PDF 导航栏 height=%.0f at 144px with 6-digit pages, ok=%v rect=%+v", wantNavH, ok, navRect)
+			}
+			for _, label := range []string{"上一页", "页码", "下一页", "更多 PDF 操作"} {
+				r := visibleControl(t, tt, label).Bounds
+				if r.X < -0.5 || r.X+r.W > 144.5 || r.Y < navRect.Y-0.5 || r.Y+r.H > navRect.Y+navRect.H+0.5 {
+					t.Fatalf("control %q clipped outside 144px single-row bar: rect=%+v nav=%+v", label, r, navRect)
+				}
+			}
+
+			// TOC and document switching remain reachable via overflow at 144px.
+			clickVisibleControl(t, tt, "更多 PDF 操作")
+			clickVisibleControl(t, tt, "目录")
+			if !app.pdfTOCOpen || !tt.HasText("文档目录") {
+				t.Fatalf("expected TOC popover open from overflow at 144px, open=%v", app.pdfTOCOpen)
+			}
+			app.setPDFTOC(false)
+			settleFrames(tt, time.Second)
+
+			clickVisibleControl(t, tt, "更多 PDF 操作")
+			if !visibleControl(t, tt, "Attention Is All You Need").Checked {
+				t.Fatal("expected current document checked in overflow menu")
+			}
+			clickVisibleControl(t, tt, "Second Document")
+			if app.pdf.document != "doc2" {
+				t.Fatalf("expected switch to doc2 via overflow at 144px, got %q", app.pdf.document)
+			}
+			app.setPDFDocument(docID)
+			settleFrames(tt, time.Second)
+
+			// Search query and result actions stay intact when resizing 640 -> 320 -> 195 -> 144.
+			clickVisibleControl(t, tt, "更多 PDF 操作")
+			clickVisibleControl(t, tt, "搜全文")
+			app.sigPDFSearch.Set("矩阵")
+			app.applyPDFSearchResult(app.pdf.searchSeq, docID, []pdfSearchHit{
+				{Page: 0, Snippet: "矩阵"},
+				{Page: 11, Snippet: "矩阵求逆"},
+			}, false, nil)
+			for _, w := range []float32{640, 320, 195, 144} {
+				paneW.Set(w)
+				settleFrames(tt, time.Second)
+				for _, label := range []string{"搜索 PDF 全文", "搜索", "上一处", "下一处", "关闭全文搜索"} {
+					r := visibleControl(t, tt, label).Bounds
+					if r.X < -0.5 || r.X+r.W > w+0.5 {
+						t.Fatalf("w=%.0f: search control %q overflowed pane: rect=%+v", w, label, r)
+					}
+				}
+			}
+			clickVisibleControl(t, tt, "下一处")
+			if app.pdf.searchIndex != 1 || app.pdf.page != 11 || app.sigPDFSearch.Peek() != "矩阵" {
+				t.Fatalf("expected next hit on page 11 with preserved query, got idx=%d page=%d query=%q",
+					app.pdf.searchIndex, app.pdf.page, app.sigPDFSearch.Peek())
+			}
+			clickVisibleControl(t, tt, "关闭全文搜索")
+			if app.pdf.searchOpen {
+				t.Fatal("expected search closed after clicking 关闭全文搜索")
+			}
+			assertReactiveClean(t, tt)
+		})
 	}
 }

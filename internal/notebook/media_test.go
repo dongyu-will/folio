@@ -525,7 +525,7 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 	if _, err := store.SaveNote(res.BookID, "QA-1", "我修改的标题", "我修改的正文"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.update(func(l *Library) (bool, error) {
+	preLib, err := store.update(func(l *Library) (bool, error) {
 		b := &l.Books[0]
 		b.MediaVersion = 4
 		b.Documents[0].Title = "文档 1"
@@ -555,16 +555,28 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 		)
 		b.Roots = append(b.Roots, "GHOST-1", "SKETCH-BG")
 		return true, nil
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := store.RecoverMedia(pkgDir); err != nil {
+	changed, err := store.RecoverMedia(pkgDir, preLib.Books)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected RecoverMedia to report changed=true when upgrading v4 book")
 	}
 	upgradedLib, err := store.Read()
 	if err != nil {
 		t.Fatal(err)
+	}
+	changedAgain, err := store.RecoverMedia(pkgDir, upgradedLib.Books)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changedAgain {
+		t.Fatal("expected RecoverMedia to report changed=false when books are already upgraded")
 	}
 	ub := upgradedLib.Books[0]
 	if ub.MediaVersion != 5 {
@@ -1304,5 +1316,109 @@ func TestSourceRefCountingAndDynamicTimeout(t *testing.T) {
 	}
 	if notes[0].note.Clip == "" || notes[0].note.Clip != notes[1].note.Clip {
 		t.Fatalf("expected shared media attached identically to both notes: %q vs %q", notes[0].note.Clip, notes[1].note.Clip)
+	}
+}
+
+func TestVisitNotePictures(t *testing.T) {
+	var typedNilMap map[string]any
+	clip := map[string]any{"id": "clip"}
+	blocks := []any{
+		"not-a-map",
+		42,
+		nil,
+		map[string]any{"type": "TextNote", "id": "text"},
+		map[string]any{"type": "LinkNote", "q_hpic": "not-a-map"},
+		map[string]any{"type": "LinkNote", "q_hpic": typedNilMap},
+		map[string]any{"type": "LinkNote", "q_hpic": map[string]any{"id": "link-qpic"}},
+		map[string]any{"type": "PaintNote", "id": "paint"},
+		map[string]any{"type": "PicNote", "id": "pic"},
+		map[string]any{"type": "ImageNote", "id": "image"},
+		map[string]any{"type": "MergedImageNote", "id": "merged"},
+		map[string]any{"type": "SketchNote", "id": "sketch"},
+	}
+
+	var visited []string
+	visitNotePictures(clip, blocks, func(pic map[string]any) {
+		id, _ := pic["id"].(string)
+		visited = append(visited, id)
+	})
+
+	want := []string{"clip", "link-qpic", "paint", "pic", "image", "merged", "sketch"}
+	if len(visited) != len(want) {
+		t.Fatalf("visited %v, want %v", visited, want)
+	}
+	for i := range want {
+		if visited[i] != want[i] {
+			t.Fatalf("visited[%d] = %q, want %q (all=%v)", i, visited[i], want[i], visited)
+		}
+	}
+
+	visited = nil
+	visitNotePictures(nil, blocks, func(pic map[string]any) {
+		id, _ := pic["id"].(string)
+		visited = append(visited, id)
+	})
+	wantNoClip := want[1:]
+	if len(visited) != len(wantNoClip) {
+		t.Fatalf("visited without clip %v, want %v", visited, wantNoClip)
+	}
+	for i := range wantNoClip {
+		if visited[i] != wantNoClip[i] {
+			t.Fatalf("visited[%d] without clip = %q, want %q", i, visited[i], wantNoClip[i])
+		}
+	}
+}
+
+func TestWrappedDrawingValues(t *testing.T) {
+	archive := func(objects ...any) []byte {
+		t.Helper()
+		data, err := plist.Marshal(map[string]any{
+			"$archiver": "NSKeyedArchiver", "$top": map[string]any{"root": plist.UID(1)},
+			"$objects": append([]any{"$null"}, objects...),
+		}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	both := archive(
+		map[string]any{
+			"NS.keys":    []any{plist.UID(2), plist.UID(3)},
+			"NS.objects": []any{plist.UID(4), plist.UID(5)},
+		},
+		"drawing1", "drawing2",
+		"d1-key", "d2-key",
+	)
+	vals, ok := wrappedDrawingValues(both)
+	if !ok {
+		t.Fatal("expected ok=true for wrapped drawing map")
+	}
+	if vals[0] != "d2-key" || vals[1] != "d1-key" {
+		t.Fatalf("expected [drawing2, drawing1] = [d2-key, d1-key], got %#v", vals)
+	}
+
+	emptyMap := archive(
+		map[string]any{
+			"NS.keys":    []any{plist.UID(2)},
+			"NS.objects": []any{plist.UID(3)},
+		},
+		"other", "value",
+	)
+	vals, ok = wrappedDrawingValues(emptyMap)
+	if !ok {
+		t.Fatal("expected ok=true for archived map even when drawing keys are absent")
+	}
+	if vals[0] != nil || vals[1] != nil {
+		t.Fatalf("expected nil drawing values when keys are absent, got %#v", vals)
+	}
+
+	archivedBytes := archive(map[string]any{"NS.data": []byte("raw-bytes")})
+	if vals, ok := wrappedDrawingValues(archivedBytes); ok || vals[0] != nil || vals[1] != nil {
+		t.Fatalf("expected ok=false for non-map archived bytes, got ok=%v vals=%#v", ok, vals)
+	}
+
+	if vals, ok := wrappedDrawingValues([]byte("raw-drawing-bytes")); ok || vals[0] != nil || vals[1] != nil {
+		t.Fatalf("expected ok=false for raw non-bplist drawing, got ok=%v vals=%#v", ok, vals)
 	}
 }

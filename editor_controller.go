@@ -171,13 +171,13 @@ func (a *workspace) saveEditor() {
 	prevTrail := slices.Clone(a.currentTrail())
 	a.work(func() func() {
 		if mode == editNewChild {
-			library, newID, err := a.store.AddNoteWithMeta(bookID, id, title, body, colorPtr, tags)
+			book, newID, err := a.store.AddNoteWithMeta(bookID, id, title, body, colorPtr, tags)
 			return func() {
 				if err != nil {
 					a.showError(err)
 					return
 				}
-				a.setLibrary(library, bookID)
+				a.replaceBook(book)
 				a.editMode = editNone
 				a.draftTagQuery = ""
 				a.discardPrompt = false
@@ -188,13 +188,13 @@ func (a *workspace) saveEditor() {
 				a.showMessage("已新建子笔记", false)
 			}
 		}
-		library, err := a.store.SaveNoteWithMeta(bookID, id, title, body, colorPtr, tags, moveParent)
+		book, err := a.store.SaveNoteWithMeta(bookID, id, title, body, colorPtr, tags, moveParent)
 		return func() {
 			if err != nil {
 				a.showError(err)
 				return
 			}
-			a.setLibrary(library, bookID)
+			a.replaceBook(book)
 			a.editMode = editNone
 			a.draftTagQuery = ""
 			a.discardPrompt = false
@@ -282,13 +282,13 @@ func (a *workspace) confirmDeleteNote() {
 		if res.Button != 1 {
 			return func() {}
 		}
-		library, err := a.store.DeleteNote(bookID, id)
+		book, err := a.store.DeleteNote(bookID, id)
 		return func() {
 			if err != nil {
 				a.showError(err)
 				return
 			}
-			a.setLibrary(library, a.bookID)
+			a.replaceBook(book)
 			if a.scope == id {
 				a.scope = ""
 			}

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"math"
@@ -12,15 +13,46 @@ import (
 	"time"
 )
 
-func (a *workspace) documentWorkspace(p palette, width, height float32) {
-	barH := float32(48)
+type workspaceBar struct {
+	hasDoc, tight, stacked, verticalSplit bool
+	height                                float32
+}
+
+func (a *workspace) toolbarLayout(width float32, verticalSplit bool) workspaceBar {
+	b := workspaceBar{hasDoc: a.pdf.document != "", verticalSplit: verticalSplit, height: 48}
 	if a.touchUI() {
-		barH = 52
+		b.height = 52
 	}
+	// Reserve the optional groups before deciding how much space is left for
+	// the title, layout picker and actions. Keep the rows stable across modes.
+	room := width
+	if b.hasDoc {
+		room -= 204 // three labeled segments
+	}
+	if a.lastViewWide && !a.lastViewSidebar {
+		room -= 90 // sidebar toggle and settings
+	}
+	if a.scope != "" {
+		room -= 96 // return to all notes
+	}
+	b.tight = room < 700
+	b.stacked = room < 440 && (b.hasDoc || a.scope != "")
+	if b.stacked {
+		b.height = 2 * (b.height - 6)
+	}
+	return b
+}
+
+func (a *workspace) documentWorkspace(p palette, width, height float32) {
+	verticalSplit := width < 480 || (height > width*1.12 && width < 900)
+	bar := ui.NewMemo(func() workspaceBar {
+		a.trackUI()
+		a.trackPDF()
+		return a.toolbarLayout(width, verticalSplit)
+	})
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		a.workspaceToolbar(p, width, barH)
+		ui.DynamicOn(bar.Get, func(b workspaceBar) { a.workspaceToolbar(p, width, b) })
 		horizontalRule(p)
-		bodyHeight := max(1, height-barH-1)
 		showNotesPane := func(w, h float32) {
 			if a.settings.LayoutMode() == notebook.LayoutOutline {
 				a.outlineView(p, w, h)
@@ -32,11 +64,11 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		if a.touchUI() {
 			gripSize = 16
 		}
-		verticalSplit := width < 480 || (height > width*1.12 && width < 900)
 		type docBodyKey struct {
 			mode     workspaceMode
 			layout   string
 			vertical bool
+			height   float32
 		}
 		bodyKey := ui.NewMemo(func() docBodyKey {
 			a.trackUI()
@@ -44,6 +76,7 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 				mode:     a.mode,
 				layout:   a.settings.LayoutMode(),
 				vertical: a.mode == splitMode && verticalSplit,
+				height:   max(1, height-bar.Get().height-1),
 			}
 		})
 		c := ui.Current()
@@ -60,6 +93,7 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		})
 		ui.Dynamic(func() {
 			k := bodyKey.Get()
+			bodyHeight := k.height
 			if k.mode == canvasMode {
 				stopSplitSave()
 				a.splitDragging = false
@@ -157,7 +191,7 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 	})
 }
 
-func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
+func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar) {
 	compact := width < 660
 	touch := a.touchUI()
 	btnSize := float32(30)
@@ -189,15 +223,6 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 			show:    a.scope != "" && a.mode != pdfMode,
 			editing: a.editing(),
 		}
-	})
-	type segKey struct {
-		hasDoc bool
-		mode   workspaceMode
-	}
-	modeSegKey := ui.NewMemo(func() segKey {
-		a.trackUI()
-		a.trackPDF()
-		return segKey{hasDoc: a.pdf.document != "", mode: a.mode}
 	})
 	type rightKey struct {
 		mode         workspaceMode
@@ -253,7 +278,7 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 		}
 		a.renameBook(trimmed)
 	})
-	ui.Row().Style(s.Height(barH), s.Width(s.Fill), s.NoShrink(true), s.Padding(0, 12, 0, 12), s.Gap(8), s.Align(s.Center), s.Background(p.surface)).Children(func() {
+	leading := func() {
 		ui.Dynamic(func() {
 			k := leftKey.Get()
 			if k.showExpand {
@@ -278,7 +303,7 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 				return a.editing() || a.busy || a.bookID == ""
 			}).Tooltip("双击重命名笔记本")
 		})
-		if !compact {
+		if !bar.tight {
 			ui.Dynamic(func() {
 				badgePill(p, fmt.Sprintf("%d 条笔记", noteCount.Get()))
 			})
@@ -290,20 +315,35 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 			}
 		})
 		ui.Box().Style(s.Grow(1), s.MinWidth(0))
-		ui.Dynamic(func() {
-			k := modeSegKey.Get()
-			if k.hasDoc {
-				segmentsSized(p, touch, []segment[workspaceMode]{{"PDF", pdfMode}, {"分屏", splitMode}, {"画布", canvasMode}}, k.mode, a.setMode)
-				ui.Box().Style(s.Grow(1), s.MinWidth(0))
-			}
-		})
+	}
+	viewControls := func() {
+		if bar.hasDoc {
+			ui.DynamicOn(func() workspaceMode {
+				a.trackUI()
+				return a.mode
+			}, func(mode workspaceMode) {
+				splitIcon := icSplitColumns
+				if bar.verticalSplit {
+					splitIcon = icSplitRows
+				}
+				segmentsSized(p, touch, []segment[workspaceMode]{
+					{"PDF", pdfMode, icWorkspacePDF}, {"分屏", splitMode, splitIcon}, {"画布", canvasMode, icCanvas},
+				}, mode, a.setMode)
+			})
+			ui.Box().Style(s.Grow(1), s.MinWidth(0))
+		}
 		ui.Dynamic(func() {
 			k := rtKey.Get()
 			if k.mode != pdfMode {
-				a.layoutSwitcher(p, btnSize)
+				a.layoutSwitcher(p, btnSize, k.layout, k.editing)
 			}
+		})
+	}
+	actions := func() {
+		ui.Dynamic(func() {
+			k := rtKey.Get()
 			if k.hasNotes {
-				if compact {
+				if bar.tight {
 					designToolbarButton(p, icBook, "背诵", btnSize, k.recite, k.editing, a.toggleReciteMode).
 						Tooltip("开启或退出背诵遮罩模式")
 				} else {
@@ -313,7 +353,7 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 			}
 			if k.mode != canvasMode {
 				marginAction := a.togglePDFMargin
-				if compact || (touch && width < 860) {
+				if bar.tight {
 					designToolbarButton(p, icMargin, "批注留白", btnSize, k.marginOpen, false, marginAction)
 				} else {
 					pillButton(p, "批注留白", icMargin, k.marginOpen, false, marginAction).Style(s.Height(btnSize))
@@ -364,50 +404,78 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 				})
 			}
 		})
+	}
+	rowH, pad, gap := bar.height, float32(12), float32(8)
+	if bar.stacked {
+		rowH /= 2
+	}
+	if bar.tight {
+		pad, gap = 8, 4
+	}
+	row := s.Of(s.Height(rowH), s.Width(s.Fill), s.NoShrink(true), s.Padding(0, pad), s.Gap(gap), s.Align(s.Center), s.Background(p.surface))
+	ui.Row().Style(row).Children(func() {
+		leading()
+		if !bar.stacked {
+			viewControls()
+		}
+		actions()
 	})
-}
-
-func (a *workspace) layoutLabel(mode string) string {
-	switch mode {
-	case notebook.LayoutBoard:
-		return "专题框架"
-	case notebook.LayoutOutline:
-		return "大纲流"
-	default:
-		return "卡片树"
+	if bar.stacked {
+		ui.Row().Style(row).Children(viewControls)
 	}
 }
 
-func (a *workspace) layoutSwitcher(p palette, btnSize float32) {
-	mode := a.settings.LayoutMode()
-	label := a.layoutLabel(mode)
-	fg := p.ink
-	if a.editing() {
+type layoutOption struct {
+	value, title string
+	icon         *ui.SVG
+	menuIcon     *mygo.MenuIcon
+}
+
+func newLayoutOption(value, title string, icon *ui.SVG) layoutOption {
+	return layoutOption{value: value, title: title, icon: icon, menuIcon: mustMenuIcon(value, icon)}
+}
+
+var layoutOptions = [...]layoutOption{
+	newLayoutOption(notebook.LayoutCards, "卡片树", icCardTree),
+	newLayoutOption(notebook.LayoutBoard, "专题框架", icBoard),
+	newLayoutOption(notebook.LayoutOutline, "大纲流", icOutline),
+}
+
+func (a *workspace) layoutSwitcher(p palette, btnSize float32, mode string, editing bool) {
+	active := layoutOptions[0]
+	for _, opt := range layoutOptions {
+		if opt.value == mode {
+			active = opt
+			break
+		}
+	}
+	fg, iconColor := p.ink, p.accent
+	if editing {
 		fg = p.quiet.Alpha(.55)
+		iconColor = fg
 	}
 	b := ui.ButtonBase().Key("layout-switcher").Style(
-		s.Height(btnSize), s.Padding(0, 10), s.Gap(5), s.Align(s.Center), s.Justify(s.Center),
+		s.Height(btnSize), s.Padding(0, 8), s.Gap(5), s.Align(s.Center), s.Justify(s.Center),
 		s.Radius(8), s.NoShrink(true),
 		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
 		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: p.shadowSoft}),
 		s.Hover(s.Background(p.hover)),
 		s.Pressed(s.Background(p.pressed)),
-		pressPoseAttr(a.editing()),
-	).Label("视图样式：" + label).Tooltip("切换视图样式").Disabled(a.editing()).FocusRingColor(p.accent)
+		pressPoseAttr(editing),
+	).Label("视图样式：" + active.title).Tooltip("切换视图样式").Disabled(editing).FocusRingColor(p.accent)
 	b.Children(func() {
-		ui.Icon(icLayers).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
-		ui.Text(label).Style(s.FontSize(12), s.FontWeight(550), s.TextColor(fg), s.SingleLine(true)).ContentTransition(ctText)
+		ui.Icon(active.icon).Style(s.Width(16), s.Height(16), s.TextColor(iconColor), s.NoShrink(true)).ContentTransition(ctIcon)
+		ui.Text(active.title).Style(s.FontSize(12), s.FontWeight(550), s.TextColor(fg), s.SingleLine(true)).ContentTransition(ctText)
 		ui.Icon(icChevronDown).Style(s.Width(11), s.Height(11), s.TextColor(p.quiet), s.NoShrink(true))
 	})
-	options := []segment[string]{
-		{"卡片树", notebook.LayoutCards},
-		{"专题框架", notebook.LayoutBoard},
-		{"大纲流", notebook.LayoutOutline},
-	}
 	b.PopoverMenuButton(func(m *ui.Menu) {
-		for _, opt := range options {
-			opt := opt
-			m.Item(opt.title).ID("layout-" + opt.value).Radio(opt.value == mode).OnClick(func() {
+		m.ItemStyle(s.MinHeight(btnSize))
+		for _, opt := range layoutOptions {
+			item := m.Item(opt.title).ID("layout-" + opt.value).Icon(opt.menuIcon).Radio(opt.value == mode)
+			if opt.value == mode {
+				item.IconColor(p.accent)
+			}
+			item.OnClick(func() {
 				a.setLayoutMode(opt.value)
 			})
 		}
@@ -512,14 +580,279 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 	})
 }
 
-// defaultSplitRatio returns the initial or persisted PDF split fraction for vertical or horizontal layouts.
+const (
+	pdfThumbRailMinW    float32 = 360
+	pdfSearchStepHeight float32 = 32
+)
+
+type pdfNavLayout struct {
+	rowH         float32
+	stacked      bool
+	tiny         bool
+	compact      bool
+	compactTOC   bool
+	showTOC      bool
+	showDoc      bool
+	showThumbs   bool
+	showSearch   bool
+	showNight    bool
+	showZoom     bool
+	showOverflow bool
+}
+
+func (l pdfNavLayout) height() float32 {
+	if l.stacked {
+		return 2 * l.rowH
+	}
+	return l.rowH
+}
+
+func pdfNavSizing(touch, compact, tiny bool) (btnH, navBtnSz, inputW, inputH, padX, gap, inputFont float32) {
+	btnH, navBtnSz, inputW, inputH, padX, gap, inputFont = 26, 24, 44, 23, 8, 6, 11
+	if touch {
+		btnH, navBtnSz, inputW, inputH, padX, gap, inputFont = 34, 36, 54, 32, 8, 6, 13
+	}
+	if compact {
+		padX, gap = 3, 2
+		if touch {
+			navBtnSz, inputW, inputH, inputFont = 28, 42, 30, 12
+		} else {
+			inputW = 40
+		}
+	}
+	if tiny {
+		padX, gap = 2, 2
+		if compact {
+			navBtnSz = 24
+		}
+		if touch {
+			inputH, inputFont = min(inputH, 26), 11
+		} else {
+			inputH, inputFont = min(inputH, 21), 10
+		}
+	}
+	return
+}
+
+func pdfNavCompact(paneW float32, touch bool) bool {
+	if touch {
+		return paneW < 280
+	}
+	return paneW < 240
+}
+
+func pdfNavDocMinW(compact bool) float32 {
+	if compact {
+		return 60
+	}
+	return 76
+}
+
+func calcPDFNavLayout(paneW float32, touch, hasTOC, multiDoc, dark bool, pageCount int) pdfNavLayout {
+	rowH := float32(38)
+	if touch {
+		rowH = 46
+	}
+	compact := pdfNavCompact(paneW, touch)
+	compactTOC := paneW < 260 || (touch && paneW < 300)
+	_, navBtnSz, inputW, _, padX, gap, _ := pdfNavSizing(touch, compact, false)
+
+	digits := len(strconv.Itoa(max(0, pageCount)))
+	countW := float32(14) + float32(digits)*7.5
+	if touch && !compact {
+		countW = 16 + float32(digits)*8.5
+	}
+
+	// Start at 2*padX - gap so every child contributes (childW + gap), giving exact
+	// padding + (N-1)*gap accounting including any Grow(1) spacer.
+	mandatoryW := 2*padX - gap +
+		(navBtnSz + gap) + // prev
+		(inputW + gap) + // page input (NoShrink)
+		(countW + gap) + // "/ N" (NoShrink)
+		(navBtnSz + gap) + // next
+		gap // right Grow(1) spacer
+
+	overflowW := navBtnSz + gap
+	tiny := paneW < mandatoryW+overflowW
+	if tiny {
+		_, navBtnSz, inputW, _, padX, gap, _ = pdfNavSizing(touch, compact, true)
+		countW = float32(12) + float32(digits)*6.8
+		pagerCenterW := max(inputW, countW)
+		mandatoryW = 2*padX - gap +
+			(navBtnSz + gap) +
+			(pagerCenterW + gap) +
+			(navBtnSz + gap) +
+			gap
+		overflowW = navBtnSz + gap
+	}
+
+	tocFullW := float32(66) + gap
+	tocCompactW := navBtnSz + gap
+	docW := pdfNavDocMinW(compact) + gap
+	thumbsW := navBtnSz + gap
+	searchW := navBtnSz + gap
+	nightW := float32(0)
+	if dark {
+		if touch {
+			nightW = 72 + gap
+		} else {
+			nightW = 66 + gap
+		}
+	}
+	zoomW := float32(140) + gap
+	if touch {
+		zoomW = 160 + gap
+	}
+
+	layout := pdfNavLayout{
+		rowH:       rowH,
+		tiny:       tiny,
+		compact:    compact,
+		compactTOC: compactTOC,
+	}
+
+	allFitW := mandatoryW + thumbsW + searchW + nightW + zoomW
+	if hasTOC {
+		if compactTOC {
+			allFitW += tocCompactW
+		} else {
+			allFitW += tocFullW
+		}
+	}
+	if multiDoc {
+		allFitW += docW
+	} else if !compact {
+		allFitW += gap // left Grow(1) spacer
+	}
+	if !tiny && paneW >= pdfThumbRailMinW && allFitW <= paneW {
+		layout.showTOC = hasTOC
+		layout.showDoc = multiDoc
+		layout.showThumbs = true
+		layout.showSearch = true
+		layout.showNight = dark
+		layout.showZoom = true
+		layout.showOverflow = false
+		return layout
+	}
+
+	layout.showOverflow = true
+	rem := paneW - mandatoryW - overflowW
+	if hasTOC {
+		if !compactTOC && rem >= tocFullW {
+			layout.showTOC = true
+			rem -= tocFullW
+		} else if rem >= tocCompactW {
+			layout.showTOC = true
+			layout.compactTOC = true
+			rem -= tocCompactW
+		}
+	}
+	if multiDoc && rem >= docW {
+		layout.showDoc = true
+		rem -= docW
+	}
+	if !compact && !layout.showDoc {
+		rem -= gap // left Grow(1) spacer
+	}
+	if rem >= searchW {
+		layout.showSearch = true
+		rem -= searchW
+	}
+	if paneW >= pdfThumbRailMinW && rem >= thumbsW {
+		layout.showThumbs = true
+		rem -= thumbsW
+	}
+	if dark && rem >= nightW {
+		layout.showNight = true
+		rem -= nightW
+	}
+	if rem >= zoomW {
+		layout.showZoom = true
+	}
+	return layout
+}
+
+// calcFullPDFNavLayout preserves full-document mode's direct controls and stacked/tiny
+// layout on phone-sized viewports while exposing hidden secondary tools in overflow
+// whenever space permits.
+func calcFullPDFNavLayout(paneW float32, touch, hasTOC, multiDoc, dark bool, pageCount int) pdfNavLayout {
+	l := pdfNavLayout{
+		rowH:       38,
+		showTOC:    hasTOC,
+		showDoc:    multiDoc,
+		showThumbs: paneW >= 300,
+		showSearch: paneW >= 320,
+		showNight:  dark && paneW >= 360,
+		showZoom:   paneW >= 380,
+	}
+	pageW, toolW, zoomW := float32(190), float32(30), float32(146)
+	if touch {
+		l.rowH, pageW, toolW, zoomW = 46, 218, 42, 166
+	}
+	if digits := len(strconv.Itoa(max(0, pageCount))); digits > 4 {
+		pageW += float32(digits-4) * 8
+	}
+	needed := pageW
+	if hasTOC {
+		needed += 70
+	}
+	if multiDoc {
+		needed += 90
+	}
+	if l.showThumbs {
+		needed += toolW
+	}
+	if l.showSearch {
+		needed += toolW
+	}
+	if l.showNight {
+		needed += 72
+	}
+	if l.showZoom {
+		needed += zoomW
+	}
+	l.stacked = needed > pageW && paneW < needed
+	l.tiny = paneW < pageW
+	hasHidden := !l.showThumbs || !l.showSearch || (dark && !l.showNight) || !l.showZoom
+	l.showOverflow = !l.tiny && hasHidden
+	return l
+}
+
+func (a *workspace) pdfNavBarLayout(paneW float32, dark bool) pdfNavLayout {
+	activeDoc, hasActiveDoc := a.activePDFDocument()
+	hasTOC := hasActiveDoc && len(activeDoc.TOC) > 0
+	multiDoc := len(a.tree.book.Documents) > 1
+	if a.mode == pdfMode {
+		return calcFullPDFNavLayout(paneW, a.touchUI(), hasTOC, multiDoc, dark, a.pdfPageCount())
+	}
+	return calcPDFNavLayout(paneW, a.touchUI(), hasTOC, multiDoc, dark, a.pdfPageCount())
+}
+
+func pdfSearchWrapped(paneW float32, touch bool) bool {
+	if touch {
+		return paneW < 360
+	}
+	return paneW < 340
+}
+
+func pdfSearchHeaderH(paneW float32, touch bool) float32 {
+	h := float32(42)
+	if touch {
+		h = 46
+	}
+	if pdfSearchWrapped(paneW, touch) {
+		h += pdfSearchStepHeight
+	}
+	return h
+}
 
 func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 	a.ensureReactive()
-	navH := float32(38)
-	if a.touchUI() {
-		navH = 46
-	}
+	bar := ui.NewMemo(func() pdfNavLayout {
+		a.trackUI()
+		a.trackPDF()
+		return a.pdfNavBarLayout(widthFn(), p.dark)
+	})
 	calcSearchH := func() float32 {
 		a.trackPDF()
 		if !a.pdf.searchOpen {
@@ -540,11 +873,18 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 		}
 		return h
 	}
+	thumbRailAllowed := func() bool {
+		w := widthFn()
+		if a.mode == pdfMode {
+			return w >= 300
+		}
+		return w >= pdfThumbRailMinW
+	}
 	calcThumbW := func() float32 {
 		a.trackPDF()
-		w := widthFn()
-		if a.pdf.thumbsOpen && w >= pdfThumbRailMinW && a.pdfPageCount() > 0 {
-			return 108
+		a.trackUI()
+		if a.pdf.thumbsOpen && thumbRailAllowed() && a.pdfPageCount() > 0 {
+			return min(108, widthFn()*.3)
 		}
 		return 0
 	}
@@ -552,11 +892,11 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 		return max(1, widthFn()-calcThumbW())
 	}
 	calcSheetH := func() float32 {
-		return max(1, heightFn()-navH-calcSearchH())
+		return max(1, heightFn()-bar.Get().height()-calcSearchH())
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(p.shell)).Children(func() {
-		navBar := a.pdfNavigation(p, navH, widthFn)
+		navBar := a.pdfNavigation(p, bar, widthFn)
 		ui.Show(func() bool {
 			a.trackPDF()
 			return a.pdf.searchOpen
@@ -564,10 +904,7 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 			a.pdfSearchPanel(p, widthFn)
 		})
 		ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
-			ui.Show(func() bool {
-				a.trackPDF()
-				return calcThumbW() > 0
-			}, func() {
+			ui.Show(func() bool { return calcThumbW() > 0 }, func() {
 				a.pdfThumbRail(p, calcThumbW, calcSheetH)
 			})
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
@@ -679,183 +1016,15 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 		})
 		ui.Show(func() bool {
 			a.trackPDF()
-			return a.pdf.thumbsOpen && widthFn() < pdfThumbRailMinW && a.pdfPageCount() > 0
+			a.trackUI()
+			return a.pdf.thumbsOpen && !thumbRailAllowed() && a.pdfPageCount() > 0
 		}, func() {
 			a.pdfThumbOverlay(p, navBar, widthFn, calcSheetH)
 		})
 	})
 }
 
-const pdfThumbRailMinW float32 = 360
-
-type pdfNavLayout struct {
-	compact      bool
-	compactTOC   bool
-	showTOC      bool
-	showDoc      bool
-	showThumbs   bool
-	showSearch   bool
-	showNight    bool
-	showZoom     bool
-	showOverflow bool
-}
-
-func pdfNavSizing(touch, compact bool) (btnH, navBtnSz, inputW, inputH, padX, gap, inputFont float32) {
-	btnH, navBtnSz, inputW, inputH, padX, gap, inputFont = 26, 24, 44, 23, 8, 6, 11
-	if touch {
-		btnH, navBtnSz, inputW, inputH, padX, gap, inputFont = 34, 36, 54, 32, 8, 6, 13
-	}
-	if compact {
-		padX, gap = 3, 2
-		if touch {
-			navBtnSz, inputW, inputH, inputFont = 28, 42, 30, 12
-		} else {
-			inputW = 40
-		}
-	}
-	return
-}
-
-func pdfNavCompact(paneW float32, touch bool) bool {
-	if touch {
-		return paneW < 280
-	}
-	return paneW < 240
-}
-
-func pdfNavDocMinW(compact bool) float32 {
-	if compact {
-		return 60
-	}
-	return 76
-}
-
-func calcPDFNavLayout(paneW float32, touch, hasTOC, multiDoc, dark bool, pageCount int) pdfNavLayout {
-	compact := pdfNavCompact(paneW, touch)
-	compactTOC := paneW < 260 || (touch && paneW < 300)
-	_, navBtnSz, inputW, _, padX, gap, _ := pdfNavSizing(touch, compact)
-
-	digits := len(strconv.Itoa(max(0, pageCount)))
-	countW := float32(14) + float32(digits)*7.5
-	if touch && !compact {
-		countW = 16 + float32(digits)*8.5
-	}
-
-	// Start at 2*padX - gap so every child contributes (childW + gap), giving exact
-	// padding + (N-1)*gap accounting including any Grow(1) spacer.
-	mandatoryW := 2*padX - gap +
-		(navBtnSz + gap) + // prev
-		(inputW + gap) + // page input (NoShrink)
-		(countW + gap) + // "/ N" (NoShrink)
-		(navBtnSz + gap) + // next
-		gap // right Grow(1) spacer
-
-	tocFullW := float32(62) + gap
-	tocCompactW := navBtnSz + gap
-	docW := pdfNavDocMinW(compact) + gap
-	thumbsW := navBtnSz + gap
-	searchW := navBtnSz + gap
-	nightW := float32(0)
-	if dark {
-		if touch {
-			nightW = 58 + gap
-		} else {
-			nightW = 50 + gap
-		}
-	}
-	zoomW := float32(140) + gap
-	if touch {
-		zoomW = 160 + gap
-	}
-	overflowW := navBtnSz + gap
-
-	layout := pdfNavLayout{
-		compact:    compact,
-		compactTOC: compactTOC,
-	}
-
-	allFitW := mandatoryW + thumbsW + searchW + nightW + zoomW
-	if hasTOC {
-		if compactTOC {
-			allFitW += tocCompactW
-		} else {
-			allFitW += tocFullW
-		}
-	}
-	if multiDoc {
-		allFitW += docW
-	} else if !compact {
-		allFitW += gap // left Grow(1) spacer
-	}
-	if paneW >= pdfThumbRailMinW && allFitW <= paneW {
-		layout.showTOC = hasTOC
-		layout.showDoc = multiDoc
-		layout.showThumbs = true
-		layout.showSearch = true
-		layout.showNight = dark
-		layout.showZoom = true
-		layout.showOverflow = false
-		return layout
-	}
-
-	layout.showOverflow = true
-	rem := paneW - mandatoryW - overflowW
-	if hasTOC {
-		if !compactTOC && rem >= tocFullW {
-			layout.showTOC = true
-			rem -= tocFullW
-		} else if rem >= tocCompactW {
-			layout.showTOC = true
-			layout.compactTOC = true
-			rem -= tocCompactW
-		}
-	}
-	if multiDoc && rem >= docW {
-		layout.showDoc = true
-		rem -= docW
-	}
-	if !compact && !layout.showDoc {
-		rem -= gap // left Grow(1) spacer
-	}
-	if rem >= searchW {
-		layout.showSearch = true
-		rem -= searchW
-	}
-	if paneW >= pdfThumbRailMinW && rem >= thumbsW {
-		layout.showThumbs = true
-		rem -= thumbsW
-	}
-	if dark && rem >= nightW {
-		layout.showNight = true
-		rem -= nightW
-	}
-	if rem >= zoomW {
-		layout.showZoom = true
-	}
-	return layout
-}
-
-func pdfSearchWrapped(paneW float32, touch bool) bool {
-	if touch {
-		return paneW < 360
-	}
-	return paneW < 340
-}
-
-func pdfSearchHeaderH(paneW float32, touch bool) float32 {
-	if pdfSearchWrapped(paneW, touch) {
-		if touch {
-			return 82
-		}
-		return 74
-	}
-	if touch {
-		return 46
-	}
-	return 42
-}
-
-func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float32) ui.Element {
+func (a *workspace) pdfNavigation(p palette, barMemo *ui.Memo[pdfNavLayout], widthFn func() float32) ui.Element {
 	touch := a.touchUI()
 	tocRowH := float32(30)
 	if touch {
@@ -865,22 +1034,12 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		a.trackPDF()
 		return a.pdfPageCount()
 	}
-	navLayoutMemo := ui.NewMemo(func() pdfNavLayout {
-		a.trackUI()
-		a.trackPDF()
-		activeDoc, hasActiveDoc := a.activePDFDocument()
-		hasTOC := hasActiveDoc && len(activeDoc.TOC) > 0
-		multiDoc := len(a.tree.book.Documents) > 1
-		return calcPDFNavLayout(widthFn(), touch, hasTOC, multiDoc, p.dark, getCount())
-	})
-	compactMemo := ui.NewMemo(func() bool {
-		return navLayoutMemo.Get().compact
-	})
 	type tocNavKey struct {
 		hasTOC     bool
 		showTOC    bool
 		compactTOC bool
 		compact    bool
+		tiny       bool
 		doc        string
 		page       int
 	}
@@ -888,12 +1047,13 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		a.trackUI()
 		a.trackPDF()
 		activeDoc, hasDoc := a.activePDFDocument()
-		layout := navLayoutMemo.Get()
+		layout := barMemo.Get()
 		return tocNavKey{
 			hasTOC:     hasDoc && len(activeDoc.TOC) > 0,
 			showTOC:    layout.showTOC,
 			compactTOC: layout.compactTOC,
 			compact:    layout.compact,
+			tiny:       layout.tiny,
 			doc:        a.pdf.document,
 			page:       a.pdf.page,
 		}
@@ -903,16 +1063,20 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		doc     string
 		showDoc bool
 		compact bool
+		stacked bool
+		fullPDF bool
 	} {
 		a.trackUI()
 		a.trackPDF()
-		layout := navLayoutMemo.Get()
+		layout := barMemo.Get()
 		return struct {
 			count   int
 			doc     string
 			showDoc bool
 			compact bool
-		}{len(a.tree.book.Documents), a.pdf.document, layout.showDoc, layout.compact}
+			stacked bool
+			fullPDF bool
+		}{len(a.tree.book.Documents), a.pdf.document, layout.showDoc, layout.compact, layout.stacked, a.mode == pdfMode}
 	})
 	type navRightKey struct {
 		page       int
@@ -931,35 +1095,48 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		activeDoc, hasActiveDoc := a.activePDFDocument()
 		return navRightKey{
 			page:       a.pdf.page,
-			count:      getCount(),
+			count:      a.pdfPageCount(),
 			thumbsOpen: a.pdf.thumbsOpen,
 			searchOpen: a.pdf.searchOpen,
 			hasDoc:     a.pdf.document != "",
 			hasTOC:     hasActiveDoc && len(activeDoc.TOC) > 0,
 			multiDoc:   len(a.tree.book.Documents) > 1,
 			pdfNight:   a.settings.PDFNight,
-			layout:     navLayoutMemo.Get(),
+			layout:     barMemo.Get(),
+		}
+	})
+	type navRowStruct struct {
+		rowH       float32
+		stacked    bool
+		tiny       bool
+		compact    bool
+		zoomRowTwo bool
+	}
+	rowStructMemo := ui.NewMemo(func() navRowStruct {
+		l := barMemo.Get()
+		return navRowStruct{
+			rowH:       l.rowH,
+			stacked:    l.stacked,
+			tiny:       l.tiny,
+			compact:    l.compact,
+			zoomRowTwo: l.stacked && l.showZoom,
 		}
 	})
 
-	navRow := ui.Row().Key("pdf-nav-bar").Label("PDF 导航栏").Style(
-		s.Height(navH), s.Align(s.Center), s.NoShrink(true), s.Width(s.Fill),
-		s.Background(p.surface), s.BorderColor(p.rule), s.BorderWidth(0, 0, 1, 0),
-		s.Dynamic(func() s.Attr {
-			_, _, _, _, padX, gap, _ := pdfNavSizing(touch, compactMemo.Get())
-			return s.Of(s.Padding(0, padX, 0, padX), s.Gap(gap))
-		}),
+	navHost := ui.Column().Key("pdf-nav-bar").Label("PDF 导航栏").Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Background(p.surface),
 	)
-	navRow.Children(func() {
+
+	documents := func() {
 		ui.Dynamic(func() {
 			k := tocKey.Get()
 			if !k.hasTOC {
 				return
 			}
 			activeDoc, _ := a.activePDFDocument()
-			tocAnchor := navRow
+			tocAnchor := navHost
 			if k.showTOC {
-				btnH, navBtnSz, _, _, _, _, _ := pdfNavSizing(touch, k.compact)
+				btnH, navBtnSz, _, _, _, _, _ := pdfNavSizing(touch, k.compact, k.tiny)
 				tocSizeAttr := s.Of(s.Height(btnH), s.Padding(0, 10, 0, 10), s.Gap(4))
 				if k.compactTOC {
 					tocSizeAttr = s.Of(s.Width(navBtnSz), s.Height(navBtnSz), touchHitSlop(touch, navBtnSz, navBtnSz))
@@ -980,7 +1157,7 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 				).Label("目录").Tooltip("目录").Selected(a.sigPDFTOC.Get).FocusRingColor(p.accent).
 					OnClick(func() { a.setPDFTOC(!a.pdfTOCOpen) })
 				tocBtn.Children(func() {
-					ui.Icon(icLayers).Style(s.Width(12.5), s.Height(12.5))
+					ui.Icon(icOutline).Style(s.Width(15), s.Height(15), s.NoShrink(true))
 					if !k.compactTOC {
 						ui.Text("目录").Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true))
 					}
@@ -1042,37 +1219,51 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 			dk := docsKey.Get()
 			docs := a.tree.book.Documents
 			if dk.showDoc && len(docs) > 1 {
-				btnH, _, _, _, _, _, _ := pdfNavSizing(touch, dk.compact)
+				btnH, _, _, _, _, _, _ := pdfNavSizing(touch, dk.compact, false)
 				title := "PDF"
 				for _, doc := range docs {
 					if doc.ID == a.pdf.document {
 						title = doc.Title
 					}
 				}
-				padX, maxDocW := float32(8), float32(160)
-				if dk.compact {
-					padX, maxDocW = 4, 60
+				padX, minDocW, maxDocW := float32(6), float32(46), float32(160)
+				if !dk.fullPDF {
+					minDocW = pdfNavDocMinW(dk.compact)
+					if dk.compact {
+						padX, maxDocW = 4, 60
+					}
 				}
-				minDocW := pdfNavDocMinW(dk.compact)
-				b := ui.ButtonBase().Style(s.Height(btnH), s.Padding(0, padX, 0, padX), s.Align(s.Center), s.Justify(s.Center), s.MinWidth(minDocW), s.Shrink(1)).Label("切换 PDF")
+				b := ui.ButtonBase().Style(
+					s.Height(btnH), s.Padding(0, padX), s.Gap(4), s.Radius(7), s.Align(s.Center), s.MinWidth(minDocW), s.Shrink(1),
+					s.Hover(s.Background(p.hover)), s.Pressed(s.Background(p.pressed)), pressPoseAttr(false),
+				).Label("切换 PDF").Tooltip(title).FocusRingColor(p.accent)
 				b.Children(func() {
-					ui.Text(title+" ▾").Style(s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(maxDocW), s.MinWidth(0), s.Shrink(1), s.FontSize(12), s.TextColor(p.secondary))
+					ui.Icon(icWorkspacePDF).Style(s.Width(15), s.Height(15), s.TextColor(p.secondary), s.NoShrink(true))
+					ui.Text(title).Style(s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1), s.MaxWidth(maxDocW), s.FontSize(12), s.TextColor(p.secondary))
+					ui.Icon(icChevronDown).Style(s.Width(11), s.Height(11), s.TextColor(p.quiet), s.NoShrink(true))
 				})
 				b.PopoverMenuButton(func(m *ui.Menu) {
+					m.ItemStyle(s.MinHeight(settingButtonHeight(touch)))
 					for _, doc := range docs {
-						doc := doc
-						m.Item(doc.Title).ID(doc.ID).Radio(doc.ID == a.pdf.document).OnClick(func() {
+						item := m.Item(doc.Title).ID(doc.ID).Icon(miPDF).Radio(doc.ID == a.pdf.document)
+						if doc.ID == a.pdf.document {
+							item.IconColor(p.accent)
+						}
+						item.OnClick(func() {
 							a.setPDFDocument(doc.ID)
 						})
 					}
 				})
-			} else if !dk.compact {
+			} else if !dk.stacked && !dk.compact {
 				ui.Box().Style(s.Grow(1), s.MinWidth(0))
 			}
 		})
+	}
+
+	pager := func(rs navRowStruct) {
+		_, navBtnSz, inputW, inputH, _, _, inputFont := pdfNavSizing(touch, rs.compact, rs.tiny)
 		ui.Dynamic(func() {
 			a.trackPDF()
-			_, navBtnSz, _, _, _, _, _ := pdfNavSizing(touch, compactMemo.Get())
 			designToolbarButton(p, icChevronLeft, "上一页", navBtnSz, false, a.pdf.page == 0, func() { a.setPDFPage(a.pdf.page - 1) }).
 				Tooltip(a.tooltipFuncWithShortcutID("上一页", scPrevPage)).
 				Style(touchHitSlop(touch, navBtnSz, navBtnSz))
@@ -1082,48 +1273,51 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 			a.pdf.jumpPageText = jump
 			ui.Current().Post(func() { a.syncPDFJump(jump) })
 		}
-		ui.TextInput(a.sigPDFJump).InputMethod(false).OnSubmit(func() {
-			raw := a.sigPDFJump.Get()
-			a.pdf.jumpPageText = raw
-			c := getCount()
-			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && c > 0 {
-				clamped := max(1, min(c, n))
-				a.setPDFPage(clamped - 1)
-			} else {
-				a.syncPDFJump(strconv.Itoa(a.pdf.page + 1))
-				a.pdfPageShakeRun++
-				a.notifyPDF()
-			}
-		}).Key("pdf-page-number").Style(
-			s.Radius(6), s.MinWidth(0), s.NoShrink(true),
-			s.Dynamic(func() s.Attr {
-				_, _, inputW, inputH, _, _, inputFont := pdfNavSizing(touch, compactMemo.Get())
-				inPad := float32(6)
-				if compactMemo.Get() {
-					inPad = 4
+		inPad := float32(6)
+		if rs.compact || rs.tiny {
+			inPad = 4
+		}
+		pageNumber := func() {
+			ui.TextInput(a.sigPDFJump).InputMethod(false).OnSubmit(func() {
+				raw := a.sigPDFJump.Get()
+				a.pdf.jumpPageText = raw
+				c := getCount()
+				if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && c > 0 {
+					clamped := max(1, min(c, n))
+					a.setPDFPage(clamped - 1)
+				} else {
+					a.syncPDFJump(strconv.Itoa(a.pdf.page + 1))
+					a.pdfPageShakeRun++
+					a.notifyPDF()
 				}
-				return s.Of(s.Width(inputW), s.Height(inputH), s.Padding(0, inPad, 0, inPad), s.FontSize(inputFont))
-			}),
-			errorShakeAttr(func() uint64 { a.trackPDF(); return a.pdfPageShakeRun }),
-		).Label("页码")
-		ui.Text(func() string {
-			return fmt.Sprintf("/ %d", getCount())
-		}).Style(
-			s.SingleLine(true), s.TextColor(p.quiet), s.NoShrink(true),
-			s.Dynamic(func() s.Attr {
-				_, _, _, _, _, _, inputFont := pdfNavSizing(touch, compactMemo.Get())
-				return s.FontSize(inputFont)
-			}),
-		).ContentTransition(ctNumeric(false))
+			}).Key("pdf-page-number").Style(
+				s.Width(inputW), s.MinWidth(36), s.MinHeight(0), s.NoShrink(true), s.Height(inputH), s.Padding(0, inPad), s.Radius(6), s.FontSize(inputFont),
+				errorShakeAttr(func() uint64 { a.trackPDF(); return a.pdfPageShakeRun }),
+			).Label("页码")
+			ui.Text(func() string {
+				return fmt.Sprintf("/ %d", getCount())
+			}).Style(s.SingleLine(true), s.FontSize(inputFont), s.TextColor(p.quiet), s.NoShrink(true)).
+				ContentTransition(ctNumeric(false))
+		}
+		if rs.tiny {
+			ui.Column().Style(s.Align(s.Center), s.NoShrink(true)).Children(pageNumber)
+		} else {
+			pageNumber()
+		}
 		ui.Dynamic(func() {
 			k := rightKey.Get()
-			btnH, navBtnSz, _, _, _, _, _ := pdfNavSizing(touch, k.layout.compact)
 			designToolbarButton(p, icChevronRight, "下一页", navBtnSz, false, k.count == 0 || k.page+1 >= k.count, func() { a.setPDFPage(a.pdf.page + 1) }).
 				Tooltip(a.tooltipFuncWithShortcutID("下一页", scNextPage)).
 				Style(touchHitSlop(touch, navBtnSz, navBtnSz))
-			ui.Box().Style(s.Grow(1), s.MinWidth(0))
+		})
+	}
+
+	tools := func() {
+		ui.Dynamic(func() {
+			k := rightKey.Get()
+			btnH, navBtnSz, _, _, _, _, _ := pdfNavSizing(touch, k.layout.compact, k.layout.tiny)
 			if k.layout.showThumbs {
-				designToolbarButton(p, icSidebar, "缩略图", navBtnSz, k.thumbsOpen, k.count == 0, a.togglePDFThumbs).
+				designToolbarButton(p, icThumbnails, "缩略图", navBtnSz, k.thumbsOpen, k.count == 0, a.togglePDFThumbs).
 					Style(touchHitSlop(touch, navBtnSz, navBtnSz))
 			}
 			if k.layout.showSearch {
@@ -1135,9 +1329,12 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 				if k.pdfNight {
 					nightLabel = "反色"
 				}
-				pillButton(p, nightLabel, nil, k.pdfNight, false, a.togglePDFNight).Style(s.Height(btnH)).Tooltip("切换深色模式下 PDF 反色显示")
+				pillButton(p, nightLabel, icContrast, k.pdfNight, false, a.togglePDFNight).Style(s.Height(btnH)).Tooltip("切换深色模式下 PDF 反色显示")
 			}
 			if k.layout.showZoom {
+				if k.layout.stacked {
+					ui.Box().Style(s.Grow(1), s.MinWidth(0))
+				}
 				a.zoomControlWithLabels(p, func() float32 {
 					a.trackPDF()
 					return max(1, a.pdf.zoom)
@@ -1197,22 +1394,22 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 							m.Separator()
 						}
 						docs := a.tree.book.Documents
-						if len(docs) <= 6 {
+						addDocItems := func(target *ui.Menu) {
 							for _, doc := range docs {
 								doc := doc
-								m.Item(doc.Title).ID("pdf-overflow-doc-" + doc.ID).Radio(doc.ID == a.pdf.document).OnClick(func() {
+								item := target.Item(doc.Title).ID("pdf-overflow-doc-" + doc.ID).Icon(miPDF).Radio(doc.ID == a.pdf.document)
+								if doc.ID == a.pdf.document {
+									item.IconColor(p.accent)
+								}
+								item.OnClick(func() {
 									a.setPDFDocument(doc.ID)
 								})
 							}
+						}
+						if len(docs) <= 6 {
+							addDocItems(m)
 						} else {
-							m.Submenu("切换 PDF", func(sm *ui.Menu) {
-								for _, doc := range docs {
-									doc := doc
-									sm.Item(doc.Title).ID("pdf-overflow-doc-" + doc.ID).Radio(doc.ID == a.pdf.document).OnClick(func() {
-										a.setPDFDocument(doc.ID)
-									})
-								}
-							})
+							m.Submenu("切换 PDF", addDocItems)
 						}
 					}
 				}, ui.PopoverMenuButtonOptions{
@@ -1221,8 +1418,39 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 				})
 			}
 		})
+	}
+
+	navHost.Children(func() {
+		ui.DynamicOn(rowStructMemo.Get, func(rs navRowStruct) {
+			_, _, _, _, padX, gap, _ := pdfNavSizing(touch, rs.compact, rs.tiny)
+			row := s.Of(s.Height(rs.rowH), s.Padding(0, padX), s.Gap(gap), s.Align(s.Center), s.NoShrink(true), s.Width(s.Fill), s.Background(p.surface))
+			rule := s.Of(s.BorderColor(p.rule), s.BorderWidth(0, 0, 1, 0))
+			first := ui.Row().Style(row)
+			first.Children(func() {
+				documents()
+				if rs.stacked {
+					ui.Box().Style(s.Grow(1), s.MinWidth(0))
+				}
+				if !rs.stacked || rs.zoomRowTwo {
+					pager(rs)
+				}
+				if !rs.stacked {
+					ui.Box().Style(s.Grow(1), s.MinWidth(0))
+					tools()
+				} else if !rs.zoomRowTwo {
+					tools()
+				}
+			})
+			if !rs.stacked {
+				first.Style(rule)
+			} else if rs.zoomRowTwo {
+				ui.Row().Style(row, rule).Children(tools)
+			} else {
+				ui.Row().Style(row, rule, s.Justify(s.Center)).Children(func() { pager(rs) })
+			}
+		})
 	})
-	return navRow
+	return navHost
 }
 
 func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
@@ -1231,6 +1459,7 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 		return pdfSearchWrapped(widthFn(), touch)
 	})
 	type searchRowKey struct {
+		wrapped   bool
 		busy      bool
 		canStart  bool
 		hitCount  int
@@ -1239,11 +1468,10 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 	}
 	rowKey := ui.NewMemo(func() searchRowKey {
 		a.trackPDF()
-		q := a.sigPDFSearch.Get()
-		a.pdf.searchQuery = q
 		return searchRowKey{
+			wrapped:   wrappedMemo.Get(),
 			busy:      a.pdf.searchBusy,
-			canStart:  strings.TrimSpace(q) != "",
+			canStart:  strings.TrimSpace(a.sigPDFSearch.Get()) != "",
 			hitCount:  len(a.pdf.searchHits),
 			hitIdx:    a.pdf.searchIndex,
 			truncated: a.pdf.searchTruncated,
@@ -1289,41 +1517,22 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 	isActiveHit := ui.NewSelector(activeHitMemo)
 
 	navBtnSz := float32(24)
-	actionH := float32(26)
+	row1H := float32(42)
 	inputH := float32(28)
 	if touch {
-		navBtnSz, actionH, inputH = 28, 28, 30
+		row1H, inputH = 46, 30
 	}
-
-	renderSearchActions := func(compact bool) {
-		k := rowKey.Get()
-		searchLabel := "搜索"
-		if k.busy {
-			searchLabel = "搜索中…"
-			ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+	steps := func(k searchRowKey) {
+		count := fmt.Sprintf("%d/%d", k.hitIdx+1, k.hitCount)
+		if k.truncated {
+			count += "+"
 		}
-		searchBtn := pillButton(p, searchLabel, nil, false, k.busy || !k.canStart, a.startPDFSearch).Style(s.Height(actionH))
-		if compact {
-			searchBtn.Style(s.Padding(0, 8, 0, 8))
-		}
-		if compact {
-			ui.Box().Style(s.Grow(1), s.MinWidth(0))
-		}
-		if k.hitCount > 0 {
-			if k.truncated {
-				ui.Textf("%d/%d+", k.hitIdx+1, k.hitCount).
-					Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
-					ContentTransition(ctNumeric(false))
-			} else {
-				ui.Textf("%d/%d", k.hitIdx+1, k.hitCount).
-					Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
-					ContentTransition(ctNumeric(false))
-			}
-			designToolbarButton(p, icChevronLeft, "上一处", navBtnSz, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex - 1) }).
-				Style(touchHitSlop(touch, navBtnSz, navBtnSz))
-			designToolbarButton(p, icChevronRight, "下一处", navBtnSz, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex + 1) }).
-				Style(touchHitSlop(touch, navBtnSz, navBtnSz))
-		}
+		ui.Text(count).Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
+			ContentTransition(ctNumeric(false))
+		designToolbarButton(p, icChevronLeft, "上一处", navBtnSz, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex - 1) }).
+			Style(touchHitSlop(touch, navBtnSz, navBtnSz))
+		designToolbarButton(p, icChevronRight, "下一处", navBtnSz, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex + 1) }).
+			Style(touchHitSlop(touch, navBtnSz, navBtnSz))
 	}
 
 	ui.Column().Key("pdf-search-panel").Style(
@@ -1331,45 +1540,45 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 		s.Background(p.surface), s.BorderColor(p.rule), s.BorderWidth(0, 0, 1, 0),
 		trPanelSlideV,
 	).Children(func() {
-		ui.Dynamic(func() {
-			if wrappedMemo.Get() {
-				row1H, row2H := float32(38), float32(36)
-				if touch {
-					row1H, row2H = 42, 40
+		ui.Row().Style(s.Height(row1H), s.Padding(0, 6), s.Gap(4), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			ui.TextInput(a.sigPDFSearch).
+				Placeholder("搜索 PDF 全文关键词…").
+				OnSubmit(func() { a.startPDFSearch() }).
+				Key("pdf-search-input").
+				Style(s.Grow(1), s.MinWidth(48), s.Height(inputH), s.Padding(0, 8), s.Radius(7), s.FontSize(12.5), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink)).
+				Label("搜索 PDF 全文")
+			ui.DynamicOn(rowKey.Get, func(k searchRowKey) {
+				if k.wrapped {
+					return
 				}
-				ui.Row().Style(s.Height(row1H), s.Padding(4, 6, 2, 6), s.Gap(4), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
-					ui.TextInput(a.sigPDFSearch).
-						Placeholder("搜索全文…").
-						OnSubmit(func() { a.startPDFSearch() }).
-						Key("pdf-search-input").
-						Style(s.Grow(1), s.MinWidth(0), s.Height(inputH), s.Padding(0, 6, 0, 6), s.Radius(7), s.FontSize(12), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink)).
-						Label("搜索 PDF 全文")
-					designToolbarButton(p, icClose, "关闭全文搜索", navBtnSz, false, false, a.togglePDFSearch).
-						Style(touchHitSlop(touch, navBtnSz, navBtnSz))
-				})
-				ui.Row().Style(s.Height(row2H), s.Padding(2, 6, 4, 6), s.Gap(4), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
-					ui.Dynamic(func() {
-						renderSearchActions(true)
-					})
-				})
+				if k.busy {
+					ui.Spinner().Label("搜索中…").Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+					ui.Text("搜索中…").Style(s.FontSize(12), s.TextColor(p.quiet))
+				} else {
+					pillButton(p, "搜索", icPDFSearch, false, !k.canStart, a.startPDFSearch).Style(s.Height(26))
+				}
+				if k.hitCount > 0 {
+					steps(k)
+				}
+			})
+			designToolbarButton(p, icClose, "关闭全文搜索", navBtnSz, false, false, a.togglePDFSearch).
+				Style(touchHitSlop(touch, navBtnSz, navBtnSz))
+		})
+		ui.DynamicOn(rowKey.Get, func(k searchRowKey) {
+			if !k.wrapped {
 				return
 			}
-			rowH := float32(42)
-			if touch {
-				rowH = 46
-			}
-			ui.Row().Style(s.Height(rowH), s.Padding(0, 10, 0, 10), s.Gap(6), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
-				ui.TextInput(a.sigPDFSearch).
-					Placeholder("搜索 PDF 全文关键词…").
-					OnSubmit(func() { a.startPDFSearch() }).
-					Key("pdf-search-input").
-					Style(s.Grow(1), s.MinWidth(80), s.Height(inputH), s.Padding(0, 8, 0, 8), s.Radius(7), s.FontSize(12.5), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink)).
-					Label("搜索 PDF 全文")
-				ui.Dynamic(func() {
-					renderSearchActions(false)
-				})
-				designToolbarButton(p, icClose, "关闭全文搜索", navBtnSz, false, false, a.togglePDFSearch).
-					Style(touchHitSlop(touch, navBtnSz, navBtnSz))
+			ui.Row().Style(s.Width(s.Fill), s.Height(pdfSearchStepHeight), s.Padding(0, 6), s.Gap(4), s.Align(s.Center)).Children(func() {
+				if k.busy {
+					ui.Spinner().Label("搜索中…").Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+				} else {
+					designToolbarButton(p, icPDFSearch, "搜索", navBtnSz, false, !k.canStart, a.startPDFSearch).
+						Style(touchHitSlop(touch, navBtnSz, navBtnSz))
+				}
+				ui.Box().Style(s.Grow(1), s.MinWidth(0))
+				if k.hitCount > 0 {
+					steps(k)
+				}
 			})
 		})
 		ui.Dynamic(func() {
@@ -1633,7 +1842,12 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 		bottomPad = 92
 	}
 
-	ui.Box().Key("pdf-sheet-host").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Overflow(s.Clip)).Children(func() {
+	// The page's scroll padding belongs inside the viewport. It must not push
+	// the floating pen controls below the pane when navigation takes two rows.
+	ui.Box().Key("pdf-sheet-host").Style(
+		s.Grow(1), s.MinHeight(0), s.MaxHeight(func() s.Length { return s.Px(heightFn()) }),
+		s.Width(s.Fill), s.Overflow(s.Clip),
+	).Children(func() {
 		sv := ui.ScrollView().Style(
 			s.Overflow(s.ScrollBoth), s.Width(s.Fill), s.Height(s.Fill),
 			s.Dynamic(func() s.Attr {
