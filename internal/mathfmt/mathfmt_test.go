@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tetratelabs/wazero/api"
 )
 
 func TestParseCurrencyAndInlineMath(t *testing.T) {
@@ -639,5 +641,26 @@ func TestSessionWorkerCoalescingAndClose(t *testing.T) {
 	case <-w3.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for SessionWorker shutdown after Close")
+	}
+}
+
+func TestFigraThemeAndCallFigraJSONErrors(t *testing.T) {
+	if got := figraTheme(false); got != "light" {
+		t.Fatalf("figraTheme(false) = %q, want %q", got, "light")
+	}
+	if got := figraTheme(true); got != "dark" {
+		t.Fatalf("figraTheme(true) = %q, want %q", got, "dark")
+	}
+
+	if _, err := callFigraJSON[FigraRender](func(e *wasmEngine) api.Function { return e.dslFn }, make(chan int)); err == nil || !strings.HasPrefix(err.Error(), "figra_abi encode: ") {
+		t.Fatalf("encode error = %v, want prefix %q", err, "figra_abi encode: ")
+	}
+
+	if _, err := callFigraJSON[FigraRender](func(*wasmEngine) api.Function { return nil }, figraDSLRequest{}); err == nil || !strings.HasPrefix(err.Error(), "figra_abi runtime: ") {
+		t.Fatalf("runtime error = %v, want prefix %q", err, "figra_abi runtime: ")
+	}
+
+	if _, err := callFigraJSON[int](func(e *wasmEngine) api.Function { return e.dslFn }, figraDSLRequest{DSL: "size 400 300", Theme: figraTheme(false)}); err == nil || !strings.HasPrefix(err.Error(), "figra_abi decode: ") {
+		t.Fatalf("decode error = %v, want prefix %q", err, "figra_abi decode: ")
 	}
 }
