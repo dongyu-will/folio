@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -1046,7 +1047,7 @@ func TestDirectRGBACompositingOverBaseClip(t *testing.T) {
 		{name: "shared-memoized-rgba", counts: map[inkCacheKey]int{key: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := newMediaImport("", nil)
+			m := newMediaImport(context.Background(), "", nil)
 			m.sources["clip"] = &sourceBlob{data: baseBuf.Bytes()}
 			m.sources["draw"] = &sourceBlob{data: pk}
 			m.inkCounts = tc.counts
@@ -1267,7 +1268,7 @@ func TestReadMediaFilteredTwoPhaseAndWithoutRowID(t *testing.T) {
 			store := NewStore(filepath.Join(tmp, "store"))
 			sink := store.newMediaSink()
 			defer sink.cleanup()
-			media := newMediaImport("", sink)
+			media := newMediaImport(context.Background(), "", sink)
 			if err := readMediaFiltered(context.Background(), db, media, plan); err != nil {
 				t.Fatal(err)
 			}
@@ -1298,7 +1299,7 @@ func TestSourceRefCountingAndDynamicTimeout(t *testing.T) {
 		t.Fatalf("expected capped 15m timeout, got %v", got)
 	}
 
-	media := newMediaImport("", nil)
+	media := newMediaImport(context.Background(), "", nil)
 	media.sources["shared-img"] = &sourceBlob{data: makePNG(t, 8, 8, 3)}
 	media.sources["unique-img"] = &sourceBlob{data: makePNG(t, 8, 8, 4)}
 	notes := []rawSourceNote{
@@ -1572,6 +1573,7 @@ func TestImportReusesPersistentInkDaemonWorkers(t *testing.T) {
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--daemon" ]; then
   echo "$$" >> '%s'
+  printf 'READY\n'
   size=$(wc -c < '%s' | tr -d ' ')
   while IFS=' ' read -r w h px len; do
     if [ -n "$len" ] && [ "$len" -gt 0 ]; then
@@ -1666,6 +1668,7 @@ func TestImportInkDaemonCrashTimeoutAndErrRecovery(t *testing.T) {
 		script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--daemon" ]; then
   echo "$$" >> '%s'
+  printf 'READY\n'
   size=$(wc -c < '%s' | tr -d ' ')
   while IFS=' ' read -r w h px len; do
     if [ -n "$len" ] && [ "$len" -gt 0 ]; then
@@ -1756,6 +1759,7 @@ exit 1
 		script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--daemon" ]; then
   echo "$$" >> '%s'
+  printf 'READY\n'
   size=$(wc -c < '%s' | tr -d ' ')
   while IFS=' ' read -r w h px len; do
     if [ -n "$len" ] && [ "$len" -gt 0 ]; then
@@ -1827,6 +1831,7 @@ exit 1
 		script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--daemon" ]; then
   echo "$$" >> '%s'
+  printf 'READY\n'
   size=$(wc -c < '%s' | tr -d ' ')
   while IFS=' ' read -r w h px len; do
     if [ -n "$len" ] && [ "$len" -gt 0 ]; then
@@ -1869,6 +1874,163 @@ exit 1
 			t.Fatalf("expected single warm worker reused across ERR 0, got %d spawns (%v)", len(spawns), spawns)
 		}
 		assertNoPIDsAlive(t, spawns)
+	})
+
+	t.Run("first_drawing_crash_after_ready_keeps_daemon_mode", func(t *testing.T) {
+		tmp := t.TempDir()
+		const drawingCount = 6
+		drawings := make([][]byte, drawingCount)
+		for i := range drawingCount {
+			extra := 0
+			if i == 0 {
+				extra = 16 // distinct payload length so the very first drawing crashes the worker
+			}
+			drawings[i] = buildUniqueSyntheticPKDrawing(t, i, extra)
+		}
+		firstLen := len(drawings[0])
+		dbPath := filepath.Join(tmp, "first-crash.marginnotes")
+		buildMultiDrawingMarginNotes(t, dbPath, drawings)
+
+		mockPNG := makePNG(t, 26, 18, 83)
+		pngPath := filepath.Join(tmp, "daemon-out.png")
+		if err := os.WriteFile(pngPath, mockPNG, 0600); err != nil {
+			t.Fatal(err)
+		}
+		spawnLog := filepath.Join(tmp, "spawns.log")
+		scriptPath := filepath.Join(tmp, "mock-ink-first-crash.sh")
+		script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--daemon" ]; then
+  echo "$$" >> '%s'
+  printf 'READY\n'
+  size=$(wc -c < '%s' | tr -d ' ')
+  while IFS=' ' read -r w h px len; do
+    if [ -n "$len" ] && [ "$len" -gt 0 ]; then
+      dd bs=1 count="$len" of=/dev/null 2>/dev/null
+    fi
+    if [ "$len" = "%d" ]; then
+      exit 1
+    fi
+    printf 'OK %%s\n' "$size"
+    cat '%s'
+  done
+  exit 0
+fi
+echo "oneshot:$$" >> '%s'
+cat '%s'
+`, spawnLog, pngPath, firstLen, pngPath, spawnLog, pngPath)
+		if err := os.WriteFile(scriptPath, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		store := NewStore(filepath.Join(tmp, "store"))
+		store.SetInkRenderer(scriptPath)
+		res, err := store.Import(dbPath)
+		if err != nil {
+			t.Fatalf("import failed: %v", err)
+		}
+		notes := res.Library.Books[0].Notes
+		if len(notes) != drawingCount {
+			t.Fatalf("expected %d notes, got %d", drawingCount, len(notes))
+		}
+		for i, n := range notes {
+			got, err := os.ReadFile(store.MediaPath(n.Clip))
+			if err != nil {
+				t.Fatalf("read clip for %s: %v", n.ID, err)
+			}
+			if i == 0 {
+				if bytes.Equal(got, mockPNG) {
+					t.Fatalf("crashed first drawing unexpectedly returned mock daemon PNG")
+				}
+				if _, _, ok := imageConfig(got); !ok {
+					t.Fatalf("crashed first drawing Go fallback produced invalid image")
+				}
+			} else if !bytes.Equal(got, mockPNG) {
+				t.Fatalf("healthy drawing #%d did not use daemon renderer", i)
+			}
+		}
+
+		spawnRaw, err := os.ReadFile(spawnLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spawns := strings.Split(strings.TrimSpace(string(spawnRaw)), "\n")
+		for _, s := range spawns {
+			if strings.HasPrefix(s, "oneshot:") {
+				t.Fatalf("first drawing crash after READY falsely downgraded pool to one-shot: %v", spawns)
+			}
+		}
+		assertNoPIDsAlive(t, spawns)
+	})
+
+	t.Run("context_cancellation_aborts_in_flight_daemon_render", func(t *testing.T) {
+		tmp := t.TempDir()
+		drawings := [][]byte{
+			buildUniqueSyntheticPKDrawing(t, 0, 0),
+			buildUniqueSyntheticPKDrawing(t, 1, 0),
+		}
+		dbPath := filepath.Join(tmp, "cancel.marginnotes")
+		buildMultiDrawingMarginNotes(t, dbPath, drawings)
+
+		spawnLog := filepath.Join(tmp, "spawns.log")
+		startedFile := filepath.Join(tmp, "started")
+		scriptPath := filepath.Join(tmp, "mock-ink-slow.sh")
+		script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--daemon" ]; then
+  echo "$$" >> '%s'
+  printf 'READY\n'
+  while IFS=' ' read -r w h px len; do
+    if [ -n "$len" ] && [ "$len" -gt 0 ]; then
+      dd bs=1 count="$len" of=/dev/null 2>/dev/null
+    fi
+    touch '%s'
+    sleep 10
+  done
+  exit 0
+fi
+exit 1
+`, spawnLog, startedFile)
+		if err := os.WriteFile(scriptPath, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		go func() {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(startedFile); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+
+		store := NewStore(filepath.Join(tmp, "store"))
+		store.SetInkRenderer(scriptPath)
+		start := time.Now()
+		_, err := store.ImportWithOptions(dbPath, ImportOptions{Ctx: ctx})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("import did not abort promptly on ctx cancel: elapsed=%v", elapsed)
+		}
+		if spawnRaw, err := os.ReadFile(spawnLog); err == nil {
+			spawns := strings.Split(strings.TrimSpace(string(spawnRaw)), "\n")
+			assertNoPIDsAlive(t, spawns)
+		}
+	})
+
+	t.Run("ink_pool_is_lazily_initialized", func(t *testing.T) {
+		m := newMediaImport(context.Background(), "/nonexistent/mgnote-ink", nil)
+		if m.inkPool != nil {
+			t.Fatal("expected inkPool to be nil until first external ink render")
+		}
+		m.releaseTransient()
 	})
 }
 
@@ -1965,6 +2127,7 @@ func BenchmarkImportInkDaemonVsOneShot(b *testing.B) {
 	daemonScript := filepath.Join(tmp, "bench-daemon.sh")
 	daemonSrc := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--daemon" ]; then
+  printf 'READY\n'
   size=$(wc -c < '%s' | tr -d ' ')
   while IFS=' ' read -r w h px len; do
     if [ -n "$len" ] && [ "$len" -gt 0 ]; then

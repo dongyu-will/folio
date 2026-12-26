@@ -94,24 +94,38 @@ func (s *inkWorkerSlot) close() {
 	}
 }
 
-func (s *inkWorkerSlot) startLocked(renderer string) error {
+type inkStartResult struct {
+	legacyPNG   []byte
+	unsupported bool
+	err         error
+}
+
+func (s *inkWorkerSlot) ensureStarted(ctx context.Context, renderer string, allowOneShotProbe bool) inkStartResult {
+	if err := ctx.Err(); err != nil {
+		return inkStartResult{err: err}
+	}
+
+	s.mu.Lock()
 	if s.cmd != nil {
 		select {
 		case <-s.done:
 			s.killLocked()
 		default:
-			return nil
+			s.mu.Unlock()
+			return inkStartResult{}
 		}
 	}
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
-		return err
+		s.mu.Unlock()
+		return inkStartResult{err: err}
 	}
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdinR.Close()
 		_ = stdinW.Close()
-		return err
+		s.mu.Unlock()
+		return inkStartResult{err: err}
 	}
 	cmd := exec.Command(renderer, "--daemon")
 	cmd.Stdin = stdinR
@@ -122,7 +136,8 @@ func (s *inkWorkerSlot) startLocked(renderer string) error {
 	if startErr != nil {
 		_ = stdinW.Close()
 		_ = stdoutR.Close()
-		return startErr
+		s.mu.Unlock()
+		return inkStartResult{unsupported: allowOneShotProbe, err: startErr}
 	}
 	done := make(chan struct{})
 	go func() {
@@ -134,26 +149,79 @@ func (s *inkWorkerSlot) startLocked(renderer string) error {
 	s.stdout = stdoutR
 	s.reader = bufio.NewReader(stdoutR)
 	s.done = done
-	return nil
+	reader := s.reader
+
+	ch := make(chan inkStartResult, 1)
+	go func() {
+		line, readErr := reader.ReadBytes('\n')
+		if readErr != nil {
+			ch <- inkStartResult{unsupported: allowOneShotProbe, err: readErr}
+			return
+		}
+		if strings.TrimSpace(string(line)) == "READY" {
+			ch <- inkStartResult{}
+			return
+		}
+		// Legacy one-shot scripts (such as test mocks) may ignore --daemon and
+		// immediately emit raw PNG bytes to stdout before exiting.
+		if allowOneShotProbe && bytes.HasPrefix(line, pngSignatureLine) {
+			rest, _ := io.ReadAll(io.LimitReader(reader, maxInkResponseBytes))
+			combined := make([]byte, 0, len(line)+len(rest))
+			combined = append(combined, line...)
+			combined = append(combined, rest...)
+			if _, _, ok := imageConfig(combined); ok {
+				ch <- inkStartResult{legacyPNG: combined, unsupported: true}
+				return
+			}
+			ch <- inkStartResult{unsupported: true, err: errors.New("invalid legacy ink PNG output")}
+			return
+		}
+		ch <- inkStartResult{
+			unsupported: allowOneShotProbe,
+			err:         fmt.Errorf("unexpected ink daemon handshake: %q", strings.TrimSpace(string(line))),
+		}
+	}()
+
+	select {
+	case res := <-ch:
+		if res.unsupported || res.err != nil {
+			done := s.killLocked()
+			s.mu.Unlock()
+			if done != nil {
+				<-done
+			}
+			return res
+		}
+		s.mu.Unlock()
+		return res
+	case <-ctx.Done():
+		done := s.killLocked()
+		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return inkStartResult{err: ctx.Err()}
+	}
 }
 
 type inkExchangeResult struct {
-	png         []byte
-	rejected    bool
-	legacyPNG   []byte
-	unsupported bool
-	err         error
+	png      []byte
+	rejected bool
+	err      error
 }
 
-func (s *inkWorkerSlot) exchange(ctx context.Context, renderer string, data []byte, width, height, pixels int, allowOneShotProbe bool) inkExchangeResult {
+func (s *inkWorkerSlot) exchange(ctx context.Context, renderer string, data []byte, width, height, pixels int) inkExchangeResult {
 	if err := ctx.Err(); err != nil {
 		return inkExchangeResult{err: err}
 	}
+	if startRes := s.ensureStarted(ctx, renderer, false); startRes.err != nil {
+		return inkExchangeResult{err: startRes.err}
+	}
 
 	s.mu.Lock()
-	if err := s.startLocked(renderer); err != nil {
+	if s.cmd == nil || s.stdin == nil || s.reader == nil {
 		s.mu.Unlock()
-		return inkExchangeResult{unsupported: allowOneShotProbe, err: err}
+		return inkExchangeResult{err: errors.New("ink daemon worker not running")}
 	}
 	stdin := s.stdin
 	reader := s.reader
@@ -168,31 +236,16 @@ func (s *inkWorkerSlot) exchange(ctx context.Context, renderer string, data []by
 		line, readErr := reader.ReadBytes('\n')
 		if readErr != nil {
 			if writeErr != nil && len(line) == 0 {
-				ch <- inkExchangeResult{unsupported: allowOneShotProbe, err: writeErr}
+				ch <- inkExchangeResult{err: writeErr}
 				return
 			}
-			ch <- inkExchangeResult{unsupported: allowOneShotProbe, err: readErr}
-			return
-		}
-		// Legacy one-shot scripts (such as test mocks) may ignore --daemon and
-		// immediately emit raw PNG bytes to stdout before exiting.
-		if allowOneShotProbe && bytes.HasPrefix(line, pngSignatureLine) {
-			rest, _ := io.ReadAll(io.LimitReader(reader, maxInkResponseBytes))
-			combined := make([]byte, 0, len(line)+len(rest))
-			combined = append(combined, line...)
-			combined = append(combined, rest...)
-			if _, _, ok := imageConfig(combined); ok {
-				ch <- inkExchangeResult{legacyPNG: combined, unsupported: true}
-				return
-			}
-			ch <- inkExchangeResult{unsupported: true, err: errors.New("invalid legacy ink PNG output")}
+			ch <- inkExchangeResult{err: readErr}
 			return
 		}
 		status, n, ok := parseInkDaemonHeader(line)
 		if !ok {
 			ch <- inkExchangeResult{
-				unsupported: allowOneShotProbe,
-				err:         fmt.Errorf("invalid ink daemon response header: %q", strings.TrimSpace(string(line))),
+				err: fmt.Errorf("invalid ink daemon response header: %q", strings.TrimSpace(string(line))),
 			}
 			return
 		}
@@ -224,7 +277,7 @@ func (s *inkWorkerSlot) exchange(ctx context.Context, renderer string, data []by
 
 	select {
 	case res := <-ch:
-		if res.unsupported || res.err != nil {
+		if res.err != nil {
 			done := s.killLocked()
 			s.mu.Unlock()
 			if done != nil {
@@ -340,29 +393,39 @@ func (p *inkWorkerPool) render(ctx context.Context, data []byte, width, height, 
 				p.probeMu.Unlock()
 				return nil, err
 			}
-			res := slot.exchange(ctx, p.renderer, data, width, height, pixels, true)
-			p.release(slot)
-			if res.unsupported {
+			startRes := slot.ensureStarted(ctx, p.renderer, true)
+			if startRes.unsupported {
+				p.release(slot)
 				p.mode.Store(int32(inkModeOneShot))
 				p.probeMu.Unlock()
-				if len(res.legacyPNG) > 0 {
-					return res.legacyPNG, nil
+				if len(startRes.legacyPNG) > 0 {
+					return startRes.legacyPNG, nil
 				}
 				if ctx.Err() == nil {
 					return renderInkOneShot(ctx, p.renderer, data, width, height, pixels)
 				}
 				return nil, ctx.Err()
 			}
-			if res.err == nil {
-				p.mode.Store(int32(inkModeDaemon))
+			if startRes.err != nil {
+				p.release(slot)
 				p.probeMu.Unlock()
-				if res.rejected {
-					return nil, errInkRenderRejected
-				}
-				return res.png, nil
+				return nil, startRes.err
 			}
+			// Handshake READY\n succeeded: lock in daemon mode immediately so
+			// a crash on the very first drawing only recycles this worker and
+			// falls back to Go for that entry instead of downgrading to one-shot.
+			p.mode.Store(int32(inkModeDaemon))
 			p.probeMu.Unlock()
-			return nil, res.err
+
+			res := slot.exchange(ctx, p.renderer, data, width, height, pixels)
+			p.release(slot)
+			if res.err != nil {
+				return nil, res.err
+			}
+			if res.rejected {
+				return nil, errInkRenderRejected
+			}
+			return res.png, nil
 		}
 		p.probeMu.Unlock()
 	}
@@ -373,7 +436,7 @@ func (p *inkWorkerPool) render(ctx context.Context, data []byte, width, height, 
 	}
 	defer p.release(slot)
 
-	res := slot.exchange(ctx, p.renderer, data, width, height, pixels, false)
+	res := slot.exchange(ctx, p.renderer, data, width, height, pixels)
 	if res.err != nil {
 		return nil, res.err
 	}

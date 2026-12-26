@@ -2,6 +2,23 @@ import AppKit
 import Foundation
 import PencilKit
 
+private func encodePNG(image: NSImage, expectedWidth: Int, expectedHeight: Int) -> Data? {
+    var proposedRect = CGRect(x: 0, y: 0, width: expectedWidth, height: expectedHeight)
+    if let cg = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil),
+       cg.width == expectedWidth,
+       cg.height == expectedHeight {
+        let bitmap = NSBitmapImageRep(cgImage: cg)
+        if let png = bitmap.representation(using: .png, properties: [:]) {
+            return png
+        }
+    }
+    guard let tiff = image.tiffRepresentation,
+          let bitmap = NSBitmapImageRep(data: tiff) else {
+        return nil
+    }
+    return bitmap.representation(using: .png, properties: [:])
+}
+
 private func renderDrawing(data: Data, width: Double, height: Double, target: Double) -> Data? {
     guard let drawing = try? PKDrawing(data: data) else {
         return nil
@@ -15,12 +32,13 @@ private func renderDrawing(data: Data, width: Double, height: Double, target: Do
           rect.width * rect.height * scale * scale <= 28_000_000 else {
         return nil
     }
-    let image = drawing.image(from: rect, scale: scale)
-    guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    let expectedWidth = Int((rect.width * scale).rounded())
+    let expectedHeight = Int((rect.height * scale).rounded())
+    guard expectedWidth > 0, expectedHeight > 0 else {
         return nil
     }
-    let bitmap = NSBitmapImageRep(cgImage: cg)
-    return bitmap.representation(using: .png, properties: [:])
+    let image = drawing.image(from: rect, scale: scale)
+    return encodePNG(image: image, expectedWidth: expectedWidth, expectedHeight: expectedHeight)
 }
 
 private func readHeaderLine() -> String? {
@@ -101,6 +119,10 @@ private func runOneShot(args: [String]) throws {
 }
 
 private func runDaemon() {
+    let ready = Data("READY\n".utf8)
+    guard writeAll(ready), fflush(stdout) == 0 else {
+        exit(1)
+    }
     while let line = readHeaderLine() {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {

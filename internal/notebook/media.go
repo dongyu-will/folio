@@ -216,9 +216,11 @@ type sourceBlob struct {
 }
 
 type mediaImport struct {
+	ctx       context.Context
 	sources   map[string]*sourceBlob
 	savedKeys map[string]string
 	ink       string
+	inkPoolMu sync.Mutex
 	inkPool   *inkWorkerPool
 	sink      mediaSink
 
@@ -237,25 +239,45 @@ type mediaImport struct {
 
 const largeCanvasPixels = 2_000_000
 
-func newMediaImport(ink string, sink mediaSink) *mediaImport {
+func newMediaImport(ctx context.Context, ink string, sink mediaSink) *mediaImport {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	largeCap := 2
 	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		largeCap = 1
 	}
 	m := &mediaImport{
+		ctx:            ctx,
 		sources:        make(map[string]*sourceBlob),
 		savedKeys:      make(map[string]string),
 		ink:            ink,
 		sink:           sink,
 		largeCanvasSem: make(chan struct{}, largeCap),
 	}
-	if ink != "" {
-		m.inkPool = newInkWorkerPool(ink, importRenderWorkers())
-	}
 	if sink == nil {
 		m.files = make(map[string][]byte)
 	}
 	return m
+}
+
+func (m *mediaImport) context() context.Context {
+	if m != nil && m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
+}
+
+func (m *mediaImport) getInkPool() *inkWorkerPool {
+	if m.ink == "" {
+		return nil
+	}
+	m.inkPoolMu.Lock()
+	defer m.inkPoolMu.Unlock()
+	if m.inkPool == nil {
+		m.inkPool = newInkWorkerPool(m.ink, importRenderWorkers())
+	}
+	return m.inkPool
 }
 
 func (m *mediaImport) acquireLargeCanvas(pixels int64) func() {
@@ -287,9 +309,12 @@ func (m *mediaImport) err() error {
 // releaseTransient drops raw source blobs and ink memoization tables once note
 // media attachment finishes so peak memory falls before PDF/shard writes.
 func (m *mediaImport) releaseTransient() {
-	if m.inkPool != nil {
-		m.inkPool.close()
-		m.inkPool = nil
+	m.inkPoolMu.Lock()
+	pool := m.inkPool
+	m.inkPool = nil
+	m.inkPoolMu.Unlock()
+	if pool != nil {
+		pool.close()
 	}
 	m.sources = nil
 	m.savedKeys = nil
@@ -1749,17 +1774,24 @@ func (m *mediaImport) renderInkCandidate(candidate []byte, width, height, pixels
 		return nil, nil
 	}
 	if m.ink != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), inkRenderTimeout)
+		parentCtx := m.context()
+		if parentCtx.Err() != nil {
+			return nil, nil
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, inkRenderTimeout)
 		var out []byte
 		var err error
-		if m.inkPool != nil {
-			out, err = m.inkPool.render(ctx, candidate, width, height, pixels)
+		if pool := m.getInkPool(); pool != nil {
+			out, err = pool.render(ctx, candidate, width, height, pixels)
 		} else {
 			out, err = renderInkOneShot(ctx, m.ink, candidate, width, height, pixels)
 		}
 		cancel()
 		if err == nil && len(out) > 0 {
 			return out, nil
+		}
+		if parentCtx.Err() != nil {
+			return nil, nil
 		}
 	}
 	if !parsed || len(strokes) == 0 {

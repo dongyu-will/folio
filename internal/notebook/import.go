@@ -195,17 +195,16 @@ func readMarginNoteWithCtx(ctx context.Context, path, ink string, sink mediaSink
 				preview(combined)
 			}
 		}
-		media := newMediaImport(ink, sink)
+		media := newMediaImport(ctx, ink, sink)
+		defer media.releaseTransient()
 		topics, rawNotes, configs, err := loadMarginSQLite(ctx, dbPath, dbSize, media, showText)
 		if format != ".marginnotes" {
 			_ = os.Remove(dbPath)
 		}
 		if err != nil {
-			media.releaseTransient()
 			return nil, nil, nil, err
 		}
 		if err := ctx.Err(); err != nil {
-			media.releaseTransient()
 			return nil, nil, nil, err
 		}
 		if onProgress != nil {
@@ -443,7 +442,7 @@ func attachNotesParallel(rawNotes []rawSourceNote, media *mediaImport) {
 	workers := min(importRenderWorkers(), len(rawNotes))
 	if workers <= 1 {
 		for i := range rawNotes {
-			if media.err() != nil {
+			if media.err() != nil || media.context().Err() != nil {
 				break
 			}
 			rawNotes[i].note.sketchOrDummyOnly = media.attachParsed(&rawNotes[i].note.Note, rawNotes[i].clip, rawNotes[i].blocks)
@@ -461,7 +460,7 @@ func attachNotesParallel(rawNotes []rawSourceNote, media *mediaImport) {
 		go func() {
 			defer wg.Done()
 			for {
-				if media.err() != nil {
+				if media.err() != nil || media.context().Err() != nil {
 					return
 				}
 				idx := int(next.Add(1) - 1)
