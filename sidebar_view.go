@@ -698,7 +698,6 @@ func (a *workspace) filterButton(p palette) {
 }
 
 func (a *workspace) selectScope(id string) {
-	a.pageDir = -1
 	a.scope, a.query, a.page = id, "", browse
 	if a.sigQuery != nil {
 		a.sigQuery.Set("")

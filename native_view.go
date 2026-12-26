@@ -234,7 +234,6 @@ func (a *workspace) view() {
 				ui.Shortcut(0, ui.KeyEscape, closeTOC)
 			case k.page != browse:
 				back := func() {
-					a.pageDir = -1
 					a.page = browse
 					a.notify()
 				}
@@ -473,7 +472,6 @@ func (a *workspace) view() {
 		})
 		ui.Watch(narrowDrawerOpen.Get, func(open, prev bool) {
 			if !open && prev && a.page == libraryScreen {
-				a.pageDir = -1
 				a.page = browse
 				a.notify()
 			}
@@ -537,7 +535,6 @@ func (a *workspace) view() {
 		})
 		ui.Watch(narrowDetailOpen.Get, func(open, prev bool) {
 			if !open && prev && !isCurrentlyWide() && a.page == detail && !a.editing() && !a.preferencesOpen {
-				a.pageDir = -1
 				a.page = browse
 				a.notify()
 			}
@@ -1126,7 +1123,6 @@ func (a *workspace) mobileHeader(p palette, side bool) {
 					}).Style(touchHitSlop(a.touchUI(), 44, 38))
 				} else {
 					pillButton(p, "笔记库", icSidebar, false, a.editing(), func() {
-						a.pageDir = 1
 						a.page = libraryScreen
 						a.notify()
 					}).Label("笔记本与搜索").Style(touchHitSlop(a.touchUI(), 44, 38))

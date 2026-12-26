@@ -28,7 +28,6 @@ func (a *workspace) noteModal(p palette, paneW, paneH float32) {
 			if a.editing() {
 				a.requestCancelEdit()
 			} else {
-				a.pageDir = -1
 				a.page = browse
 			}
 			a.notify()
@@ -123,7 +122,6 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 								pressPoseAttr(a.editing()),
 							).Disabled(a.editing()).OnClick(func() {
 								a.setNoteWithTrail(ancID, ancTrail)
-								a.pageDir = 1
 								a.page = detail
 								a.notify()
 							}).Children(func() {
@@ -159,7 +157,6 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 						if a.editing() {
 							a.requestCancelEdit()
 						} else {
-							a.pageDir = -1
 							a.page = browse
 						}
 						a.notify()
