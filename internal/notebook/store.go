@@ -1367,8 +1367,13 @@ func indexNote(book *Book, id string) int {
 	return slices.IndexFunc(book.Notes, func(note Note) bool { return note.ID == id })
 }
 
-// writeImmutableFile atomically writes a content-addressed media blob without
-// per-file fsync, skipping the write when the immutable target already exists.
+var (
+	syncDirFn  = syncDir
+	syncFileFn = func(f *os.File) error { return f.Sync() }
+)
+
+// writeImmutableFile atomically writes and syncs a content-addressed media blob,
+// skipping the write when the immutable target already exists.
 // Returns created=true only when this call newly created the file on disk.
 func writeImmutableFile(path string, data []byte) (created bool, err error) {
 	if _, err := os.Stat(path); err == nil {
@@ -1376,7 +1381,7 @@ func writeImmutableFile(path string, data []byte) (created bool, err error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if err := writeAtomicFile(path, ".mgnote-media-*", data, false); err != nil {
+	if err := writeAtomicFile(path, ".mgnote-media-*", data, true); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1396,12 +1401,18 @@ func writeAtomicFile(path, pattern string, data []byte, sync bool) error {
 	_, writeErr := f.Write(data)
 	var syncErr error
 	if sync {
-		syncErr = f.Sync()
+		syncErr = syncFileFn(f)
 	}
 	if err := errors.Join(writeErr, syncErr, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if sync {
+		return syncDirFn(filepath.Dir(path))
+	}
+	return nil
 }
 
 // CleanupStaleTempFiles removes leftover temporary files created by aborted
