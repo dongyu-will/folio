@@ -23,7 +23,7 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		bodyHeight := max(1, height-barH-1)
 		showNotesPane := func(w, h float32) {
 			if a.settings.LayoutMode() == notebook.LayoutOutline {
-				a.outlineView(p, w, h)
+				a.outlineView(p, w)
 				return
 			}
 			a.graph(p, w, h)
@@ -504,7 +504,7 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 			OnClick(func() { action(-1) }).Children(func() {
 			ui.Text(func() string {
 				return fmt.Sprintf("%d%%", int(scaleFn()*100+.5))
-			}).Style(s.FontSize(fontSz), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true)).ContentTransition(ctNumeric(false))
+			}).Style(s.FontSize(fontSz), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true)).ContentTransition(ctNumeric)
 		})
 		zoomBtn("zoom-in", icPlus, "放大"+suffix, a.tooltipFuncWithShortcutID("放大"+suffix, scZoomIn), func() { action(1.18) })
 		ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.rule), s.Margin(0, 2))
@@ -562,7 +562,7 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 			a.trackPDF()
 			return a.pdf.searchOpen
 		}, func() {
-			a.pdfSearchPanel(p, widthFn)
+			a.pdfSearchPanel(p)
 		})
 		ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
 			ui.Show(func() bool {
@@ -897,7 +897,7 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 		ui.Text(func() string {
 			return fmt.Sprintf("/ %d", getCount())
 		}).Style(s.SingleLine(true), s.FontSize(inputFont), s.TextColor(p.quiet), s.NoShrink(true)).
-			ContentTransition(ctNumeric(false))
+			ContentTransition(ctNumeric)
 		ui.Dynamic(func() {
 			k := rightKey.Get()
 			designToolbarButton(p, icChevronRight, "下一页", navBtnSz, false, k.count == 0 || k.page+1 >= k.count, func() { a.setPDFPage(a.pdf.page + 1) }).
@@ -930,7 +930,7 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 	})
 }
 
-func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
+func (a *workspace) pdfSearchPanel(p palette) {
 	type searchRowKey struct {
 		busy      bool
 		canStart  bool
@@ -1013,11 +1013,11 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 					if k.truncated {
 						ui.Textf("%d/%d+", k.hitIdx+1, k.hitCount).
 							Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
-							ContentTransition(ctNumeric(false))
+							ContentTransition(ctNumeric)
 					} else {
 						ui.Textf("%d/%d", k.hitIdx+1, k.hitCount).
 							Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
-							ContentTransition(ctNumeric(false))
+							ContentTransition(ctNumeric)
 					}
 					designToolbarButton(p, icChevronLeft, "上一处", 24, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex - 1) })
 					designToolbarButton(p, icChevronRight, "下一处", 24, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex + 1) })

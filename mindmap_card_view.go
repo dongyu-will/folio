@@ -427,7 +427,7 @@ func (a *workspace) richGraphNode(
 					chevronPoseAttr(func() bool { return node.expanded }),
 				)
 				ui.Text(labelTxt).Style(style.FontSize(10), style.FontWeight(650), style.FontFeatures("tnum"), style.TextColor(toggleFg), style.SingleLine(true)).
-					ContentTransition(ctNumeric(!node.expanded))
+					ContentTransition(ctNumeric)
 			})
 		})
 	}

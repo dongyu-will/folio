@@ -218,7 +218,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 		})
 
 		ui.Text(kickerMemo).Style(s.FontSize(11), s.FontWeight(600), s.LetterSpacing(0.45), s.TextColor(p.quiet), s.NoShrink(true), s.Padding(8, 10, 4)).
-			ContentTransition(ctNumeric(false))
+			ContentTransition(ctNumeric)
 
 		activeRowMemo := ui.NewMemo(func() string {
 			a.trackUI()
@@ -428,7 +428,7 @@ func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.
 		}
 		ui.Text(label).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(13), weightAttr, s.LetterSpacing(-0.1), s.TextColor(fg), s.GroupHover(s.TextColor(p.ink)), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
 		if count != "" {
-			ui.Text(count).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true)).ContentTransition(ctNumeric(false))
+			ui.Text(count).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true)).ContentTransition(ctNumeric)
 		}
 	})
 	return row
@@ -627,7 +627,7 @@ func (a *workspace) filterButton(p palette) {
 			a.sigFilterPopover.Set(next)
 		})
 	btn.Children(func() {
-		ui.Text(filterLabel).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true)).ContentTransition(ctNumeric(false))
+		ui.Text(filterLabel).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true)).ContentTransition(ctNumeric)
 	})
 
 	ui.PopoverBase(btn, a.sigFilterPopover, func(panel ui.Element) {

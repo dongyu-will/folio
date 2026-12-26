@@ -203,7 +203,7 @@ func badgePill[V ui.StringValue](p palette, text V) {
 	ui.Row().Style(style.Height(20), style.Padding(0, 7), style.Radius(99), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Background(p.badgeBg), style.BorderWidth(1), style.BorderColor(p.rule)).Children(func() {
 		t := ui.Text(text).Style(style.FontSize(11), style.FontWeight(550), style.FontFeatures("tnum"), style.TextColor(p.quiet), style.SingleLine(true))
 		if s, ok := any(text).(string); !ok || hasDigit(s) {
-			t.ContentTransition(ctNumeric(false))
+			t.ContentTransition(ctNumeric)
 		}
 	})
 }

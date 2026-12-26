@@ -181,13 +181,10 @@ func childExitSlide(dir float32) []s.Attr {
 	return []s.Attr{s.X(-14 * dir), s.Opacity(0)}
 }
 
-func ctNumeric(down bool) ui.ContentTransition {
-	return ui.ContentTransition{Numeric: true, Animation: animContent}
-}
-
 var (
-	ctIcon = ui.ContentTransition{Animation: animContent}
-	ctText = ui.ContentTransition{Animation: animContent}
+	ctNumeric = ui.ContentTransition{Numeric: true, Animation: animContent}
+	ctIcon    = ui.ContentTransition{Animation: animContent}
+	ctText    = ui.ContentTransition{Animation: animContent}
 )
 
 // pressPoseAttr applies tactile press scale alongside color/shadow transitions.

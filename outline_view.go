@@ -222,7 +222,7 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	return out
 }
 
-func (a *workspace) outlineView(p palette, width, height float32) {
+func (a *workspace) outlineView(p palette, width float32) {
 	padX := float32(28)
 	if width < 520 {
 		padX = 14

@@ -914,19 +914,19 @@ func (a *workspace) aboutSettings(p palette, compact bool) {
 						dl := isDownloading.Get()
 						hintEl := ui.Text(func() string {
 							a.trackUI()
-							hint, _ := updateStatusPresentation(p, a.updateSnapshot(), curVer)
+							hint, _ := updateStatusPresentation(p, a.updateSnapshot())
 							return hint
 						}).Style(
 							style.FontSize(11.5),
 							style.LineHeight(1.45),
 							style.TextColor(func() style.Color {
 								a.trackUI()
-								_, hintColor := updateStatusPresentation(p, a.updateSnapshot(), curVer)
+								_, hintColor := updateStatusPresentation(p, a.updateSnapshot())
 								return hintColor
 							}),
 						)
 						if dl {
-							hintEl.ContentTransition(ctNumeric(false))
+							hintEl.ContentTransition(ctNumeric)
 						} else {
 							hintEl.ContentTransition(ctText)
 						}
@@ -1018,7 +1018,7 @@ func (a *workspace) openExternalURL(rawURL string) {
 	})
 }
 
-func updateStatusPresentation(p palette, st updateUIState, curVer string) (string, style.Color) {
+func updateStatusPresentation(p palette, st updateUIState) (string, style.Color) {
 	switch st.phase {
 	case updateChecking:
 		return "正在检查更新…", p.quiet
