@@ -81,7 +81,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 		hasQuery         bool
 		editing          bool
 		busy             bool
-		webdavBusy       bool
 		hasStore         bool
 		hasBook          bool
 		bookID           string
@@ -104,7 +103,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 		appearance       string
 		shortcutRev      uint64
 		updatePhase      updatePhase
-		webdavConfigured bool
 	}
 
 	stateKey := ui.NewMemo(func() paletteStateKey {
@@ -118,7 +116,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 			hasQuery:         hasQueryMemo.Get(),
 			editing:          a.editing(),
 			busy:             a.busy,
-			webdavBusy:       a.webdavBusy,
 			hasStore:         a.store != nil,
 			hasBook:          a.bookID != "",
 			bookID:           a.bookID,
@@ -141,7 +138,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 			appearance:       a.settings.Appearance,
 			shortcutRev:      a.shortcutRev,
 			updatePhase:      up.phase,
-			webdavConfigured: strings.TrimSpace(a.settings.WebDAVURL) != "",
 		}
 	})
 
@@ -400,16 +396,9 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Disabled: !idle || a.store == nil,
 		},
 		{
-			ID:       "cmd:sync-webdav",
-			Title:    "WebDAV 立即同步",
-			Detail:   "双向同步本地库与已保存的 WebDAV 网盘",
-			Keywords: "sync webdav cloud 同步 云盘",
-			Disabled: !idle || a.webdavBusy || a.store == nil || strings.TrimSpace(a.settings.WebDAVURL) == "",
-		},
-		{
 			ID:       "cmd:settings",
 			Title:    "打开设置",
-			Detail:   "配置外观、快捷键、存储备份、WebDAV 与更新",
+			Detail:   "配置外观、快捷键、存储备份与更新",
 			Keywords: "settings preferences config 设置 偏好 快捷键",
 			Shortcut: a.shortcutFor(scOpenSettings),
 			Disabled: editing,
@@ -659,10 +648,6 @@ func (a *workspace) runCommandPaletteItem(id string) {
 	case "cmd:export-backup":
 		if !a.busy && a.store != nil {
 			a.exportBackup()
-		}
-	case "cmd:sync-webdav":
-		if !a.busy && !a.webdavBusy && a.store != nil && strings.TrimSpace(a.settings.WebDAVURL) != "" {
-			a.syncSavedWebDAV()
 		}
 	case "cmd:settings":
 		a.openPreferences()

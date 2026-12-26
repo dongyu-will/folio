@@ -1105,8 +1105,8 @@ func (a *workspace) emptyState(p palette, availableH float32) {
 					s.Hover(s.Background(p.hover)),
 					s.Pressed(s.Background(p.pressed)),
 					pressPoseAttr(false),
-				).Label("已有备份或 WebDAV？前往设置恢复与同步").FocusRingColor(p.accent).OnClick(a.openPreferencesAtStorage).Children(func() {
-					ui.Text("已有备份或 WebDAV？前往设置恢复与同步").Style(s.FontSize(12.5), s.FontWeight(550), s.TextAlign(s.Center))
+				).Label("已有备份？前往设置恢复笔记库").FocusRingColor(p.accent).OnClick(a.openPreferencesAtStorage).Children(func() {
+					ui.Text("已有备份？前往设置恢复笔记库").Style(s.FontSize(12.5), s.FontWeight(550), s.TextAlign(s.Center))
 					ui.Icon(icChevronRight).Style(s.Width(13), s.Height(13), s.NoShrink(true))
 				})
 			})

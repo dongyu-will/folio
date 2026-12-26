@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/style"
@@ -65,7 +64,6 @@ func (a *workspace) openPreferences() {
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, 0)
 	}
-	a.loadWebDAVDraft()
 	a.refreshStorageBytes()
 	a.notify()
 }
@@ -76,7 +74,6 @@ func (a *workspace) openPreferencesAtStorage() {
 	}
 	a.preferencesOpen = true
 	a.settingsStorageReq++
-	a.loadWebDAVDraft()
 	a.refreshStorageBytes()
 	a.notify()
 }
@@ -90,7 +87,6 @@ func (a *workspace) openPreferencesAtUpdate() {
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, math.MaxFloat32)
 	}
-	a.loadWebDAVDraft()
 	a.refreshStorageBytes()
 	a.notify()
 }
@@ -440,7 +436,6 @@ func (a *workspace) settingsContent(p palette, cardW float32, closeCard func(), 
 				a.shortcutSettings(p, compact)
 			}
 			a.storageSettings(p, compact)
-			a.webdavSettings(p, compact)
 			ui.Show(func() bool {
 				a.trackUI()
 				return a.bookID != ""
@@ -687,82 +682,6 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 			group.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start, NearestContainer: true})
 		}
 	})
-}
-
-func (a *workspace) webdavSettings(p palette, compact bool) {
-	settingGroup(p, icCloud, "云端同步（WebDAV）", func() {
-		settingRow(p, compact, "服务器地址", "例如 https://dav.jianguoyun.com/dav/", func() {
-			ui.TextInput(a.sigWebDAVURL).InputMethod(false).
-				Placeholder("https://dav.example.com/dav/").Key("webdav-url").
-				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
-				Label("WebDAV 服务器地址")
-		})
-		horizontalRule(p)
-		settingRow(p, compact, "账户名", "用于基础身份认证的用户名或邮箱", func() {
-			ui.TextInput(a.sigWebDAVUser).InputMethod(false).
-				Placeholder("用户名").Key("webdav-user").
-				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
-				Label("WebDAV 用户名")
-		})
-		horizontalRule(p)
-		settingRow(p, compact, "应用密码", "密码加密保存在系统凭据库，不会明文写入设置文件", func() {
-			ui.TextInput(a.sigWebDAVPass).Password(true).InputMethod(false).
-				Placeholder("应用授权密码").Key("webdav-password").
-				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
-				Label("WebDAV 密码")
-		})
-		horizontalRule(p)
-		ui.Dynamic(func() {
-			a.trackUI()
-			statusText := "将笔记本、手写批注与 PDF 同步至兼容 WebDAV 的网盘（如坚果云、Nextcloud）"
-			if a.webdavStatus != "" {
-				statusText = a.webdavStatus
-			} else if a.settings.WebDAVLastSyncUnix > 0 {
-				statusText = "上次同步：" + formatSyncTime(a.settings.WebDAVLastSyncUnix)
-			}
-			settingRowWithHint(p, compact, "连接与同步", func() {
-				statusEl := func() {
-					var extra style.Attr
-					if !compact {
-						extra = style.Of(extra, style.LineHeight(1.4))
-					}
-					if a.webdavBusy {
-						extra = style.Of(extra, style.Grow(1), style.MinWidth(0))
-					}
-					ui.Text(statusText).Style(style.FontSize(11.5), style.TextColor(p.quiet), extra).ContentTransition(ctText)
-				}
-				if a.webdavBusy {
-					ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
-						ui.Spinner().Style(style.Width(13), style.Height(13), style.TextColor(p.accent))
-						statusEl()
-					})
-				} else {
-					statusEl()
-				}
-				if a.webdavSessionNotice != "" {
-					ui.Text(a.webdavSessionNotice).Style(style.FontSize(11), style.TextColor(p.danger), style.LineHeight(1.35))
-				}
-			}, func() {
-				ui.Row().Style(style.Gap(8), style.NoShrink(true)).Children(func() {
-					a.settingButton(p, "测试连接", icLink, false, a.webdavBusy || a.busy, func() {
-						a.testWebDAVConnection()
-						a.notify()
-					})
-					a.settingPrimaryButton(p, "立即同步", icUpdateRefresh, a.webdavBusy || a.busy, func() {
-						a.syncWebDAV()
-						a.notify()
-					})
-				})
-			})
-		})
-	})
-}
-
-func formatSyncTime(unixSec int64) string {
-	if unixSec <= 0 {
-		return "尚未同步"
-	}
-	return time.Unix(unixSec, 0).Format("2006-01-02 15:04")
 }
 
 func (a *workspace) bookSettings(p palette, compact bool) {

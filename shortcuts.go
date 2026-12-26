@@ -73,7 +73,7 @@ var shortcutCatalog = []shortcutSpec{
 	{
 		ID:         scOpenSettings,
 		Label:      "打开设置",
-		Hint:       "显示外观、快捷键与同步设置",
+		Hint:       "显示外观、快捷键与备份设置",
 		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyComma},
 	},
 	{

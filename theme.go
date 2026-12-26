@@ -192,7 +192,6 @@ var (
 	icContrast    = svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/>`)
 	icShortcut    = svgIcon(`<path d="M9 9H6.3A2.7 2.7 0 1 1 9 6.3v11.4A2.7 2.7 0 1 1 6.3 15h11.4a2.7 2.7 0 1 1-2.7 2.7V6.3A2.7 2.7 0 1 1 17.7 9Z"/>`)
 	icStorage     = svgIcon(`<path d="M5 6v12a7 3 0 0 0 14 0V6M5 12a7 3 0 0 0 14 0"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="currentColor" fill-opacity=".12"/>`)
-	icCloud       = svgIcon(`<path d="M7 18.5a4.75 4.75 0 0 1-1-9.4A6.45 6.45 0 0 1 18.4 10a4.3 4.3 0 0 1-.9 8.5Z"/>`)
 	icInfo        = svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r="1.2" fill="currentColor" stroke="none"/>`)
 	icThumbnails  = svgIcon(`<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M10 3v18M6 8h1m-1 4h1m-1 4h1"/><path d="M10 3h8a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3h-8Z" fill="currentColor" fill-opacity=".12" stroke="none"/>`)
 	icEraseStroke = svgIcon(`<path d="M3 17c3-9 5-13 7-7s4 9 11-4" stroke-width="2.2"/><path d="M4 4l16 16"/>`)
