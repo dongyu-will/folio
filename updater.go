@@ -339,19 +339,39 @@ func newAndroidProxyFunc(
 	}
 }
 
+type androidPluginReply struct {
+	Error string `json:"error"`
+}
+
+func (r *androidPluginReply) pluginError() string { return r.Error }
+
+var androidPluginCall = func(ctx context.Context, method string, args, reply any) error {
+	return mygo.Native(androidopen.PluginID).Call(ctx, method, args, reply)
+}
+
+func callAndroidPlugin(ctx context.Context, method string, args any, reply interface{ pluginError() string }, errPrefix string) error {
+	if err := androidPluginCall(ctx, method, args, reply); err != nil {
+		if errPrefix != "" {
+			return fmt.Errorf("%s：%w", errPrefix, err)
+		}
+		return err
+	}
+	if msg := reply.pluginError(); msg != "" {
+		return errors.New(msg)
+	}
+	return nil
+}
+
 func androidSystemProxy(ctx context.Context) (*url.URL, error) {
 	if !mygo.App.IsReady() {
 		return nil, nil
 	}
 	var reply struct {
-		URL   string `json:"url"`
-		Error string `json:"error"`
+		androidPluginReply
+		URL string `json:"url"`
 	}
-	if err := mygo.Native(androidopen.PluginID).Call(ctx, "systemProxy", nil, &reply); err != nil {
+	if err := callAndroidPlugin(ctx, "systemProxy", nil, &reply, ""); err != nil {
 		return nil, err
-	}
-	if reply.Error != "" {
-		return nil, errors.New(reply.Error)
 	}
 	return parseProxyURL(reply.URL)
 }
@@ -390,6 +410,13 @@ func validateHTTPSURL(raw string) error {
 		return fmt.Errorf("更新地址必须使用 HTTPS：%s", raw)
 	}
 	return nil
+}
+
+func normalizeReleaseURL(raw string) string {
+	if validateHTTPSURL(raw) == nil {
+		return strings.TrimSpace(raw)
+	}
+	return folioReleasesURL
 }
 
 func isRetryableHTTPStatus(code int) bool {
@@ -434,6 +461,53 @@ func doUpdateMetadataRequest(ctx context.Context, client *http.Client, buildReq 
 		}
 	}
 	return nil, context.Canceled
+}
+
+type updateMetadataFetchOptions struct {
+	headers     map[string]string
+	reqErrLabel string
+	bodyLabel   string
+	checkStatus func(*http.Response) error
+}
+
+func fetchUpdateMetadata(ctx context.Context, client *http.Client, rawURL string, opts updateMetadataFetchOptions) ([]byte, error) {
+	if err := validateHTTPSURL(rawURL); err != nil {
+		return nil, err
+	}
+	resp, err := doUpdateMetadataRequest(ctx, client, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range opts.headers {
+			req.Header.Set(k, v)
+		}
+		return req, nil
+	})
+	if err != nil {
+		if opts.reqErrLabel != "" {
+			return nil, fmt.Errorf("%s：%w", opts.reqErrLabel, err)
+		}
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if opts.checkStatus != nil {
+		if err := opts.checkStatus(resp); err != nil {
+			return nil, err
+		}
+	} else if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s：HTTP %d", opts.reqErrLabel, resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpdateMetadataBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取%s失败：%w", opts.bodyLabel, err)
+	}
+	if int64(len(data)) > maxUpdateMetadataBytes {
+		return nil, errors.New(opts.bodyLabel + "超过最大大小限制")
+	}
+	return data, nil
 }
 
 func normalizeVersion(v string) string {
@@ -496,24 +570,8 @@ func compareCoreVersion(a, b string) int {
 		if i < len(bf) && bf[i] != "" {
 			ys = bf[i]
 		}
-		if xs == ys {
-			continue
-		}
-		xn, xok := parseUintStrict(xs)
-		yn, yok := parseUintStrict(ys)
-		switch {
-		case xok && yok:
-			if c := cmp.Compare(xn, yn); c != 0 {
-				return c
-			}
-		case xok:
-			return -1
-		case yok:
-			return 1
-		default:
-			if c := strings.Compare(xs, ys); c != 0 {
-				return c
-			}
+		if c := compareSemverToken(xs, ys); c != 0 {
+			return c
 		}
 	}
 	return 0
@@ -531,23 +589,29 @@ func comparePrerelease(a, b string) int {
 	af := strings.Split(a, ".")
 	bf := strings.Split(b, ".")
 	for i := 0; i < len(af) && i < len(bf); i++ {
-		if af[i] == bf[i] {
-			continue
-		}
-		xn, xok := parseUintStrict(af[i])
-		yn, yok := parseUintStrict(bf[i])
-		switch {
-		case xok && yok:
-			return cmp.Compare(xn, yn)
-		case xok:
-			return -1
-		case yok:
-			return 1
-		default:
-			return strings.Compare(af[i], bf[i])
+		if c := compareSemverToken(af[i], bf[i]); c != 0 {
+			return c
 		}
 	}
 	return cmp.Compare(len(af), len(bf))
+}
+
+func compareSemverToken(x, y string) int {
+	if x == y {
+		return 0
+	}
+	xn, xok := parseUintStrict(x)
+	yn, yok := parseUintStrict(y)
+	switch {
+	case xok && yok:
+		return cmp.Compare(xn, yn)
+	case xok:
+		return -1
+	case yok:
+		return 1
+	default:
+		return strings.Compare(x, y)
+	}
 }
 
 func parseUintStrict(s string) (uint64, bool) {
@@ -630,37 +694,26 @@ func checkAndroidUpdate(ctx context.Context, client *http.Client, manifestURL, r
 }
 
 func checkAndroidManifest(ctx context.Context, client *http.Client, manifestURL, currentVer, arch string) (*updateInfo, error) {
-	if err := validateHTTPSURL(manifestURL); err != nil {
-		return nil, err
-	}
-	resp, err := doUpdateMetadataRequest(ctx, client, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", updateUserAgent(currentVer))
-		return req, nil
+	data, err := fetchUpdateMetadata(ctx, client, manifestURL, updateMetadataFetchOptions{
+		headers: map[string]string{
+			"Accept":     "application/json",
+			"User-Agent": updateUserAgent(currentVer),
+		},
+		reqErrLabel: "检查更新失败",
+		bodyLabel:   "更新清单",
+		checkStatus: func(resp *http.Response) error {
+			switch resp.StatusCode {
+			case http.StatusOK:
+				return nil
+			case http.StatusNotFound:
+				return errNoPublishedRelease
+			default:
+				return fmt.Errorf("检查更新清单失败：HTTP %d", resp.StatusCode)
+			}
+		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("检查更新失败：%w", err)
-	}
-	defer resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotFound:
-		return nil, errNoPublishedRelease
-	default:
-		return nil, fmt.Errorf("检查更新清单失败：HTTP %d", resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpdateMetadataBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("读取更新清单失败：%w", err)
-	}
-	if int64(len(data)) > maxUpdateMetadataBytes {
-		return nil, errors.New("更新清单超过最大大小限制")
+		return nil, err
 	}
 
 	var manifest androidManifest
@@ -676,11 +729,6 @@ func checkAndroidManifest(ctx context.Context, client *http.Client, manifestURL,
 		return nil, nil
 	}
 
-	releaseURL := folioReleasesURL
-	if validateHTTPSURL(manifest.ReleaseURL) == nil {
-		releaseURL = strings.TrimSpace(manifest.ReleaseURL)
-	}
-
 	apkURL, apkName, apkSize, shaHex, err := selectAndroidManifestAPK(manifest, arch)
 	if err != nil {
 		return nil, err
@@ -688,7 +736,7 @@ func checkAndroidManifest(ctx context.Context, client *http.Client, manifestURL,
 	return &updateInfo{
 		Version:    remoteVer,
 		Notes:      strings.TrimSpace(manifest.Notes),
-		ReleaseURL: releaseURL,
+		ReleaseURL: normalizeReleaseURL(manifest.ReleaseURL),
 		APKURL:     apkURL,
 		APKName:    apkName,
 		APKSize:    apkSize,
@@ -797,43 +845,32 @@ func checkGitHubRelease(ctx context.Context, client *http.Client, apiURL, curren
 }
 
 func checkGitHubReleaseForArch(ctx context.Context, client *http.Client, apiURL, currentVer, arch string) (*updateInfo, error) {
-	if err := validateHTTPSURL(apiURL); err != nil {
-		return nil, err
-	}
-	resp, err := doUpdateMetadataRequest(ctx, client, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("User-Agent", updateUserAgent(currentVer))
-		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-		return req, nil
+	data, err := fetchUpdateMetadata(ctx, client, apiURL, updateMetadataFetchOptions{
+		headers: map[string]string{
+			"Accept":               "application/vnd.github+json",
+			"User-Agent":           updateUserAgent(currentVer),
+			"X-GitHub-Api-Version": "2022-11-28",
+		},
+		reqErrLabel: "检查更新失败",
+		bodyLabel:   "版本信息",
+		checkStatus: func(resp *http.Response) error {
+			switch resp.StatusCode {
+			case http.StatusOK:
+				return nil
+			case http.StatusNotFound:
+				return errNoPublishedRelease
+			case http.StatusForbidden, http.StatusTooManyRequests:
+				if resp.StatusCode == http.StatusTooManyRequests || resp.Header.Get("X-RateLimit-Remaining") == "0" {
+					return fmt.Errorf("GitHub API 请求频率受限（HTTP %d），请稍后再试", resp.StatusCode)
+				}
+				return fmt.Errorf("检查更新失败：HTTP %d", resp.StatusCode)
+			default:
+				return fmt.Errorf("检查更新失败：HTTP %d", resp.StatusCode)
+			}
+		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("检查更新失败：%w", err)
-	}
-	defer resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotFound:
-		return nil, errNoPublishedRelease
-	case http.StatusForbidden, http.StatusTooManyRequests:
-		if resp.StatusCode == http.StatusTooManyRequests || resp.Header.Get("X-RateLimit-Remaining") == "0" {
-			return nil, fmt.Errorf("GitHub API 请求频率受限（HTTP %d），请稍后再试", resp.StatusCode)
-		}
-		return nil, fmt.Errorf("检查更新失败：HTTP %d", resp.StatusCode)
-	default:
-		return nil, fmt.Errorf("检查更新失败：HTTP %d", resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpdateMetadataBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("读取版本信息失败：%w", err)
-	}
-	if int64(len(data)) > maxUpdateMetadataBytes {
-		return nil, errors.New("版本信息超过最大大小限制")
+		return nil, err
 	}
 
 	var rel githubReleaseResponse
@@ -852,16 +889,11 @@ func checkGitHubReleaseForArch(ctx context.Context, client *http.Client, apiURL,
 		return nil, nil
 	}
 
-	releaseURL := folioReleasesURL
-	if validateHTTPSURL(rel.HTMLURL) == nil {
-		releaseURL = strings.TrimSpace(rel.HTMLURL)
-	}
-
 	apkAsset, sumsURL := selectReleaseAssets(rel.Assets, arch)
 	info := &updateInfo{
 		Version:       remoteVer,
 		Notes:         strings.TrimSpace(rel.Body),
-		ReleaseURL:    releaseURL,
+		ReleaseURL:    normalizeReleaseURL(rel.HTMLURL),
 		SHA256SumsURL: sumsURL,
 	}
 	if apkAsset != nil {
@@ -980,11 +1012,7 @@ func installAppUpdate(ctx context.Context, info *updateInfo, progress func(downl
 	if runtime.GOOS == "android" && (info.APKURL != "" || info.PendingPath != "") {
 		return installAndroidAPK(ctx, defaultUpdateHTTPClient(), info, androidUpdateCacheInfoFn, androidInstallAPK, progress)
 	}
-	fallback := strings.TrimSpace(info.ReleaseURL)
-	if validateHTTPSURL(fallback) != nil {
-		fallback = folioReleasesURL
-	}
-	return updateInstallResult{FallbackURL: fallback}, nil
+	return updateInstallResult{FallbackURL: normalizeReleaseURL(info.ReleaseURL)}, nil
 }
 
 func installAndroidAPK(
@@ -1128,15 +1156,11 @@ func installAndroidAPK(
 
 	// Persist pending.json BEFORE invoking Android installAPK because granting
 	// "Allow from this source" on Android 11-16 force-kills and restarts the app.
-	releaseURL := folioReleasesURL
-	if validateHTTPSURL(info.ReleaseURL) == nil {
-		releaseURL = strings.TrimSpace(info.ReleaseURL)
-	}
 	pending := pendingAndroidUpdate{
 		Version:    normalizeVersion(info.Version),
 		Path:       destPath,
 		SHA256:     actualSHA256,
-		ReleaseURL: releaseURL,
+		ReleaseURL: normalizeReleaseURL(info.ReleaseURL),
 		Notes:      strings.TrimSpace(info.Notes),
 		APKURL:     apkURL,
 		APKName:    apkName,
@@ -1227,8 +1251,8 @@ func resolveAPKWithinDir(dir, candidate string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	rel, err := filepath.Rel(canonDir, canonTarget)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	rel, ok := relPathStrictlyWithinDir(canonDir, canonTarget)
+	if !ok {
 		return "", false
 	}
 	info, err := os.Stat(canonTarget)
@@ -1312,10 +1336,6 @@ func checkPendingAndroidUpdateWith(
 	if apkName == "" {
 		apkName = filepath.Base(resolvedAPK)
 	}
-	releaseURL := folioReleasesURL
-	if validateHTTPSURL(pending.ReleaseURL) == nil {
-		releaseURL = strings.TrimSpace(pending.ReleaseURL)
-	}
 	apkURL := ""
 	if validateHTTPSURL(pending.APKURL) == nil {
 		apkURL = strings.TrimSpace(pending.APKURL)
@@ -1324,7 +1344,7 @@ func checkPendingAndroidUpdateWith(
 	info := &updateInfo{
 		Version:     ver,
 		Notes:       strings.TrimSpace(pending.Notes),
-		ReleaseURL:  releaseURL,
+		ReleaseURL:  normalizeReleaseURL(pending.ReleaseURL),
 		APKURL:      apkURL,
 		APKName:     apkName,
 		APKSize:     size,
@@ -1332,21 +1352,6 @@ func checkPendingAndroidUpdateWith(
 		PendingPath: resolvedAPK,
 	}
 	return info, canInstallNow
-}
-
-// clearPendingAndroidUpdate removes pending.json and cached APK files from
-// Android's update cache directory. It is a no-op on non-Android platforms.
-func clearPendingAndroidUpdate() {
-	if runtime.GOOS != "android" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cacheDir, err := androidUpdateCacheDir(ctx)
-	if err != nil || strings.TrimSpace(cacheDir) == "" {
-		return
-	}
-	clearPendingAndroidUpdateDir(cacheDir)
 }
 
 type androidUpdateCacheInfo struct {
@@ -1373,15 +1378,12 @@ func checkUpdateStorageSpace(usableSpace, apkSize int64) error {
 
 func androidUpdateCacheInfoFn(ctx context.Context) (androidUpdateCacheInfo, error) {
 	var reply struct {
+		androidPluginReply
 		Dir         string `json:"dir"`
 		UsableSpace *int64 `json:"usableSpace"`
-		Error       string `json:"error"`
 	}
-	if err := mygo.Native(androidopen.PluginID).Call(ctx, "updateCacheDir", nil, &reply); err != nil {
-		return androidUpdateCacheInfo{}, fmt.Errorf("无法获取更新缓存目录：%w", err)
-	}
-	if reply.Error != "" {
-		return androidUpdateCacheInfo{}, errors.New(reply.Error)
+	if err := callAndroidPlugin(ctx, "updateCacheDir", nil, &reply, "无法获取更新缓存目录"); err != nil {
+		return androidUpdateCacheInfo{}, err
 	}
 	dir := strings.TrimSpace(reply.Dir)
 	if dir == "" {
@@ -1407,28 +1409,22 @@ func androidCanInstallAPK(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	var reply struct {
-		Allowed bool   `json:"allowed"`
-		Error   string `json:"error"`
+		androidPluginReply
+		Allowed bool `json:"allowed"`
 	}
-	if err := mygo.Native(androidopen.PluginID).Call(ctx, "canInstallAPK", nil, &reply); err != nil {
+	if err := callAndroidPlugin(ctx, "canInstallAPK", nil, &reply, ""); err != nil {
 		return false, err
-	}
-	if reply.Error != "" {
-		return false, errors.New(reply.Error)
 	}
 	return reply.Allowed, nil
 }
 
 func androidInstallAPK(ctx context.Context, apkPath string) (updateInstallResult, error) {
 	var reply struct {
+		androidPluginReply
 		Status string `json:"status"`
-		Error  string `json:"error"`
 	}
-	if err := mygo.Native(androidopen.PluginID).Call(ctx, "installAPK", map[string]any{"path": apkPath}, &reply); err != nil {
-		return updateInstallResult{}, fmt.Errorf("无法启动系统安装器：%w", err)
-	}
-	if reply.Error != "" {
-		return updateInstallResult{}, errors.New(reply.Error)
+	if err := callAndroidPlugin(ctx, "installAPK", map[string]any{"path": apkPath}, &reply, "无法启动系统安装器"); err != nil {
+		return updateInstallResult{}, err
 	}
 	switch reply.Status {
 	case "launched":
@@ -1443,31 +1439,15 @@ func androidInstallAPK(ctx context.Context, apkPath string) (updateInstallResult
 }
 
 func fetchSHA256Sums(ctx context.Context, client *http.Client, sumsURL string) (string, error) {
-	if err := validateHTTPSURL(sumsURL); err != nil {
-		return "", err
-	}
-	resp, err := doUpdateMetadataRequest(ctx, client, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", updateUserAgent(currentAppVersion()))
-		return req, nil
+	data, err := fetchUpdateMetadata(ctx, client, sumsURL, updateMetadataFetchOptions{
+		headers: map[string]string{
+			"User-Agent": updateUserAgent(currentAppVersion()),
+		},
+		reqErrLabel: "下载校验文件失败",
+		bodyLabel:   "校验文件",
 	})
 	if err != nil {
-		return "", fmt.Errorf("下载校验文件失败：%w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下载校验文件失败：HTTP %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpdateMetadataBytes+1))
-	if err != nil {
-		return "", fmt.Errorf("读取校验文件失败：%w", err)
-	}
-	if int64(len(data)) > maxUpdateMetadataBytes {
-		return "", errors.New("校验文件超过最大大小限制")
+		return "", err
 	}
 	return string(data), nil
 }

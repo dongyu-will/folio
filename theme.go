@@ -141,6 +141,7 @@ func svgIcon(body string) *ui.SVG {
 var (
 	icImport        = svgIcon(`<path d="M12 4v11m-4-3.5 4 4 4-4"/><path d="M4.5 16.5v2a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-2"/>`)
 	icBook          = svgIcon(`<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a2.5 2.5 0 0 1 0-5H20"/>`)
+	icChevronUp     = svgIcon(`<path d="m6.5 14.5 5.5-5.5 5.5 5.5"/>`)
 	icChevronDown   = svgIcon(`<path d="m6.5 9.5 5.5 5.5 5.5-5.5"/>`)
 	icChevronLeft   = svgIcon(`<path d="m14.5 6.5-5.5 5.5 5.5 5.5"/>`)
 	icChevronRight  = svgIcon(`<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>`)
@@ -272,7 +273,7 @@ func badgePill[V ui.StringValue](p palette, text V) {
 	ui.Row().Style(style.Height(20), style.Padding(0, 7), style.Radius(99), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Background(p.badgeBg), style.BorderWidth(1), style.BorderColor(p.rule)).Children(func() {
 		t := ui.Text(text).Style(style.FontSize(11), style.FontWeight(550), style.FontFeatures("tnum"), style.TextColor(p.quiet), style.SingleLine(true))
 		if s, ok := any(text).(string); !ok || hasDigit(s) {
-			t.ContentTransition(ctNumeric(false))
+			t.ContentTransition(ctNumeric)
 		}
 	})
 }
@@ -956,10 +957,6 @@ func renderPlainRichText(p palette, text string, fontSize, lineHeight float32, s
 
 func renderNoteRichText(p palette, text string, fontSize, lineHeight float32, selectable bool, opts richRenderOpts) {
 	renderRichContent(p, text, fontSize, lineHeight, selectable, opts)
-}
-
-func renderRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool) {
-	renderNoteRichBlock(p, blk, fallbackText, fontSize, lineHeight, selectable, richRenderOpts{})
 }
 
 func renderNoteRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool, opts richRenderOpts) {

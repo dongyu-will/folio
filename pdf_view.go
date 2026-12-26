@@ -55,7 +55,7 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		horizontalRule(p)
 		showNotesPane := func(w, h float32) {
 			if a.settings.LayoutMode() == notebook.LayoutOutline {
-				a.outlineView(p, w, h)
+				a.outlineView(p, w)
 				return
 			}
 			a.graph(p, w, h)
@@ -572,7 +572,7 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 			OnClick(func() { action(-1) }).Children(func() {
 			ui.Text(func() string {
 				return fmt.Sprintf("%d%%", int(scaleFn()*100+.5))
-			}).Style(s.FontSize(fontSz), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true)).ContentTransition(ctNumeric(false))
+			}).Style(s.FontSize(fontSz), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true)).ContentTransition(ctNumeric)
 		})
 		zoomBtn("zoom-in", icPlus, "放大"+suffix, a.tooltipFuncWithShortcutID("放大"+suffix, scZoomIn), func() { action(1.18) })
 		ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.rule), s.Margin(0, 2))
@@ -1296,7 +1296,7 @@ func (a *workspace) pdfNavigation(p palette, barMemo *ui.Memo[pdfNavLayout], wid
 			ui.Text(func() string {
 				return fmt.Sprintf("/ %d", getCount())
 			}).Style(s.SingleLine(true), s.FontSize(inputFont), s.TextColor(p.quiet), s.NoShrink(true)).
-				ContentTransition(ctNumeric(false))
+				ContentTransition(ctNumeric)
 		}
 		if rs.tiny {
 			ui.Column().Style(s.Align(s.Center), s.NoShrink(true)).Children(pageNumber)
@@ -1526,7 +1526,7 @@ func (a *workspace) pdfSearchPanel(p palette, widthFn func() float32) {
 			count += "+"
 		}
 		ui.Text(count).Style(s.FontSize(11.5), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true)).
-			ContentTransition(ctNumeric(false))
+			ContentTransition(ctNumeric)
 		designToolbarButton(p, icChevronLeft, "上一处", navBtnSz, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex - 1) }).
 			Style(touchHitSlop(touch, navBtnSz, navBtnSz))
 		designToolbarButton(p, icChevronRight, "下一处", navBtnSz, false, false, func() { a.jumpPDFSearchHit(a.pdf.searchIndex + 1) }).

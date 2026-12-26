@@ -1,6 +1,6 @@
 # MyGo v1.0.0-beta.16 Reactive UI for agents
 
-Folio is built on Go (`1.27.3`) and MyGo (`github.com/egoist/mygo v1.0.0-beta.16`) native UI (`ui` + `style`), **not** immediate-mode UI and **not** a webview. Views run **once** when a window opens; pattern-matching from immediate-mode render loops or mutating UI state off the main thread are the dominant bug sources.
+Folio is built on Go (`1.27.5`) and MyGo (`github.com/egoist/mygo v1.0.0-beta.16`) native UI (`ui` + `style`), **not** immediate-mode UI and **not** a webview. Views run **once** when a window opens; pattern-matching from immediate-mode render loops or mutating UI state off the main thread are the dominant bug sources.
 
 ## Three rules
 

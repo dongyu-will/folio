@@ -752,3 +752,131 @@ func BenchmarkPDFSearchAndThumbsIsolatedPool(b *testing.B) {
 	}
 	b.ReportMetric(float64(totalRenders.Milliseconds())/float64(b.N), "renders_ms/op")
 }
+
+func TestPDFDaemonSlotFor(t *testing.T) {
+	if got := pdfDaemonSlotFor(false); got != pdfDaemonForeground {
+		t.Fatalf("pdfDaemonSlotFor(false) = %p, want pdfDaemonForeground (%p)", got, pdfDaemonForeground)
+	}
+	if got := pdfDaemonSlotFor(true); got != pdfDaemonBackground {
+		t.Fatalf("pdfDaemonSlotFor(true) = %p, want pdfDaemonBackground (%p)", got, pdfDaemonBackground)
+	}
+}
+
+func TestSearchPDFDaemonEmptyPathGuardsAndDispatch(t *testing.T) {
+	ctx := context.Background()
+	if hits, ok := searchPDFDaemon(ctx, "", "/tmp/doc.pdf", "query", 10); ok || hits != nil {
+		t.Fatalf("expected empty renderer to return (nil, false), got (%v, %v)", hits, ok)
+	}
+	if hits, ok := searchPDFDaemon(ctx, "/bin/true", "", "query", 10); ok || hits != nil {
+		t.Fatalf("expected empty docPath to return (nil, false), got (%v, %v)", hits, ok)
+	}
+	if hits, ok := searchPDFDaemon(ctx, "", "", "query", 10); ok || hits != nil {
+		t.Fatalf("expected both empty to return (nil, false), got (%v, %v)", hits, ok)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "mock-search-helper")
+	src := `#!/bin/sh
+if [ "$1" = "--daemon" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *fail*)
+        printf '{"error":"boom"}\n'
+        ;;
+      *)
+        printf '{"count":4,"hits":[{"page":1,"snippet":"shared search"}]}\n'
+        ;;
+    esac
+  done
+fi
+`
+	if err := os.WriteFile(script, []byte(src), 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer closePDFRendererCache()
+
+	hits, ok := searchPDFDaemon(ctx, script, "/tmp/doc.pdf", "shared", 10)
+	if !ok || len(hits) != 1 || hits[0].Page != 1 || hits[0].Snippet != "shared search" {
+		t.Fatalf("unexpected searchPDFDaemon result: hits=%+v ok=%v", hits, ok)
+	}
+	if hits, ok := searchPDFDaemon(ctx, script, "/tmp/doc.pdf", "fail", 10); ok || hits != nil {
+		t.Fatalf("expected daemon error to return (nil, false), got (%+v, %v)", hits, ok)
+	}
+}
+
+func TestLookupPDFHelperBinaryPrecedence(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	resourcesRoot := t.TempDir()
+	exeDir := t.TempDir()
+	exePath := filepath.Join(exeDir, "folio.exe")
+
+	subdir := "windows"
+	binaryName := "mgnote-pdf.exe"
+
+	candidateRoot := filepath.Join(resourcesRoot, binaryName)
+	candidateRootSubdir := filepath.Join(resourcesRoot, subdir, binaryName)
+	candidateExeDir := filepath.Join(exeDir, binaryName)
+	candidateRel := filepath.Join("resources", subdir, binaryName)
+
+	writeCandidate := func(p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("bin"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Empty when no candidate exists.
+	if got := lookupPDFHelperBinary(resourcesRoot, exePath, subdir, binaryName); got != "" {
+		t.Fatalf("expected empty path when no binary exists, got %q", got)
+	}
+
+	// Populate all four tiers and verify strict precedence:
+	// resourcesRoot > resourcesRoot/<subdir> > filepath.Dir(exePath) > resources/<subdir>.
+	writeCandidate(candidateRel)
+	writeCandidate(candidateExeDir)
+	writeCandidate(candidateRootSubdir)
+	writeCandidate(candidateRoot)
+
+	if got := lookupPDFHelperBinary(resourcesRoot, exePath, subdir, binaryName); got != candidateRoot {
+		t.Fatalf("tier 1: got %q, want %q", got, candidateRoot)
+	}
+
+	if err := os.Remove(candidateRoot); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupPDFHelperBinary(resourcesRoot, exePath, subdir, binaryName); got != candidateRootSubdir {
+		t.Fatalf("tier 2: got %q, want %q", got, candidateRootSubdir)
+	}
+
+	if err := os.Remove(candidateRootSubdir); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupPDFHelperBinary(resourcesRoot, exePath, subdir, binaryName); got != candidateExeDir {
+		t.Fatalf("tier 3 (exe dir): got %q, want %q", got, candidateExeDir)
+	}
+
+	// Skipping exePath falls straight through to resources/<subdir>.
+	if got := lookupPDFHelperBinary(resourcesRoot, "", subdir, binaryName); got != candidateRel {
+		t.Fatalf("skip exe dir: got %q, want %q", got, candidateRel)
+	}
+
+	if err := os.Remove(candidateExeDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupPDFHelperBinary(resourcesRoot, exePath, subdir, binaryName); got != candidateRel {
+		t.Fatalf("tier 4 (relative resources): got %q, want %q", got, candidateRel)
+	}
+
+	// Empty resourcesRoot still resolves relative resources/<subdir>.
+	if got := lookupPDFHelperBinary("", "", subdir, binaryName); got != candidateRel {
+		t.Fatalf("empty resourcesRoot: got %q, want %q", got, candidateRel)
+	}
+}

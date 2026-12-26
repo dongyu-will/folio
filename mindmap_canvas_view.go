@@ -563,7 +563,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 									ui.Text(fmt.Sprint(secCount)).Style(
 										style.FontSize(10), style.FontWeight(650), style.FontFeatures("tnum"),
 										style.TextColor(ct.headerInk.Alpha(.75)), style.SingleLine(true),
-									).ContentTransition(ctNumeric(false))
+									).ContentTransition(ctNumeric)
 								})
 							})
 						}
@@ -951,7 +951,6 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 				if useSpatial {
 					nodeIDs := a.layoutCache.spatial.queryNodes(ui.Rect{X: point.X, Y: point.Y}, nodes)
 					for _, i := range slices.Backward(nodeIDs) {
-
 						n := nodes[i]
 						if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(pt) {
 							var path []string
@@ -981,7 +980,6 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 					}
 				} else {
 					for i, n := range slices.Backward(nodes) {
-
 						if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(pt) {
 							var path []string
 							if i < len(a.layoutCache.nodeTrails) {
@@ -994,7 +992,6 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 						}
 					}
 					for _, sec := range slices.Backward(sections) {
-
 						if sec.isLeafGroup || sec.id == "" {
 							continue
 						}
