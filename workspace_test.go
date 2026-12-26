@@ -142,10 +142,10 @@ func TestBlocksCoverBodyAndSanitizeExportName(t *testing.T) {
 	if n.BlocksCoverBody(n.Body) {
 		t.Fatal("edited note must not defer to original blocks")
 	}
-	if got := sanitizeExportName("高数/级数:总结*?"); got != "高数_级数_总结__" {
+	if got := notebook.SanitizeName("高数/级数:总结*?"); got != "高数_级数_总结__" {
 		t.Fatalf("unexpected sanitized filename: %q", got)
 	}
-	if got := sanitizeExportName("   "); got != "Folio" {
+	if got := notebook.SanitizeName("   "); got != "Folio" {
 		t.Fatalf("expected fallback name Folio, got %q", got)
 	}
 }

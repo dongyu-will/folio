@@ -623,7 +623,7 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 			}
 			usage := fmt.Sprintf("%d 本笔记本 · %d 条笔记", len(a.books), count)
 			if a.storageBytes > 0 {
-				usage += " · 已占用 " + formatByteSize(a.storageBytes)
+				usage += " · 已占用 " + notebook.FormatByteSize(a.storageBytes)
 			}
 			settingRow(p, compact, "整库备份与恢复", usage+" · 打包全部笔记本、手写批注、PDF 与设置；恢复将覆盖本地数据", func() {
 				ui.Row().Style(style.Gap(8), style.NoShrink(true)).Children(func() {
@@ -1035,7 +1035,7 @@ func updateStatusPresentation(p palette, st updateUIState, curVer string) (strin
 		}
 		if st.info != nil && st.info.Version != "" {
 			if st.info.APKSize > 0 {
-				return fmt.Sprintf("发现新版本 v%s（%s）", st.info.Version, formatByteSize(st.info.APKSize)), p.accent
+				return fmt.Sprintf("发现新版本 v%s（%s）", st.info.Version, notebook.FormatByteSize(st.info.APKSize)), p.accent
 			}
 			return fmt.Sprintf("发现新版本 v%s", st.info.Version), p.accent
 		}
@@ -1068,14 +1068,7 @@ func formatUpdateProgress(downloaded, total int64) string {
 	if downloaded <= 0 {
 		return "正在下载更新…"
 	}
-	switch {
-	case downloaded >= 1<<20:
-		return fmt.Sprintf("正在下载更新… %.1f MB", float64(downloaded)/(1<<20))
-	case downloaded >= 1<<10:
-		return fmt.Sprintf("正在下载更新… %.0f KB", float64(downloaded)/(1<<10))
-	default:
-		return fmt.Sprintf("正在下载更新… %d B", downloaded)
-	}
+	return "正在下载更新… " + notebook.FormatByteSize(downloaded)
 }
 
 func formatReleaseNotesPreview(raw string) string {

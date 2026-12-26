@@ -1,7 +1,6 @@
 package notebook
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,10 +30,7 @@ type Drawing struct {
 }
 
 func (s *Store) canvasPath(bookID string) string {
-	if topic := bookTopicID(bookID); topic != "" {
-		bookID = "topic:" + topic
-	}
-	return filepath.Join(s.dir, "drawings", fmt.Sprintf("%x.json", sha256.Sum256([]byte(bookID))))
+	return filepath.Join(s.dir, "drawings", drawingFileName(bookID))
 }
 
 // DrawingRecovery reports whether ReadDrawingWithRecovery salvaged a valid

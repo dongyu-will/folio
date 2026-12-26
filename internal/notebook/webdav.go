@@ -1444,7 +1444,7 @@ func sha256Hex(data []byte) string {
 }
 
 func drawingFileName(bookID string) string {
-	if topic := bookTopicID(bookID); topic != "" {
+	if topic := BookTopicID(bookID); topic != "" {
 		bookID = "topic:" + topic
 	}
 	return fmt.Sprintf("%x.json", sha256.Sum256([]byte(bookID)))

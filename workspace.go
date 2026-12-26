@@ -898,7 +898,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 	if a.bookID != book.ID {
 		prevSelected := a.selected
 		prevTrail := a.activeTrail
-		sameTopic := bookTopicKey(a.bookID) != "" && bookTopicKey(a.bookID) == bookTopicKey(book.ID)
+		sameTopic := notebook.BookTopicID(a.bookID) != "" && notebook.BookTopicID(a.bookID) == notebook.BookTopicID(book.ID)
 		a.bookID = book.ID
 		a.canvasReady = false
 		a.resetExpanded()
@@ -937,14 +937,6 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 			}
 		}
 	}
-}
-
-func bookTopicKey(id string) string {
-	_, topic, ok := strings.Cut(id, "/")
-	if !ok {
-		return ""
-	}
-	return topic
 }
 
 func (a *workspace) firstNote() string {
