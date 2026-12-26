@@ -3,7 +3,11 @@ package main
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestRecognizeShapeBasics(t *testing.T) {
@@ -279,6 +283,129 @@ func TestErasePartialSplits2PointLineIntoTwo2PointFragments(t *testing.T) {
 	}
 }
 
+func TestPartialEraserRepeatedTapNoOpAndUndo(t *testing.T) {
+	orig := inkStroke{
+		Width: 2,
+		Points: []inkPoint{
+			{X: 0, Y: 50, Pressure: 1},
+			{X: 100, Y: 50, Pressure: 1},
+		},
+	}
+	app := &workspace{bookID: "test-book"}
+	app.drawing.tool = partialEraser
+	app.drawing.data.Ink = []inkStroke{orig}
+
+	tap := func(at time.Time, p inkPoint) {
+		t.Helper()
+		press := ui.PointerEvent{Kind: ui.PointerPress, Pointer: ui.PointerPen, Button: 0}
+		release := ui.PointerEvent{Kind: ui.PointerRelease, Pointer: ui.PointerPen, Button: 0}
+		if !app.inkInput(press, at, "", p, 1, true) {
+			t.Fatal("expected pen press to be accepted by partialEraser")
+		}
+		if !app.inkInput(release, at.Add(16*time.Millisecond), "", p, 1, true) {
+			t.Fatal("expected pen release to be accepted by partialEraser")
+		}
+	}
+
+	base := time.Now()
+	center := inkPoint{X: 50, Y: 50, Pressure: 1}
+	tap(base, center)
+
+	if len(app.drawing.undo) != 1 {
+		t.Fatalf("expected undo depth 1 after first partial erase, got %d", len(app.drawing.undo))
+	}
+	if len(app.drawing.data.Ink) != 2 {
+		t.Fatalf("expected 2 fragments after first tap, got %d: %+v", len(app.drawing.data.Ink), app.drawing.data.Ink)
+	}
+	afterFirst := slices.Clone(app.drawing.data.Ink)
+	revAfterFirst := app.drawing.canvas.bounds.revision
+
+	// Second and third taps at the exact same gap must be no-ops and must not push undo entries.
+	tap(base.Add(100*time.Millisecond), center)
+	tap(base.Add(200*time.Millisecond), center)
+
+	if len(app.drawing.undo) != 1 {
+		t.Fatalf("expected undo depth to remain 1 after repeated taps, got %d", len(app.drawing.undo))
+	}
+	if !slices.EqualFunc(app.drawing.data.Ink, afterFirst, inkStrokeEqual) {
+		t.Fatalf("expected drawing unchanged after repeated taps: got %+v want %+v", app.drawing.data.Ink, afterFirst)
+	}
+	// Cached bounds should have been updated once for the 2 fragments and reused on the third tap.
+	if len(app.drawing.canvas.bounds.boxes) != 2 {
+		t.Fatalf("expected 2 cached bounds boxes, got %d", len(app.drawing.canvas.bounds.boxes))
+	}
+	if app.drawing.canvas.bounds.revision > revAfterFirst+1 {
+		t.Fatalf("expected cached bounds to be reused across no-op taps: rev=%d afterFirst=%d", app.drawing.canvas.bounds.revision, revAfterFirst)
+	}
+
+	// One undo must restore the original line.
+	app.stepDrawing(true)
+	if len(app.drawing.undo) != 0 {
+		t.Fatalf("expected undo depth 0 after one undo, got %d", len(app.drawing.undo))
+	}
+	if len(app.drawing.data.Ink) != 1 || !inkStrokeEqual(app.drawing.data.Ink[0], orig) {
+		t.Fatalf("expected original line restored after one undo: got %+v want %+v", app.drawing.data.Ink, orig)
+	}
+}
+
+func TestPartialEraserTangentAndRepeatedCuts(t *testing.T) {
+	// 1. Exact interior tangent on horizontal line: radius 9 + width 2/2 = 10, center (50, 60) touches (50, 50).
+	horiz := inkStroke{Width: 2, Points: []inkPoint{{X: 0, Y: 50, Pressure: 1}, {X: 100, Y: 50, Pressure: 1}}}
+	if got, changed := eraseStrokes([]inkStroke{horiz}, []inkPoint{{X: 50, Y: 60}}, 9, false); changed || len(got) != 1 || !inkStrokeEqual(got[0], horiz) {
+		t.Fatalf("interior horizontal tangent should be a no-op: changed=%v got=%+v", changed, got)
+	}
+	// Whole-stroke eraser still treats exact tangent (dist == r) as a hit.
+	if got, changed := eraseStrokes([]inkStroke{horiz}, []inkPoint{{X: 50, Y: 60}}, 9, true); !changed || len(got) != 0 {
+		t.Fatalf("whole-stroke eraser should still erase on exact tangent: changed=%v got=%+v", changed, got)
+	}
+
+	// 2. Exact diagonal tangent (3-4-5 right triangle): (0,0)->(60,80), midpoint (30,40), center (22,46) at distance 10.
+	diagTangent := inkStroke{Width: 2, Points: []inkPoint{{X: 0, Y: 0, Pressure: 0.4}, {X: 60, Y: 80, Pressure: 0.8}}}
+	if got, changed := eraseStrokes([]inkStroke{diagTangent}, []inkPoint{{X: 22, Y: 46}}, 9, false); changed || len(got) != 1 || !inkStrokeEqual(got[0], diagTangent) {
+		t.Fatalf("interior diagonal tangent should be a no-op: changed=%v got=%+v", changed, got)
+	}
+
+	// 3. Exact vertex tangent on multi-segment polyline: shared vertex (40,50) at distance 10 from (50,50).
+	corner := inkStroke{Width: 2, Points: []inkPoint{{X: 0, Y: 50, Pressure: 1}, {X: 40, Y: 50, Pressure: 1}, {X: 40, Y: 100, Pressure: 1}}}
+	if got, changed := eraseStrokes([]inkStroke{corner}, []inkPoint{{X: 50, Y: 50}}, 9, false); changed || len(got) != 1 || !inkStrokeEqual(got[0], corner) {
+		t.Fatalf("vertex tangent should be a no-op: changed=%v got=%+v", changed, got)
+	}
+
+	// 4. Repeated identical cuts on a diagonal stroke with offset coordinates and varying pressure.
+	diag := inkStroke{
+		Width: 2,
+		Points: []inkPoint{
+			{X: 1000, Y: 1000, Pressure: 0.2},
+			{X: 1050, Y: 1036.5, Pressure: 0.8},
+		},
+	}
+	tapPt := []inkPoint{{X: 1025, Y: 1018.25}}
+	cut1, changed := eraseStrokes([]inkStroke{diag}, tapPt, 9, false)
+	if !changed || len(cut1) != 2 {
+		t.Fatalf("expected first diagonal cut to split into 2 fragments, changed=%v got=%+v", changed, cut1)
+	}
+	if cut1[0].Points[1].Pressure <= 0.2 || cut1[0].Points[1].Pressure >= 0.8 ||
+		cut1[1].Points[0].Pressure <= cut1[0].Points[1].Pressure || cut1[1].Points[0].Pressure >= 0.8 {
+		t.Fatalf("expected interpolated pressures along diagonal cut: left=%+v right=%+v", cut1[0].Points, cut1[1].Points)
+	}
+	for repeat := 2; repeat <= 3; repeat++ {
+		cutN, changedN := eraseStrokes(cut1, tapPt, 9, false)
+		if changedN || !slices.EqualFunc(cutN, cut1, inkStrokeEqual) {
+			t.Fatalf("diagonal repeated cut #%d should be a no-op: changed=%v got=%+v want=%+v", repeat, changedN, cutN, cut1)
+		}
+	}
+
+	// 5. Repeated identical swipe trail across a line.
+	swipe := []inkPoint{{X: 50, Y: 0}, {X: 50, Y: 100}}
+	swiped1, changed := eraseStrokes([]inkStroke{horiz}, swipe, 9, false)
+	if !changed || len(swiped1) != 2 {
+		t.Fatalf("expected first swipe to split line into 2 fragments, changed=%v got=%+v", changed, swiped1)
+	}
+	if swiped2, changed2 := eraseStrokes(swiped1, swipe, 9, false); changed2 || !slices.EqualFunc(swiped2, swiped1, inkStrokeEqual) {
+		t.Fatalf("repeated swipe across existing gap should be a no-op: changed=%v got=%+v", changed2, swiped2)
+	}
+}
+
 func TestEraseSinglePointStrokesAndTaps(t *testing.T) {
 	dotHit := inkStroke{Width: 4, Points: []inkPoint{{X: 50, Y: 50, Pressure: 0.5}}}
 	dotMiss := inkStroke{Width: 4, Points: []inkPoint{{X: 200, Y: 50, Pressure: 0.5}}}
@@ -538,8 +665,11 @@ func FuzzAnalyticEraseAndLasso(f *testing.F) {
 
 		_, wholeHit := eraseStrokes([]inkStroke{st}, trail, r, true)
 		gotPartial, partialHit := eraseStrokes([]inkStroke{st}, trail, r, false)
-		if wholeHit != partialHit {
-			t.Fatalf("wholeHit=%v != partialHit=%v for st=%+v trail=%+v r=%v", wholeHit, partialHit, st.Points, trail, r)
+		if partialHit && !wholeHit {
+			t.Fatalf("partialHit=true without wholeHit for st=%+v trail=%+v r=%v", st.Points, trail, r)
+		}
+		if !partialHit && (len(gotPartial) != 1 || !inkStrokeEqual(gotPartial[0], st)) {
+			t.Fatalf("partialHit=false mutated stroke: got=%+v want=%+v", gotPartial, st)
 		}
 
 		// Any interior reference sample strictly inside (r + width/2 - 0.5) must be detected.
@@ -548,8 +678,8 @@ func FuzzAnalyticEraseAndLasso(f *testing.F) {
 			refInner := refSampleStroke(st.Points, 0.5, func(p inkPoint) bool {
 				return distanceToSegment(p, trail[0], trail[1]) <= effR-0.5
 			})
-			if refInner && !wholeHit {
-				t.Fatalf("reference interior hit missed: st=%+v trail=%+v r=%v", st.Points, trail, r)
+			if refInner && (!wholeHit || !partialHit) {
+				t.Fatalf("reference interior hit missed: wholeHit=%v partialHit=%v st=%+v trail=%+v r=%v", wholeHit, partialHit, st.Points, trail, r)
 			}
 		}
 

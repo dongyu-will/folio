@@ -546,6 +546,15 @@ func strokeHitsTrail(pts []inkPoint, segs []trailSeg, sweep inkBox, r float32, r
 	return false
 }
 
+func pointNearEndpoint(p, end inkPoint) bool {
+	if p == end {
+		return true
+	}
+	scale := max(abs(end.X), max(abs(end.Y), 1))
+	tol := float64(scale) * 2.5e-7
+	return math.Abs(float64(p.X-end.X)) <= tol && math.Abs(float64(p.Y-end.Y)) <= tol
+}
+
 func eraseStrokes(strokes []inkStroke, trail []inkPoint, radius float32, whole bool) ([]inkStroke, bool) {
 	return eraseStrokesWithBounds(strokes, nil, trail, radius, whole)
 }
@@ -649,13 +658,6 @@ func eraseStrokesWithBounds(strokes []inkStroke, boxes []ui.Rect, trail []inkPoi
 				}
 				continue
 			}
-			if !strokeHit {
-				strokeHit = true
-				changed = true
-				if j > 0 {
-					fragment = slices.Clone(pts[:j+1])
-				}
-			}
 			// Sort excluded intervals by t0 (insertion sort for small slices).
 			for k := 1; k < len(excluded); k++ {
 				cur := excluded[k]
@@ -679,11 +681,43 @@ func eraseStrokesWithBounds(strokes []inkStroke, boxes []ui.Rect, trail []inkPoi
 					merged = append(merged, iv)
 				}
 			}
-			if merged[0].t0 <= eps {
+			// Drop zero-width/tangent touches and sub-ULP endpoint touches
+			// that would leave the segment geometry unchanged.
+			active := merged[:0]
+			for _, iv := range merged {
+				if iv.t1-iv.t0 <= eps {
+					continue
+				}
+				if iv.t0 <= eps && iv.t1 < 1-eps && pointNearEndpoint(pointOn(a, b, float32(iv.t1)), a) {
+					continue
+				}
+				if iv.t0 > eps && iv.t1 >= 1-eps && pointNearEndpoint(pointOn(a, b, float32(iv.t0)), b) {
+					continue
+				}
+				active = append(active, iv)
+			}
+			if len(active) == 0 {
+				if strokeHit {
+					if len(fragment) == 0 {
+						fragment = append(fragment, a, b)
+					} else {
+						fragment = append(fragment, b)
+					}
+				}
+				continue
+			}
+			if !strokeHit {
+				strokeHit = true
+				changed = true
+				if j > 0 {
+					fragment = slices.Clone(pts[:j+1])
+				}
+			}
+			if active[0].t0 <= eps {
 				flush()
 			}
 			cursor := 0.0
-			for _, iv := range merged {
+			for _, iv := range active {
 				if iv.t0 > cursor+eps {
 					startPt := a
 					if cursor > 0 {
@@ -722,7 +756,10 @@ func eraseStrokesWithBounds(strokes []inkStroke, boxes []ui.Rect, trail []inkPoi
 			flush()
 		}
 	}
-	return result, changed
+	if !changed {
+		return strokes, false
+	}
+	return result, true
 }
 
 type polyEdge struct {
