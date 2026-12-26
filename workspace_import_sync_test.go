@@ -893,3 +893,132 @@ func TestApplyRestoredLibraryResetsInkAndReloadsSameBookOrTopic(t *testing.T) {
 		})
 	}
 }
+func TestMultiDBPreviewRollbackRestoresOriginalLibrary(t *testing.T) {
+	origBook := notebook.Book{
+		ID:    "orig-book",
+		Title: "原始笔记本",
+		Roots: []string{"n0"},
+		Notes: []notebook.Note{{ID: "n0", Title: "原始节点"}},
+	}
+	preview1Book := notebook.Book{
+		ID:    "preview-db-1",
+		Title: "预览数据库一",
+		Roots: []string{"p1"},
+		Notes: []notebook.Note{{ID: "p1", Title: "预览一"}},
+	}
+	preview2Book := notebook.Book{
+		ID:    "preview-db-2",
+		Title: "预览数据库二",
+		Roots: []string{"p2"},
+		Notes: []notebook.Note{{ID: "p2", Title: "预览二"}},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		importErr error
+	}{
+		{name: "cancel after second preview", importErr: context.Canceled},
+		{name: "error after second preview", importErr: errors.New("无法解析笔记包")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &workspace{store: notebook.NewStore(t.TempDir())}
+			app.postUI = func(fn func()) { fn() }
+			app.setLibrary(notebook.Library{Books: []notebook.Book{origBook}}, origBook.ID)
+
+			app.importFileFn = func(path string, preview func(notebook.ImportResult)) (notebook.ImportResult, error) {
+				preview(notebook.ImportResult{
+					Library: notebook.Library{Books: []notebook.Book{origBook, preview1Book}},
+					BookID:  preview1Book.ID,
+				})
+				preview(notebook.ImportResult{
+					Library: notebook.Library{Books: []notebook.Book{origBook, preview1Book, preview2Book}},
+					BookID:  preview2Book.ID,
+				})
+				return notebook.ImportResult{}, tc.importErr
+			}
+
+			finish := app.importPathWithOptions("/synthetic/multi.marginpkg", false)
+			finish()
+
+			if app.bookID != origBook.ID {
+				t.Fatalf("expected bookID restored to %q, got %q", origBook.ID, app.bookID)
+			}
+			if len(app.books) != 1 || app.books[0].ID != origBook.ID {
+				t.Fatalf("expected original library restored, got %+v", app.books)
+			}
+		})
+	}
+}
+
+func TestCancelImportCleansUpQueuedStagedFiles(t *testing.T) {
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.postUI = func(fn func()) { fn() }
+
+	stagedDir := filepath.Join(t.TempDir(), "margin-open-1")
+	if err := os.MkdirAll(stagedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stagedFile := filepath.Join(stagedDir, "queued.marginpkg")
+	if err := os.WriteFile(stagedFile, []byte("staged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	keepDir := t.TempDir()
+	userFile := filepath.Join(keepDir, "user.marginpkg")
+	if err := os.WriteFile(userFile, []byte("user"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	canceled := false
+	app.importMu.Lock()
+	app.importCancel = func() { canceled = true }
+	app.importPaths = []queuedImport{
+		{path: stagedFile, cleanup: true},
+		{path: userFile, cleanup: false},
+	}
+	app.importMu.Unlock()
+
+	app.cancelImport()
+
+	if !canceled {
+		t.Fatal("expected cancelImport to invoke active importCancel")
+	}
+	if _, err := os.Stat(stagedFile); !os.IsNotExist(err) {
+		t.Fatalf("expected queued cleanup=true staged file removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(stagedDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty parent directory of staged file removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(userFile); err != nil {
+		t.Fatalf("expected non-cleanup user file preserved, err=%v", err)
+	}
+}
+
+func TestFriendlyErrorMapsArchiveLimitErrors(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{
+			raw:  "无法导入 PDF secret.pdf：压缩包内的单个文件体积超出安全上限，已取消导入",
+			want: "压缩包内的单个文件体积超出安全上限，已取消导入",
+		},
+		{
+			raw:  "无法导入 PDF secret.pdf：压缩包解压后的总大小超出安全上限，已取消导入",
+			want: "压缩包解压后的总大小超出安全上限，已取消导入",
+		},
+		{
+			raw:  "无法导入 PDF secret.pdf：压缩包文件大小声明异常或已损坏，已取消导入",
+			want: "压缩包文件大小声明异常或已损坏，请重新导出后再试",
+		},
+	}
+	for _, tc := range cases {
+		got := friendlyError(errors.New(tc.raw))
+		if got != tc.want {
+			t.Fatalf("friendlyError(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if strings.Contains(got, "secret.pdf") {
+			t.Fatalf("friendlyError leaked filename: %q", got)
+		}
+	}
+}

@@ -1028,8 +1028,8 @@ func TestDirectRGBACompositingOverBaseClip(t *testing.T) {
 	// 2. Build a solid blue (#0080ff) 100x100 base clip PNG and composite ink directly over it
 	//    via BOTH unshared in-place path and shared memoized path.
 	base := image.NewNRGBA(image.Rect(0, 0, 100, 100))
-	for y := 0; y < 100; y++ {
-		for x := 0; x < 100; x++ {
+	for y := range 100 {
+		for x := range 100 {
 			base.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0x80, B: 0xff, A: 0xff})
 		}
 	}
@@ -1047,7 +1047,7 @@ func TestDirectRGBACompositingOverBaseClip(t *testing.T) {
 		{name: "shared-memoized-rgba", counts: map[inkCacheKey]int{key: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := newMediaImport(context.Background(), "", nil)
+			m := newMediaImportWithCtx(context.Background(), "", nil)
 			m.sources["clip"] = &sourceBlob{data: baseBuf.Bytes()}
 			m.sources["draw"] = &sourceBlob{data: pk}
 			m.inkCounts = tc.counts
@@ -1120,8 +1120,8 @@ func TestSharedCompositedDrawingProducesSingleDeterministicMediaHash(t *testing.
 	// marker and antialiased pen edges that previously split hashes between
 	// Consumer 1 (premul RGBA) and Consumers 2..N (decoded PNG NRGBA).
 	base := image.NewNRGBA(image.Rect(0, 0, 100, 100))
-	for y := 0; y < 100; y++ {
-		for x := 0; x < 100; x++ {
+	for y := range 100 {
+		for x := range 100 {
 			base.SetNRGBA(x, y, color.NRGBA{R: 0x20, G: 0x70, B: 0xe0, A: 0xff})
 		}
 	}
@@ -1268,7 +1268,7 @@ func TestReadMediaFilteredTwoPhaseAndWithoutRowID(t *testing.T) {
 			store := NewStore(filepath.Join(tmp, "store"))
 			sink := store.newMediaSink()
 			defer sink.cleanup()
-			media := newMediaImport(context.Background(), "", sink)
+			media := newMediaImportWithCtx(context.Background(), "", sink)
 			if err := readMediaFiltered(context.Background(), db, media, plan); err != nil {
 				t.Fatal(err)
 			}
@@ -1299,7 +1299,7 @@ func TestSourceRefCountingAndDynamicTimeout(t *testing.T) {
 		t.Fatalf("expected capped 15m timeout, got %v", got)
 	}
 
-	media := newMediaImport(context.Background(), "", nil)
+	media := newMediaImportWithCtx(context.Background(), "", nil)
 	media.sources["shared-img"] = &sourceBlob{data: makePNG(t, 8, 8, 3)}
 	media.sources["unique-img"] = &sourceBlob{data: makePNG(t, 8, 8, 4)}
 	notes := []rawSourceNote{
@@ -1311,7 +1311,7 @@ func TestSourceRefCountingAndDynamicTimeout(t *testing.T) {
 	if media.sources["shared-img"].rem.Load() != 2 || media.sources["unique-img"].rem.Load() != 1 {
 		t.Fatalf("unexpected refcounts: shared=%d unique=%d", media.sources["shared-img"].rem.Load(), media.sources["unique-img"].rem.Load())
 	}
-	attachNotesParallel(notes, media)
+	attachNotesParallel(context.Background(), notes, media)
 	if media.err() != nil {
 		t.Fatal(media.err())
 	}
@@ -1732,7 +1732,7 @@ exit 1
 
 	t.Run("timeout_kills_only_stalled_worker_and_falls_back_to_go", func(t *testing.T) {
 		origTimeout := inkRenderTimeout
-		inkRenderTimeout = 150 * time.Millisecond
+		inkRenderTimeout = 250 * time.Millisecond
 		t.Cleanup(func() { inkRenderTimeout = origTimeout })
 
 		tmp := t.TempDir()
@@ -1759,8 +1759,8 @@ exit 1
 		script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--daemon" ]; then
   echo "$$" >> '%s'
-  printf 'READY\n'
   size=$(wc -c < '%s' | tr -d ' ')
+  printf 'READY\n'
   while IFS=' ' read -r w h px len; do
     if [ -n "$len" ] && [ "$len" -gt 0 ]; then
       dd bs=1 count="$len" of=/dev/null 2>/dev/null
@@ -2026,7 +2026,7 @@ exit 1
 	})
 
 	t.Run("ink_pool_is_lazily_initialized", func(t *testing.T) {
-		m := newMediaImport(context.Background(), "/nonexistent/mgnote-ink", nil)
+		m := newMediaImportWithCtx(context.Background(), "/nonexistent/mgnote-ink", nil)
 		if m.inkPool != nil {
 			t.Fatal("expected inkPool to be nil until first external ink render")
 		}

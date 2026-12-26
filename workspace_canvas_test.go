@@ -594,7 +594,7 @@ func TestBatch3VirtualizationAndReactiveGuards(t *testing.T) {
 	const totalNotes = 400
 	roots := make([]string, totalNotes)
 	notes := make([]notebook.Note, totalNotes)
-	for i := 0; i < totalNotes; i++ {
+	for i := range totalNotes {
 		id := fmt.Sprintf("n%d", i)
 		roots[i] = id
 		notes[i] = notebook.Note{

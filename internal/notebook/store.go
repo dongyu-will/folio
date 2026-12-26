@@ -41,15 +41,16 @@ type bookEntry struct {
 }
 
 type Store struct {
-	dir             string
-	mu              sync.Mutex
-	rev             uint64
-	settingsMu      sync.Mutex
-	drawingMu       sync.Mutex
-	drawingJournals map[string]drawingJournal
-	inkRenderer     string
-	inFlightMu      sync.Mutex
-	inFlightMedia   map[string]int
+	dir               string
+	mu                sync.Mutex
+	rev               uint64
+	settingsMu        sync.Mutex
+	drawingMu         sync.Mutex
+	drawingJournals   map[string]drawingJournal
+	inkRenderer       string
+	inFlightMu        sync.Mutex
+	inFlightMedia     map[string]int
+	inFlightDocuments map[string]int
 }
 
 type ImportResult struct {
@@ -351,7 +352,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			opts.Preview(ImportResult{Library: library, BookID: books[0].ID})
 		}
 	}
-	books, files, configs, err := readMarginNoteWithCtx(opts.Ctx, path, s.inkRenderer, sink, showText, opts.OnProgress)
+	books, files, configs, err := readMarginNoteWithCtx(opts.Ctx, path, s.dir, s.inkRenderer, sink, showText, opts.OnProgress)
 	if err != nil {
 		return ImportResult{}, err
 	}
@@ -372,16 +373,31 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			})
 		}
 	}
+	var createdDocIDs []string
+	var trackedDocs []Document
+	releaseDocs := func() {
+		for _, d := range trackedDocs {
+			s.releaseInFlightDocument(d.ID)
+		}
+		trackedDocs = nil
+	}
+	defer releaseDocs()
 	if needPDFs {
-		documents, err := s.importPackagePDFs(opts.Ctx, path, configs, opts.OnProgress)
+		var documents []Document
+		documents, createdDocIDs, err = s.importPackagePDFs(opts.Ctx, path, configs, opts.OnProgress)
 		if err != nil {
-			s.mu.Lock()
-			if lib, readErr := s.read(); readErr == nil {
-				s.gcDocuments(lib.Books)
+			if len(createdDocIDs) > 0 {
+				s.mu.Lock()
+				var liveBooks []Book
+				if lib, readErr := s.read(); readErr == nil {
+					liveBooks = lib.Books
+				}
+				s.cleanupCreatedDocuments(createdDocIDs, liveBooks)
+				s.mu.Unlock()
 			}
-			s.mu.Unlock()
 			return ImportResult{}, err
 		}
+		trackedDocs = documents
 		for i := range books {
 			books[i].Documents = documents
 			books[i].PDFsScanned = true
@@ -393,8 +409,11 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 
 	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
+		releaseDocs()
+		s.cleanupCreatedDocuments(createdDocIDs, nil)
 		return ImportResult{}, err
 	}
+	persistedBooks := slices.Clone(library.Books)
 	result := ImportResult{BookID: books[0].ID}
 	resultBookID := ""
 	dirty := make(map[string]bool)
@@ -477,19 +496,38 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	}
 
 	if changed {
+		wroteMedia := sink.hasCreated()
 		if len(files) > 0 {
 			if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
+				releaseDocs()
+				s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 				return ImportResult{}, err
 			}
 			for name, data := range files {
-				if _, err := writeImmutableFile(s.MediaPath(name), data); err != nil {
+				created, err := writeImmutableFile(s.MediaPath(name), data)
+				if err != nil {
+					releaseDocs()
+					s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 					return ImportResult{}, err
+				}
+				if created {
+					wroteMedia = true
 				}
 			}
 		}
+		if wroteMedia {
+			if err := syncDirFn(s.mediaDir()); err != nil {
+				releaseDocs()
+				s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
+				return ImportResult{}, err
+			}
+		}
 		if err := s.writeAllShards(library, dirty); err != nil {
+			releaseDocs()
+			s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 			return ImportResult{}, err
 		}
+		releaseDocs()
 		for _, oldFile := range staleBookFiles {
 			_ = os.Remove(filepath.Join(s.booksDir(), oldFile))
 		}
@@ -499,9 +537,8 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 		}
 	} else {
 		sink.finalize(nil)
-		if needPDFs {
-			s.gcDocuments(library.Books)
-		}
+		releaseDocs()
+		s.cleanupCreatedDocuments(createdDocIDs, library.Books)
 	}
 	result.Library = library
 	return result, nil
@@ -1303,13 +1340,37 @@ type ExcerptNoteInput struct {
 // AddExcerptNote creates a persisted Note for a PDF box excerpt, saving its
 // cropped PNG clip into media/ and attaching its normalized highlight region.
 func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string, error) {
-	var clipName string
+	var (
+		clipName    string
+		clipPath    string
+		clipCreated bool
+		clipTracked bool
+		persisted   bool
+	)
+	releaseClip := func() {
+		if !clipTracked {
+			return
+		}
+		clipTracked = false
+		if !persisted && clipCreated {
+			s.releaseInFlightMediaAndRemove(clipName, clipPath)
+			return
+		}
+		s.releaseInFlightMedia(clipName)
+	}
+	defer releaseClip()
+
 	if len(in.ClipPNG) > 0 {
 		if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
 			return Book{}, "", err
 		}
 		clipName = fmt.Sprintf("%x.png", sha256.Sum256(in.ClipPNG))
-		if _, err := writeImmutableFile(filepath.Join(s.mediaDir(), clipName), in.ClipPNG); err != nil {
+		clipPath = filepath.Join(s.mediaDir(), clipName)
+		s.addInFlightMedia(clipName)
+		clipTracked = true
+		var err error
+		clipCreated, err = writeSyncedImmutableFile(clipPath, in.ClipPNG)
+		if err != nil {
 			return Book{}, "", err
 		}
 	}
@@ -1373,6 +1434,8 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string
 	if err := s.writeBook(book); err != nil {
 		return Book{}, "", err
 	}
+	persisted = true
+	releaseClip()
 	return book, noteID, nil
 }
 
@@ -1447,6 +1510,23 @@ func (s *Store) releaseInFlightMedia(name string) int {
 	}
 	s.inFlightMedia[name] = n
 	return n
+}
+
+func (s *Store) releaseInFlightMediaAndRemove(name, path string) {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if s.inFlightMedia == nil {
+		return
+	}
+	n := s.inFlightMedia[name] - 1
+	if n <= 0 {
+		delete(s.inFlightMedia, name)
+		if path != "" {
+			_ = os.Remove(path)
+		}
+		return
+	}
+	s.inFlightMedia[name] = n
 }
 
 func (s *Store) isInFlightMedia(name string) bool {
@@ -1525,6 +1605,12 @@ func (w *storeMediaSink) save(name string, data []byte) error {
 	close(ch)
 	w.mu.Unlock()
 	return err
+}
+
+func (w *storeMediaSink) hasCreated() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.created) > 0
 }
 
 func (w *storeMediaSink) finalize(referenced map[string]bool) {
@@ -1634,16 +1720,31 @@ func indexNote(book *Book, id string) int {
 	return slices.IndexFunc(book.Notes, func(note Note) bool { return note.ID == id })
 }
 
+var (
+	syncDirFn  = syncDir
+	syncFileFn = func(f *os.File) error { return f.Sync() }
+)
+
 // writeImmutableFile atomically writes a content-addressed media blob without
-// per-file fsync, skipping the write when the immutable target already exists.
-// Returns created=true only when this call newly created the file on disk.
+// per-file fsync so batch imports can flush media/ once before committing
+// shards and index.json. Returns created=true only when newly created on disk.
 func writeImmutableFile(path string, data []byte) (created bool, err error) {
+	return writeImmutableFileWithSync(path, data, false)
+}
+
+// writeSyncedImmutableFile atomically writes and syncs a single content-addressed
+// media blob and its parent directory, skipping both when the target exists.
+func writeSyncedImmutableFile(path string, data []byte) (created bool, err error) {
+	return writeImmutableFileWithSync(path, data, true)
+}
+
+func writeImmutableFileWithSync(path string, data []byte, sync bool) (created bool, err error) {
 	if _, err := os.Stat(path); err == nil {
 		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if err := writeAtomicFile(path, ".mgnote-media-*", data, false); err != nil {
+	if err := writeAtomicFile(path, ".mgnote-media-*", data, sync); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1663,13 +1764,21 @@ func writeAtomicFile(path, pattern string, data []byte, sync bool) error {
 	_, writeErr := f.Write(data)
 	var syncErr error
 	if sync {
-		syncErr = f.Sync()
+		syncErr = syncFileFn(f)
 	}
 	if err := errors.Join(writeErr, syncErr, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if sync {
+		return syncDirFn(filepath.Dir(path))
+	}
+	return nil
 }
+
+var osTempDirFn = os.TempDir
 
 // CleanupStaleTempFiles removes leftover temporary files created by aborted
 // imports or atomic writes older than maxAge.
@@ -1714,6 +1823,27 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 			}
 			if !info.ModTime().After(cutoff) {
 				_ = os.Remove(filepath.Join(dir, name))
+			}
+		}
+	}
+	// Sweep legacy .marginnotes temp databases created in os.TempDir() by earlier versions.
+	if tmpDir := osTempDirFn(); tmpDir != "" {
+		if entries, err := os.ReadDir(tmpDir); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				name := entry.Name()
+				if !strings.HasPrefix(name, "mgnote-import-") || !strings.HasSuffix(name, ".sqlite") {
+					continue
+				}
+				info, err := entry.Info()
+				if err != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				if !info.ModTime().After(cutoff) {
+					_ = os.Remove(filepath.Join(tmpDir, name))
+				}
 			}
 		}
 	}

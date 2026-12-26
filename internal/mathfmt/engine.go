@@ -6,8 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -294,13 +295,8 @@ func canonicalPaletteKey(palette map[string]string) string {
 	if len(palette) == 0 {
 		return ""
 	}
-	keys := make([]string, 0, len(palette))
-	for k := range palette {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	var sb strings.Builder
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(palette)) {
 		sb.WriteString(k)
 		sb.WriteByte('=')
 		sb.WriteString(palette[k])

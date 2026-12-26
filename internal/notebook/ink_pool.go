@@ -16,7 +16,10 @@ import (
 	"time"
 )
 
-var inkRenderTimeout = 3 * time.Second
+var (
+	inkStartTimeout  = 3 * time.Second
+	inkRenderTimeout = 3 * time.Second
+)
 
 const maxInkResponseBytes = 64 << 20
 
@@ -115,6 +118,8 @@ func (s *inkWorkerSlot) ensureStarted(ctx context.Context, renderer string, allo
 			return inkStartResult{}
 		}
 	}
+	startCtx, cancel := context.WithTimeout(ctx, inkStartTimeout)
+	defer cancel()
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		s.mu.Unlock()
@@ -194,13 +199,13 @@ func (s *inkWorkerSlot) ensureStarted(ctx context.Context, renderer string, allo
 		}
 		s.mu.Unlock()
 		return res
-	case <-ctx.Done():
+	case <-startCtx.Done():
 		done := s.killLocked()
 		s.mu.Unlock()
 		if done != nil {
 			<-done
 		}
-		return inkStartResult{err: ctx.Err()}
+		return inkStartResult{err: startCtx.Err()}
 	}
 }
 
@@ -217,6 +222,8 @@ func (s *inkWorkerSlot) exchange(ctx context.Context, renderer string, data []by
 	if startRes := s.ensureStarted(ctx, renderer, false); startRes.err != nil {
 		return inkExchangeResult{err: startRes.err}
 	}
+	renderCtx, cancel := context.WithTimeout(ctx, inkRenderTimeout)
+	defer cancel()
 
 	s.mu.Lock()
 	if s.cmd == nil || s.stdin == nil || s.reader == nil {
@@ -287,13 +294,13 @@ func (s *inkWorkerSlot) exchange(ctx context.Context, renderer string, data []by
 		}
 		s.mu.Unlock()
 		return res
-	case <-ctx.Done():
+	case <-renderCtx.Done():
 		done := s.killLocked()
 		s.mu.Unlock()
 		if done != nil {
 			<-done
 		}
-		return inkExchangeResult{err: ctx.Err()}
+		return inkExchangeResult{err: renderCtx.Err()}
 	}
 }
 
@@ -373,19 +380,23 @@ func (p *inkWorkerPool) render(ctx context.Context, data []byte, width, height, 
 		return nil, err
 	}
 	if p.closed.Load() {
-		return renderInkOneShot(ctx, p.renderer, data, width, height, pixels)
+		return renderInkOneShotWithTimeout(ctx, p.renderer, data, width, height, pixels)
 	}
 
 	mode := inkPoolMode(p.mode.Load())
 	if mode == inkModeOneShot {
-		return renderInkOneShot(ctx, p.renderer, data, width, height, pixels)
+		return renderInkOneShotWithTimeout(ctx, p.renderer, data, width, height, pixels)
 	}
 	if mode == inkModeUnknown {
 		p.probeMu.Lock()
+		if err := ctx.Err(); err != nil {
+			p.probeMu.Unlock()
+			return nil, err
+		}
 		mode = inkPoolMode(p.mode.Load())
 		if mode == inkModeOneShot {
 			p.probeMu.Unlock()
-			return renderInkOneShot(ctx, p.renderer, data, width, height, pixels)
+			return renderInkOneShotWithTimeout(ctx, p.renderer, data, width, height, pixels)
 		}
 		if mode == inkModeUnknown {
 			slot, err := p.acquire(ctx)
@@ -402,7 +413,7 @@ func (p *inkWorkerPool) render(ctx context.Context, data []byte, width, height, 
 					return startRes.legacyPNG, nil
 				}
 				if ctx.Err() == nil {
-					return renderInkOneShot(ctx, p.renderer, data, width, height, pixels)
+					return renderInkOneShotWithTimeout(ctx, p.renderer, data, width, height, pixels)
 				}
 				return nil, ctx.Err()
 			}
@@ -466,4 +477,10 @@ func renderInkOneShot(ctx context.Context, renderer string, data []byte, width, 
 	command := exec.CommandContext(ctx, renderer, strconv.Itoa(width), strconv.Itoa(height), strconv.Itoa(pixels))
 	command.Stdin = bytes.NewReader(data)
 	return command.Output()
+}
+
+func renderInkOneShotWithTimeout(ctx context.Context, renderer string, data []byte, width, height, pixels int) ([]byte, error) {
+	oneShotCtx, cancel := context.WithTimeout(ctx, inkRenderTimeout)
+	defer cancel()
+	return renderInkOneShot(oneShotCtx, renderer, data, width, height, pixels)
 }
