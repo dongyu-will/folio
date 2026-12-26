@@ -23,7 +23,7 @@ type drawingWriter struct {
 }
 
 func drawingKey(bookID string) string {
-	if topic := bookTopicKey(bookID); topic != "" {
+	if topic := notebook.BookTopicID(bookID); topic != "" {
 		return "topic:" + topic
 	}
 	return "book:" + bookID

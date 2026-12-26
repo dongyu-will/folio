@@ -222,7 +222,7 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	return out
 }
 
-func (a *workspace) outlineView(p palette, width, height float32) {
+func (a *workspace) outlineView(p palette, width float32) {
 	padX := float32(28)
 	if width < 520 {
 		padX = 14
@@ -480,7 +480,11 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 							return false
 						}
 						render := func() {
-							iw, ih := a.imageDims(ref)
+							iw, ih, settled := a.imageDimsState(ref)
+							if !settled {
+								a.loadingMediaPlaceholder(p, ref, "oimg-load-", imgMaxW)
+								return
+							}
 							if iw <= 0 || ih <= 0 {
 								a.brokenMediaPlaceholder(p, ref, "oimg-err-")
 								return

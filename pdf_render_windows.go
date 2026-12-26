@@ -11,33 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
-
-	"github.com/egoist/mygo"
 )
 
-var (
-	windowsPDFForeground = &pdfDaemonSlot{idleTTL: 60 * time.Second}
-	windowsPDFBackground = newPDFDaemonPool(pdfBackgroundPoolSize, 60*time.Second)
-	windowsPDFSearch     = &pdfDaemonSlot{idleTTL: 60 * time.Second}
-)
-
-func closePDFRendererCachePlatform() {
-	windowsPDFForeground.close()
-	windowsPDFBackground.close()
-	windowsPDFSearch.close()
-}
+func closePDFRendererCachePlatform() {}
 
 func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, output string, background bool) (pdfRenderResult, error) {
 	// 1. Prefer bundled WinRT C# helper daemon when packaged alongside the app.
 	if helper := windowsPDFHelperPath(); helper != "" {
-		var res pdfRenderResult
-		var err error
-		if background {
-			res, err = windowsPDFBackground.render(ctx, helper, path, page, maxSide, output)
-		} else {
-			res, err = windowsPDFForeground.render(ctx, helper, path, page, maxSide, output)
-		}
+		res, err := pdfDaemonSlotFor(background).render(ctx, helper, path, page, maxSide, output)
 		if err == nil && res.Error == "" {
 			return res, nil
 		}
@@ -60,42 +41,16 @@ func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, outp
 	if err != nil {
 		return pdfRenderResult{}, errors.New("找不到可用 PDF 渲染器（请确认系统支持 Windows WinRT PDF 或安装 MuPDF/Poppler）")
 	}
-	if background {
-		return windowsPDFBackground.render(ctx, ps, path, page, maxSide, output,
-			"-NoProfile", "-NonInteractive", "-NoLogo", "-WindowStyle", "Hidden", "-Command", winrtPowerShellDaemonScript)
-	}
-	return windowsPDFForeground.render(ctx, ps, path, page, maxSide, output,
+	return pdfDaemonSlotFor(background).render(ctx, ps, path, page, maxSide, output,
 		"-NoProfile", "-NonInteractive", "-NoLogo", "-WindowStyle", "Hidden", "-Command", winrtPowerShellDaemonScript)
 }
 
 func searchPDFPlatform(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool) {
-	helper := windowsPDFHelperPath()
-	if helper == "" {
-		return nil, false
-	}
-	hits, err := windowsPDFSearch.search(ctx, helper, docPath, query, maxHits)
-	if err != nil {
-		return nil, false
-	}
-	return hits, true
+	return searchPDFDaemon(ctx, windowsPDFHelperPath(), docPath, query, maxHits)
 }
 
 func windowsPDFHelperPath() string {
-	var dirs []string
-	if root, err := mygo.App.Path(mygo.PathResources); err == nil {
-		dirs = append(dirs, root, filepath.Join(root, "windows"))
-	}
-	if exe, err := os.Executable(); err == nil {
-		dirs = append(dirs, filepath.Dir(exe))
-	}
-	dirs = append(dirs, filepath.Join("resources", "windows"))
-	for _, dir := range dirs {
-		p := filepath.Join(dir, "mgnote-pdf.exe")
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	return ""
+	return findPDFHelperBinary("windows", "mgnote-pdf.exe", true)
 }
 
 func hiddenWindowsCmd(ctx context.Context, name string, args ...string) *exec.Cmd {

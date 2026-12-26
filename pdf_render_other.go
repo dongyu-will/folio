@@ -5,8 +5,6 @@ package main
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"runtime"
 	"time"
 
@@ -14,16 +12,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-var (
-	darwinPDFForeground = &pdfDaemonSlot{idleTTL: 60 * time.Second}
-	darwinPDFBackground = newPDFDaemonPool(pdfBackgroundPoolSize, 60*time.Second)
-	darwinPDFSearch     = &pdfDaemonSlot{idleTTL: 60 * time.Second}
-)
-
 func closePDFRendererCachePlatform() {
-	darwinPDFForeground.close()
-	darwinPDFBackground.close()
-	darwinPDFSearch.close()
 	if runtime.GOOS == "android" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = mygo.Native(androidopen.PluginID).Call(ctx, "closePDFCache", nil, nil)
@@ -43,10 +32,7 @@ func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, outp
 		if renderer == "" {
 			return pdfRenderResult{}, errors.New("找不到 PDFKit 渲染器")
 		}
-		if background {
-			return darwinPDFBackground.render(ctx, renderer, path, page, maxSide, output)
-		}
-		return darwinPDFForeground.render(ctx, renderer, path, page, maxSide, output)
+		return pdfDaemonSlotFor(background).render(ctx, renderer, path, page, maxSide, output)
 	default:
 		return pdfRenderResult{}, errors.New("PDF 渲染支持 Android、macOS 和 Windows")
 	}
@@ -56,28 +42,9 @@ func searchPDFPlatform(ctx context.Context, docPath, query string, maxHits int) 
 	if runtime.GOOS != "darwin" {
 		return nil, false
 	}
-	renderer := pdfRendererPath()
-	if renderer == "" {
-		return nil, false
-	}
-	hits, err := darwinPDFSearch.search(ctx, renderer, docPath, query, maxHits)
-	if err != nil {
-		return nil, false
-	}
-	return hits, true
+	return searchPDFDaemon(ctx, pdfRendererPath(), docPath, query, maxHits)
 }
 
 func pdfRendererPath() string {
-	var dirs []string
-	if root, err := mygo.App.Path(mygo.PathResources); err == nil {
-		dirs = append(dirs, root, filepath.Join(root, "darwin"))
-	}
-	dirs = append(dirs, filepath.Join("resources", "darwin"))
-	for _, dir := range dirs {
-		path := filepath.Join(dir, "mgnote-pdf")
-		if _, err := os.Stat(path); err == nil {
-			return path
-		}
-	}
-	return ""
+	return findPDFHelperBinary("darwin", "mgnote-pdf", false)
 }

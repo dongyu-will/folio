@@ -30,11 +30,12 @@ type Drawing struct {
 	Pages map[string][]Stroke `json:"pages,omitempty"`
 }
 
+func drawingFileName(bookID string) string {
+	return fmt.Sprintf("%x.json", sha256.Sum256([]byte(drawingStorageKey(bookID))))
+}
+
 func (s *Store) canvasPath(bookID string) string {
-	if topic := bookTopicID(bookID); topic != "" {
-		bookID = "topic:" + topic
-	}
-	return filepath.Join(s.dir, "drawings", fmt.Sprintf("%x.json", sha256.Sum256([]byte(bookID))))
+	return filepath.Join(s.dir, "drawings", drawingFileName(bookID))
 }
 
 // DrawingRecovery reports whether ReadDrawingWithRecovery salvaged a valid
@@ -372,7 +373,7 @@ func (s *Store) SaveDrawing(bookID string, drawing Drawing) error {
 	s.drawingMu.Lock()
 	defer s.drawingMu.Unlock()
 	path := s.canvasPath(bookID)
-	// Bypass readDrawing so full-snapshot overwrites (e.g. WebDAV repair) recover corrupt journals directly.
+	// Bypass readDrawing so full-snapshot overwrites recover corrupt journals directly.
 	seq := s.nextDrawingSequenceLocked(path)
 	if err := s.writeDrawingCheckpoint(path, drawing, seq); err != nil {
 		return err

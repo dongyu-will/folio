@@ -105,7 +105,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 			ui.SearchField(a.sigQuery).
 				Placeholder("搜索笔记…").
 				Ref(&searchEl).
-				Style(s.Height(36), s.Grow(1), s.MinWidth(0), s.Padding(0, 10, 0, 10), s.Radius(8), s.FontSize(12.5), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.rule), s.TextColor(p.ink)).
+				Style(s.Height(36), s.Grow(1), s.MinWidth(0), s.Radius(8), s.FontSize(12.5), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.rule), s.TextColor(p.ink)).
 				Label("搜索笔记").
 				Disabled(func() bool { a.trackUI(); return a.editing() })
 			a.filterButton(p)
@@ -218,7 +218,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 		})
 
 		ui.Text(kickerMemo).Style(s.FontSize(11), s.FontWeight(600), s.LetterSpacing(0.45), s.TextColor(p.quiet), s.NoShrink(true), s.Padding(8, 10, 4)).
-			ContentTransition(ctNumeric(false))
+			ContentTransition(ctNumeric)
 
 		activeRowMemo := ui.NewMemo(func() string {
 			a.trackUI()
@@ -296,6 +296,15 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 				subtitle := ""
 				if it.isSearch {
 					subtitle = a.searchResultSubtitleWords(it.targetID, subtitleWords(it.query))
+					n := a.tree.notes[it.targetID]
+					switch {
+					case noteHasImage(n):
+						it.icon = icImage
+					case n.Page != nil && *n.Page > 0:
+						it.icon = icWorkspacePDF
+					default:
+						it.icon = icNote
+					}
 				}
 				row := a.sidebarRow(p, it.key, it.label, subtitle, it.icon, it.count, it.editing, func() bool {
 					return isRowSelected.Is(it.key)
@@ -366,7 +375,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.SVG, count string, editing bool, selected func() bool, onClick func()) ui.Element {
 	layoutAttr := s.Of(s.MinHeight(36), s.Padding(0, 10), s.Gap(8), s.Justify(s.Start))
 	if subtitle != "" {
-		layoutAttr = s.Of(s.MinHeight(46), s.Padding(6, 10), s.Gap(2), s.Justify(s.Center))
+		layoutAttr = s.Of(s.MinHeight(46), s.Padding(6, 10), s.Gap(8), s.Justify(s.Start))
 	}
 	fg := func() s.Color {
 		if selected() {
@@ -416,19 +425,19 @@ func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.
 		pressPoseAttr(editing),
 	).Label(label).Disabled(editing).Selected(selected).FocusRingColor(p.accent).OnClick(onClick)
 	row.Children(func() {
+		if icon != nil {
+			ui.Icon(icon).Style(s.Width(14), s.Height(14), s.TextColor(icColor), s.GroupHover(s.TextColor(p.ink)), s.NoShrink(true))
+		}
 		if subtitle != "" {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 				ui.Text(label).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(13), weightAttr, s.LetterSpacing(-0.1), s.TextColor(fg), s.GroupHover(s.TextColor(p.ink))).TooltipTruncated()
 				ui.Text(subtitle).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(11), s.TextColor(p.quiet))
 			})
 			return
 		}
-		if icon != nil {
-			ui.Icon(icon).Style(s.Width(14), s.Height(14), s.TextColor(icColor), s.GroupHover(s.TextColor(p.ink)), s.NoShrink(true))
-		}
 		ui.Text(label).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(13), weightAttr, s.LetterSpacing(-0.1), s.TextColor(fg), s.GroupHover(s.TextColor(p.ink)), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
 		if count != "" {
-			ui.Text(count).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true)).ContentTransition(ctNumeric(false))
+			ui.Text(count).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true)).ContentTransition(ctNumeric)
 		}
 	})
 	return row
@@ -443,7 +452,7 @@ const (
 	noteMenuSearch
 )
 
-func styleContextMenu(m *ui.Menu, p palette) {
+func styleContextMenu(m *ui.Menu, p palette, touch bool) {
 	m.MaxWidth(240)
 	m.Style(
 		s.Radius(10),
@@ -455,7 +464,7 @@ func styleContextMenu(m *ui.Menu, p palette) {
 		),
 		trPopover,
 	)
-	m.ItemStyle(s.Radius(6), s.Padding(4, 10))
+	m.ItemStyle(s.MinHeight(settingButtonHeight(touch)), s.Radius(6), s.Padding(4, 10))
 	m.SeparatorStyle(s.Background(p.rule), s.Margin(4, 8))
 }
 
@@ -470,92 +479,66 @@ func (a *workspace) buildNoteContextMenu(m *ui.Menu, p palette, id string, trail
 	if !ok {
 		return
 	}
-	styleContextMenu(m, p)
+	styleContextMenu(m, p, a.touchUI())
+	fromTree := kind == noteMenuCard || kind == noteMenuOutline
 	selectTarget := func() {
-		a.cardMenuOpen = false
-		a.setNoteAt(id, trail, false)
+		if fromTree {
+			a.cardMenuOpen = false
+			a.setNoteAt(id, trail, false)
+		} else {
+			a.setNoteAt(id, nil, false)
+		}
 	}
-	hasPDFJump := n.Page != nil && *n.Page > 0 && len(a.tree.book.Documents) > 0
-	copyTxt := noteCopyText(n)
-
 	switch kind {
 	case noteMenuCard, noteMenuOutline:
-		m.Item("查看详情").OnClick(func() {
-			a.openNoteWithTrail(id, trail)
-		})
-		m.Item("编辑笔记").Disabled(a.busy).OnClick(func() {
+		m.Item("查看详情").Icon(miNote).OnClick(func() { a.openNoteWithTrail(id, trail) })
+		m.Item("编辑笔记").Icon(miEdit).Disabled(a.busy).OnClick(func() {
 			selectTarget()
 			a.startEditNote()
 		})
-		m.Item("新建子笔记").Disabled(a.busy).OnClick(func() {
-			selectTarget()
-			a.startAddChild()
-		})
-		if canFold && len(a.visibleKids(id)) > 0 {
-			foldLabel := "展开子节点"
-			if expanded {
-				foldLabel = "折叠子节点"
-			}
-			m.Item(foldLabel).OnClick(func() {
-				a.cardMenuOpen = false
-				a.toggleBranch(id)
-			})
-		}
-		if hasPDFJump {
-			m.Item(fmt.Sprintf("跳回 PDF 第 %d 页", *n.Page)).OnClick(func() {
-				selectTarget()
-				a.jumpToNotePDF(n)
-				a.notify()
-				a.notifyPDF()
-			})
-		}
-		if copyTxt != "" {
-			m.Item("复制文本").OnClick(func() { a.copyText(copyTxt) })
-		}
-		m.Separator()
-		m.Item("删除笔记").Danger().Disabled(a.busy).OnClick(func() {
-			selectTarget()
-			a.confirmDeleteNote()
-			a.notify()
-		})
 	case noteMenuSidebarGroup:
-		m.Item("聚焦此分组").OnClick(func() { a.selectScope(id) })
-		m.Item("查看详情").OnClick(func() { a.openNote(id) })
-		m.Item("新建子笔记").Disabled(a.busy).OnClick(func() {
-			a.setNoteAt(id, nil, false)
+		m.Item("聚焦此分组").Icon(miFolder).OnClick(func() { a.selectScope(id) })
+		m.Item("查看详情").Icon(miNote).OnClick(func() { a.openNote(id) })
+	case noteMenuSearch:
+		m.Item("查看详情").Icon(miNote).OnClick(func() { a.openNote(id) })
+		m.Item("在画布中定位").Icon(miTarget).OnClick(func() { a.revealNoteInWorkspace(id) })
+	default:
+		return
+	}
+	if kind != noteMenuSearch {
+		m.Item("新建子笔记").Icon(miChild).Disabled(a.busy).OnClick(func() {
+			selectTarget()
 			a.startAddChild()
 		})
-		if hasPDFJump {
-			m.Item(fmt.Sprintf("跳回 PDF 第 %d 页", *n.Page)).OnClick(func() {
-				a.setNoteAt(id, nil, false)
-				a.jumpToNotePDF(n)
-				a.notify()
-				a.notifyPDF()
-			})
+	}
+	if fromTree && canFold && len(a.visibleKids(id)) > 0 {
+		label, icon := "展开子节点", miExpand
+		if expanded {
+			label, icon = "折叠子节点", miCollapse
 		}
-		if copyTxt != "" {
-			m.Item("复制文本").OnClick(func() { a.copyText(copyTxt) })
-		}
+		m.Item(label).Icon(icon).OnClick(func() {
+			a.cardMenuOpen = false
+			a.toggleBranch(id)
+		})
+	}
+	if n.Page != nil && *n.Page > 0 && len(a.tree.book.Documents) > 0 {
+		m.Item(fmt.Sprintf("跳回 PDF 第 %d 页", *n.Page)).Icon(miPDF).OnClick(func() {
+			selectTarget()
+			a.jumpToNotePDF(n)
+			a.notify()
+			a.notifyPDF()
+		})
+	}
+	if copyTxt := noteCopyText(n); copyTxt != "" {
+		m.Item("复制文本").Icon(miCopy).OnClick(func() { a.copyText(copyTxt) })
+	}
+	if kind != noteMenuSearch {
 		m.Separator()
-		m.Item("删除笔记").Danger().Disabled(a.busy).OnClick(func() {
-			a.setNoteAt(id, nil, false)
+		m.Item("删除笔记").Icon(miDelete).Danger().Disabled(a.busy).OnClick(func() {
+			selectTarget()
 			a.confirmDeleteNote()
 			a.notify()
 		})
-	case noteMenuSearch:
-		m.Item("查看详情").OnClick(func() { a.openNote(id) })
-		m.Item("在画布中定位").OnClick(func() { a.revealNoteInWorkspace(id) })
-		if hasPDFJump {
-			m.Item(fmt.Sprintf("跳回 PDF 第 %d 页", *n.Page)).OnClick(func() {
-				a.setNoteAt(id, nil, false)
-				a.jumpToNotePDF(n)
-				a.notify()
-				a.notifyPDF()
-			})
-		}
-		if copyTxt != "" {
-			m.Item("复制文本").OnClick(func() { a.copyText(copyTxt) })
-		}
 	}
 }
 
@@ -606,7 +589,7 @@ func (a *workspace) filterButton(p palette) {
 	}
 
 	btn := ui.ButtonBase().Key("filter-btn").Style(
-		s.Height(36), s.Padding(0, 10), s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Height(36), s.Padding(0, 8), s.Gap(4), s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 		s.BorderWidth(1),
 		s.Dynamic(func() s.Attr {
 			if isActive() {
@@ -627,7 +610,8 @@ func (a *workspace) filterButton(p palette) {
 			a.sigFilterPopover.Set(next)
 		})
 	btn.Children(func() {
-		ui.Text(filterLabel).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true)).ContentTransition(ctNumeric(false))
+		ui.Icon(icFilter).Style(s.Width(15), s.Height(15), s.NoShrink(true))
+		ui.Text(filterLabel).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true)).ContentTransition(ctNumeric)
 	})
 
 	ui.PopoverBase(btn, a.sigFilterPopover, func(panel ui.Element) {
@@ -652,7 +636,7 @@ func (a *workspace) filterButton(p palette) {
 				usedColors := a.bookUsedColors()
 				if len(usedColors) > 0 {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						ui.Text("颜色").Style(s.FontSize(11), s.FontWeight(600), s.TextColor(p.quiet))
+						sectionLabel(p, icPalette, "颜色")
 						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 							selectablePill(p, "fcol-all", "全部", "全部颜色", 24, 8, 11, !a.filterColorSet, p.secondary, p.secondary, p.shell, p.rule, func() {
 								a.filterColorSet, a.filterColor = false, 0
@@ -682,7 +666,7 @@ func (a *workspace) filterButton(p palette) {
 				usedTags := a.bookUsedTags()
 				if len(usedTags) > 0 {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						ui.Text("标签").Style(s.FontSize(11), s.FontWeight(600), s.TextColor(p.quiet))
+						sectionLabel(p, icTag, "标签")
 						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 							for _, tag := range usedTags {
 								tag := tag
@@ -694,14 +678,14 @@ func (a *workspace) filterButton(p palette) {
 					})
 				}
 				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-					ui.Text("包含内容").Style(s.FontSize(11), s.FontWeight(600), s.TextColor(p.quiet))
+					sectionLabel(p, icLayers, "包含内容")
 					ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
-						pillButton(p, "有附图", icPage, a.filterHasImage, false, func() {
+						pillButton(p, "有附图", icImage, a.filterHasImage, false, func() {
 							a.filterHasImage = !a.filterHasImage
 							a.invalidateSearch()
 							a.notify()
 						}).Style(s.Height(26))
-						pillButton(p, "有页码", icBook, a.filterHasPage, false, func() {
+						pillButton(p, "有页码", icWorkspacePDF, a.filterHasPage, false, func() {
 							a.filterHasPage = !a.filterHasPage
 							a.invalidateSearch()
 							a.notify()
@@ -714,7 +698,6 @@ func (a *workspace) filterButton(p palette) {
 }
 
 func (a *workspace) selectScope(id string) {
-	a.pageDir = -1
 	a.scope, a.query, a.page = id, "", browse
 	if a.sigQuery != nil {
 		a.sigQuery.Set("")

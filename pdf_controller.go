@@ -74,7 +74,6 @@ type pdfState struct {
 	searchTruncated bool
 	searchIndex     int
 	searchBusy      bool
-	searchDoc       string
 	searchDone      bool
 	searchErr       string
 	searchSeq       uint64
@@ -177,6 +176,7 @@ func (a *workspace) releaseMemoryCaches() {
 	a.drawing.pdf, a.drawing.canvas = inkLayers{}, inkLayers{}
 	a.layoutCache = mindmapLayoutCache{gen: a.layoutCache.gen}
 	a.measureCache = nil
+	a.measureCacheByRef = nil
 	a.measureCacheTreeID = 0
 	a.secTitleCache = nil
 	a.secTitleCacheGen = 0
@@ -305,6 +305,10 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 					a.setPDFPage(item.count - 1)
 					return
 				}
+			}
+			if request == pdfThumbnail && ref.document != p.document {
+				a.notifyPDF()
+				return
 			}
 			cache, recent, limit := &p.cache, &p.recent, 3
 			if request == pdfThumbnail {
@@ -535,6 +539,8 @@ func (a *workspace) setPDFDocument(id string) {
 	a.flushPendingPDFPageSave()
 	if a.pdf.document != id {
 		a.pdf.displayed = pdfDisplay{scroll: ui.NewScrollState()}
+		a.pdf.thumbsOpen = false
+		ensurePDFScroll(&a.pdf.thumbScroll).ScrollTo(0, 0)
 		a.clearPDFSearch()
 	}
 	a.pdf.document = id
@@ -547,6 +553,33 @@ func (a *workspace) setPDFDocument(id string) {
 		}
 	}
 	a.setPDFPage(initialPage)
+}
+
+func (a *workspace) pdfPageCount() int {
+	if a.pdf.document == "" {
+		return 0
+	}
+	cnt := a.pdf.counts[a.pdf.document]
+	if pg, ok := a.pdf.cache[pageRef{a.pdf.document, a.pdf.page}]; ok && pg.count > cnt {
+		cnt = pg.count
+	}
+	return cnt
+}
+
+func (a *workspace) togglePDFThumbs() {
+	if a.editing() || a.mode == canvasMode || a.pdf.document == "" || a.pdfPageCount() == 0 {
+		return
+	}
+	a.pdf.thumbsOpen = !a.pdf.thumbsOpen
+	a.notifyPDF()
+}
+
+func (a *workspace) setPDFThumbsOpen(open bool) {
+	if a.pdf.thumbsOpen == open {
+		return
+	}
+	a.pdf.thumbsOpen = open
+	a.notifyPDF()
 }
 
 func (a *workspace) activePDFDocument() (notebook.Document, bool) {
@@ -784,7 +817,6 @@ func (a *workspace) clearPDFSearch() {
 	a.pdf.searchTruncated = false
 	a.pdf.searchIndex = 0
 	a.pdf.searchBusy = false
-	a.pdf.searchDoc = ""
 	a.pdf.searchDone = false
 	a.pdf.searchErr = ""
 	ensurePDFScroll(&a.pdf.searchScroll).ScrollTo(0, 0)
@@ -837,7 +869,6 @@ func (a *workspace) startPDFSearch() {
 	a.pdf.searchBusy = true
 	a.pdf.searchDone = false
 	a.pdf.searchErr = ""
-	a.pdf.searchDoc = docID
 	a.pdf.searchHits = nil
 	a.pdf.searchTruncated = false
 	a.pdf.searchIndex = 0
@@ -1155,7 +1186,7 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 		raster = a.pdf.displayed.page.raster
 	}
 
-	run := func() (notebook.Library, string, error) {
+	run := func() (notebook.Book, string, error) {
 		if raster == nil {
 			if docPath := a.store.DocumentPath(docID); docPath != "" {
 				if pg, err := renderPDF(docPath, pageIdx, 1600, true); err == nil {
@@ -1173,14 +1204,13 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 			ClipPNG:   clipPNG,
 		})
 	}
-	finish := func(lib notebook.Library, newID string, err error) {
+	finish := func(book notebook.Book, newID string, err error) {
 		if err != nil {
 			a.showError(err)
 			a.notify()
 			return
 		}
-		a.setLibrary(lib, bookID)
-		a.invalidateSearch()
+		a.replaceBook(book)
 		if parentID != "" {
 			a.setExpanded(parentID, true)
 		}
@@ -1201,11 +1231,11 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 	}
 	if a.hasUI() {
 		a.work(func() func() {
-			lib, newID, err := run()
-			return func() { finish(lib, newID, err) }
+			book, newID, err := run()
+			return func() { finish(book, newID, err) }
 		})
 		return
 	}
-	lib, newID, err := run()
-	finish(lib, newID, err)
+	book, newID, err := run()
+	finish(book, newID, err)
 }

@@ -28,7 +28,6 @@ func (a *workspace) focusSidebarSearch(wide bool) {
 	}
 	a.sidebarHiddenForSplit = false
 	if !wide {
-		a.pageDir = 1
 		a.page = libraryScreen
 	} else if a.settings.SidebarCollapsed {
 		next := a.settings
@@ -81,7 +80,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 		hasQuery         bool
 		editing          bool
 		busy             bool
-		webdavBusy       bool
 		hasStore         bool
 		hasBook          bool
 		bookID           string
@@ -104,7 +102,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 		appearance       string
 		shortcutRev      uint64
 		updatePhase      updatePhase
-		webdavConfigured bool
 	}
 
 	stateKey := ui.NewMemo(func() paletteStateKey {
@@ -118,7 +115,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 			hasQuery:         hasQueryMemo.Get(),
 			editing:          a.editing(),
 			busy:             a.busy,
-			webdavBusy:       a.webdavBusy,
 			hasStore:         a.store != nil,
 			hasBook:          a.bookID != "",
 			bookID:           a.bookID,
@@ -141,7 +137,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 			appearance:       a.settings.Appearance,
 			shortcutRev:      a.shortcutRev,
 			updatePhase:      up.phase,
-			webdavConfigured: strings.TrimSpace(a.settings.WebDAVURL) != "",
 		}
 	})
 
@@ -307,6 +302,41 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Disabled: editing || !hasDocs || a.mode == canvasMode,
 		},
 		{
+			ID:       "cmd:pdf-search",
+			Title:    "搜索 PDF 全文",
+			Detail:   "开启或关闭当前 PDF 全文关键词检索",
+			Keywords: "pdf search find text 搜索 全文 检索 查找",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
+		},
+		{
+			ID:       "cmd:pdf-thumbs",
+			Title:    "切换 PDF 缩略图",
+			Detail:   "打开或关闭 PDF 页面缩略图列表",
+			Keywords: "pdf thumbs thumbnail pages 缩略图 页码 预览",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "" || a.pdfPageCount() == 0,
+		},
+		{
+			ID:       "cmd:pdf-zoom-in",
+			Title:    "放大 PDF",
+			Detail:   "放大当前 PDF 页面显示比例",
+			Keywords: "pdf zoom in enlarge scale 放大 缩放",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
+		},
+		{
+			ID:       "cmd:pdf-zoom-out",
+			Title:    "缩小 PDF",
+			Detail:   "缩小当前 PDF 页面显示比例",
+			Keywords: "pdf zoom out shrink scale 缩小 缩放",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
+		},
+		{
+			ID:       "cmd:pdf-zoom-fit",
+			Title:    "PDF 适应页宽",
+			Detail:   "将 PDF 恢复至适应页宽（100%）",
+			Keywords: "pdf zoom fit width reset 100 适应 页宽 重置 缩放",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
+		},
+		{
 			ID:       "cmd:zoom-fit",
 			Title:    "适应视图缩放",
 			Detail:   "自动缩放以适应当前画布全图或 PDF 页宽",
@@ -365,16 +395,9 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Disabled: !idle || a.store == nil,
 		},
 		{
-			ID:       "cmd:sync-webdav",
-			Title:    "WebDAV 立即同步",
-			Detail:   "双向同步本地库与已保存的 WebDAV 网盘",
-			Keywords: "sync webdav cloud 同步 云盘",
-			Disabled: !idle || a.webdavBusy || a.store == nil || strings.TrimSpace(a.settings.WebDAVURL) == "",
-		},
-		{
 			ID:       "cmd:settings",
 			Title:    "打开设置",
-			Detail:   "配置外观、快捷键、存储备份、WebDAV 与更新",
+			Detail:   "配置外观、快捷键、存储备份与更新",
 			Keywords: "settings preferences config 设置 偏好 快捷键",
 			Shortcut: a.shortcutFor(scOpenSettings),
 			Disabled: editing,
@@ -557,7 +580,6 @@ func (a *workspace) runCommandPaletteItem(id string) {
 	case "cmd:sidebar":
 		if a.bookID != "" {
 			if !a.lastViewWide {
-				a.pageDir = 1
 				a.page = libraryScreen
 			} else {
 				a.toggleSidebar()
@@ -572,6 +594,24 @@ func (a *workspace) runCommandPaletteItem(id string) {
 		a.togglePDFMargin()
 	case "cmd:pdf-night":
 		a.togglePDFNight()
+	case "cmd:pdf-search":
+		if a.mode != canvasMode && a.pdf.document != "" {
+			a.togglePDFSearch()
+		}
+	case "cmd:pdf-thumbs":
+		a.togglePDFThumbs()
+	case "cmd:pdf-zoom-in":
+		if a.mode != canvasMode && a.pdf.document != "" {
+			a.zoomPDF(1.18)
+		}
+	case "cmd:pdf-zoom-out":
+		if a.mode != canvasMode && a.pdf.document != "" {
+			a.zoomPDF(1 / 1.18)
+		}
+	case "cmd:pdf-zoom-fit":
+		if a.mode != canvasMode && a.pdf.document != "" {
+			a.zoomPDF(0)
+		}
 	case "cmd:zoom-fit":
 		if a.bookID != "" {
 			if a.mode == pdfMode {
@@ -606,10 +646,6 @@ func (a *workspace) runCommandPaletteItem(id string) {
 	case "cmd:export-backup":
 		if !a.busy && a.store != nil {
 			a.exportBackup()
-		}
-	case "cmd:sync-webdav":
-		if !a.busy && !a.webdavBusy && a.store != nil && strings.TrimSpace(a.settings.WebDAVURL) != "" {
-			a.syncSavedWebDAV()
 		}
 	case "cmd:settings":
 		a.openPreferences()

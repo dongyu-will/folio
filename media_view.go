@@ -10,12 +10,19 @@ import (
 	_ "image/png"
 	"math"
 	"os"
+	"sync"
 	"time"
 
+	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/ui"
 )
 
-const thumbnailBudget = 64 << 20
+const (
+	thumbnailBudget     = 64 << 20
+	mediaDimsMaxEntries = 4096
+	mediaDimMaxWorkers  = 4
+	mediaDimBatchSize   = 32
+)
 
 var mediaThumbnailSizes = [...]int{256, 512, 1024}
 
@@ -145,6 +152,33 @@ type mediaOriginal struct {
 	fail   mediaFailKind
 }
 
+type mediaDimJob struct {
+	ref       string
+	path      string
+	gen       uint64
+	activeGen uint64
+	refGen    uint64
+	probeFn   func(string) (image.Point, mediaFailKind)
+}
+
+type mediaDimResult struct {
+	ref       string
+	dim       image.Point
+	fail      mediaFailKind
+	gen       uint64
+	activeGen uint64
+	refGen    uint64
+}
+
+type mediaDimsProber struct {
+	mu             sync.Mutex
+	queue          []mediaDimJob
+	results        []mediaDimResult
+	workers        int
+	busy           int
+	flushScheduled bool
+}
+
 type mediaViewState struct {
 	thumbnails      mediaThumbnailCache
 	pending         map[mediaThumbnailKey]bool
@@ -154,8 +188,21 @@ type mediaViewState struct {
 	rev             uint64
 	original        mediaOriginal
 	readingOriginal bool
+
+	dimsStore     *notebook.Store
+	activeDims    map[string]image.Point
+	dimsPending   map[string]bool
+	dimsRetryGen  map[string]uint64
+	dimsOrder     []string
+	dimsGen       uint64
+	dimsActiveGen uint64
+	dimsResetRev  uint64
+	dimsProber    mediaDimsProber
+	probeDimsFn   func(path string) (image.Point, mediaFailKind)
 }
 
+// clearMediaCache evicts heavy thumbnail and original bitmaps while retaining
+// lightweight cached image dimensions across book switches and memory warnings.
 func (a *workspace) clearMediaCache() {
 	m := &a.media
 	m.generation++
@@ -163,9 +210,103 @@ func (a *workspace) clearMediaCache() {
 	m.pending = nil
 	m.failByRef = nil
 	m.original = mediaOriginal{}
+	m.rev++
+}
+
+// clearActiveMediaDims drops settled dimensions pinned to the previously open
+// book while retaining the bounded cross-book a.mediaDims cache.
+func (a *workspace) clearActiveMediaDims() {
+	m := &a.media
+	m.dimsActiveGen++
+	m.activeDims = nil
+}
+
+// resetMediaDims clears cached image dimensions and discards in-flight probes.
+// Only called when the backing store changes or a backup restore replaces the library.
+func (a *workspace) resetMediaDims() {
+	m := &a.media
+	m.dimsGen++
+	m.dimsActiveGen++
+	m.dimsResetRev++
+	m.activeDims = nil
+	m.dimsPending = nil
+	m.dimsRetryGen = nil
+	m.dimsOrder = nil
+	m.dimsStore = a.store
+	m.dimsProber.mu.Lock()
+	m.dimsProber.queue = nil
+	m.dimsProber.results = nil
+	m.dimsProber.mu.Unlock()
 	a.mediaDims = nil
 	a.mediaDimsRev++
 	m.rev++
+}
+
+func (a *workspace) syncMediaDimsStore() {
+	m := &a.media
+	if m.dimsStore != nil && m.dimsStore != a.store {
+		a.resetMediaDims()
+		return
+	}
+	if m.dimsStore == nil && a.store != nil {
+		m.dimsStore = a.store
+	}
+}
+
+func (a *workspace) setMediaDim(ref string, dim image.Point) {
+	if a.mediaDims == nil {
+		a.mediaDims = make(map[string]image.Point)
+	}
+	if _, exists := a.mediaDims[ref]; !exists {
+		for len(a.mediaDims) >= mediaDimsMaxEntries {
+			if !a.evictOldestMediaDim() {
+				break
+			}
+		}
+		a.media.dimsOrder = append(a.media.dimsOrder, ref)
+	}
+	a.mediaDims[ref] = dim
+}
+
+func (a *workspace) setActiveMediaDim(ref string, dim image.Point) {
+	if ref == "" || a.tree.id == 0 {
+		return
+	}
+	if a.media.activeDims == nil {
+		a.media.activeDims = make(map[string]image.Point)
+	}
+	a.media.activeDims[ref] = dim
+}
+
+func (a *workspace) lookupMediaDim(ref string) (image.Point, bool) {
+	if dim, ok := a.mediaDims[ref]; ok {
+		return dim, true
+	}
+	if dim, ok := a.media.activeDims[ref]; ok {
+		return dim, true
+	}
+	return image.Point{}, false
+}
+
+func (a *workspace) evictOldestMediaDim() bool {
+	m := &a.media
+	for len(m.dimsOrder) > 0 {
+		oldest := m.dimsOrder[0]
+		m.dimsOrder[0] = ""
+		m.dimsOrder = m.dimsOrder[1:]
+		if len(m.dimsOrder) == 0 {
+			m.dimsOrder = nil
+		}
+		if _, ok := a.mediaDims[oldest]; ok {
+			delete(a.mediaDims, oldest)
+			return true
+		}
+	}
+	for k := range a.mediaDims {
+		delete(a.mediaDims, k)
+		return true
+	}
+	return false
 }
 
 func (a *workspace) hasAsyncMediaUI() bool {
@@ -235,7 +376,15 @@ func (a *workspace) retryMedia(ref string) {
 	if ref == "" {
 		return
 	}
+	a.syncMediaDimsStore()
 	delete(a.mediaDims, ref)
+	delete(a.media.activeDims, ref)
+	delete(a.media.dimsPending, ref)
+	if a.media.dimsRetryGen == nil {
+		a.media.dimsRetryGen = make(map[string]uint64)
+	}
+	a.media.dimsRetryGen[ref]++
+	a.invalidateMeasureCacheForRef(ref)
 	a.mediaDimsRev++
 	a.media.rev++
 	delete(a.media.failByRef, ref)
@@ -247,29 +396,213 @@ func (a *workspace) retryMedia(ref string) {
 	a.notifyCanvas()
 }
 
-func (a *workspace) imageDims(ref string) (int, int) {
-	if ref == "" || a.store == nil {
-		return 0, 0
+func probeImageDims(path string) (image.Point, mediaFailKind) {
+	if path == "" {
+		return image.Point{}, mediaFailMissing
 	}
-	if dim, ok := a.mediaDims[ref]; ok {
-		return dim.X, dim.Y
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return image.Point{}, mediaFailMissing
+		}
+		return image.Point{}, mediaFailDecode
 	}
-	var dim image.Point
-	if path := a.store.MediaPath(ref); path != "" {
-		if file, err := os.Open(path); err == nil {
-			cfg, _, err := image.DecodeConfig(file)
-			_ = file.Close()
-			if err == nil {
-				dim = image.Pt(cfg.Width, cfg.Height)
+	cfg, _, err := image.DecodeConfig(file)
+	_ = file.Close()
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return image.Point{}, mediaFailDecode
+	}
+	return image.Pt(cfg.Width, cfg.Height), mediaFailNone
+}
+
+func (a *workspace) enqueueMediaDimsProbe(job mediaDimJob) {
+	p := &a.media.dimsProber
+	p.mu.Lock()
+	p.queue = append(p.queue, job)
+	spawn := p.workers < mediaDimMaxWorkers
+	if spawn {
+		p.workers++
+	}
+	p.mu.Unlock()
+	if spawn {
+		go a.runMediaDimsWorker()
+	}
+}
+
+func (a *workspace) runMediaDimsWorker() {
+	p := &a.media.dimsProber
+	for {
+		p.mu.Lock()
+		if len(p.queue) == 0 {
+			p.workers--
+			p.mu.Unlock()
+			return
+		}
+		job := p.queue[0]
+		p.queue[0] = mediaDimJob{}
+		p.queue = p.queue[1:]
+		if len(p.queue) == 0 {
+			p.queue = nil
+		}
+		flushPending := len(p.queue) == 0 && len(p.results) > 0 && !p.flushScheduled
+		if flushPending {
+			p.flushScheduled = true
+		}
+		p.busy++
+		p.mu.Unlock()
+
+		if flushPending {
+			if !a.postMediaUI(a.flushMediaDimsBatch) {
+				p.mu.Lock()
+				p.flushScheduled = false
+				p.results = nil
+				p.mu.Unlock()
+			}
+		}
+
+		probe := job.probeFn
+		if probe == nil {
+			probe = probeImageDims
+		}
+		dim, fail := probe(job.path)
+
+		p.mu.Lock()
+		p.busy--
+		p.results = append(p.results, mediaDimResult{
+			ref:       job.ref,
+			dim:       dim,
+			fail:      fail,
+			gen:       job.gen,
+			activeGen: job.activeGen,
+			refGen:    job.refGen,
+		})
+		shouldFlush := !p.flushScheduled && (len(p.results) >= mediaDimBatchSize || len(p.queue) == 0)
+		if shouldFlush {
+			p.flushScheduled = true
+		}
+		p.mu.Unlock()
+
+		if shouldFlush {
+			if !a.postMediaUI(a.flushMediaDimsBatch) {
+				p.mu.Lock()
+				p.flushScheduled = false
+				p.results = nil
+				p.mu.Unlock()
 			}
 		}
 	}
-	if a.mediaDims == nil {
-		a.mediaDims = make(map[string]image.Point)
+}
+
+func (a *workspace) flushMediaDimsBatch() {
+	p := &a.media.dimsProber
+	p.mu.Lock()
+	batch := p.results
+	p.results = nil
+	p.flushScheduled = false
+	p.mu.Unlock()
+	if len(batch) == 0 {
+		return
 	}
-	a.mediaDims[ref] = dim
-	a.mediaDimsRev++
-	return dim.X, dim.Y
+	a.syncMediaDimsStore()
+	m := &a.media
+	applied := 0
+	for _, res := range batch {
+		if res.gen != m.dimsGen || res.refGen != m.dimsRetryGen[res.ref] {
+			continue
+		}
+		delete(m.dimsPending, res.ref)
+		dim := res.dim
+		if dim.X > 0 && dim.Y > 0 {
+			for _, side := range mediaThumbnailSizes {
+				if el := m.thumbnails.entries[mediaThumbnailKey{res.ref, side}]; el != nil {
+					if bmp := el.Value.(mediaThumbnailEntry).bitmap; bmp != nil {
+						bw, bh := bmp.Size()
+						if (bw > bh && dim.X < dim.Y) || (bw < bh && dim.X > dim.Y) {
+							dim = image.Pt(dim.Y, dim.X)
+						}
+						break
+					}
+				}
+			}
+		}
+		a.setMediaDim(res.ref, dim)
+		if res.activeGen == m.dimsActiveGen {
+			a.setActiveMediaDim(res.ref, dim)
+		}
+		a.setMediaFail(res.ref, res.fail)
+		a.invalidateMeasureCacheForRef(res.ref)
+		applied++
+	}
+	if applied > 0 {
+		a.mediaDimsRev++
+		m.rev++
+		a.notify()
+		a.notifyCanvas()
+	}
+}
+
+func (a *workspace) imageDimsState(ref string) (int, int, bool) {
+	if ref == "" || a.store == nil {
+		return 0, 0, true
+	}
+	a.syncMediaDimsStore()
+	if dim, ok := a.mediaDims[ref]; ok {
+		if a.tree.id != 0 {
+			if _, inActive := a.media.activeDims[ref]; !inActive {
+				a.setActiveMediaDim(ref, dim)
+			}
+		}
+		return dim.X, dim.Y, true
+	}
+	if dim, ok := a.media.activeDims[ref]; ok {
+		return dim.X, dim.Y, true
+	}
+	m := &a.media
+	if m.dimsPending[ref] {
+		return 0, 0, false
+	}
+	path := a.store.MediaPath(ref)
+	if path == "" {
+		a.setMediaDim(ref, image.Point{})
+		a.setActiveMediaDim(ref, image.Point{})
+		a.setMediaFail(ref, mediaFailMissing)
+		a.invalidateMeasureCacheForRef(ref)
+		a.mediaDimsRev++
+		m.rev++
+		return 0, 0, true
+	}
+	if !a.hasAsyncMediaUI() {
+		probe := m.probeDimsFn
+		if probe == nil {
+			probe = probeImageDims
+		}
+		dim, fail := probe(path)
+		a.setMediaDim(ref, dim)
+		a.setActiveMediaDim(ref, dim)
+		a.setMediaFail(ref, fail)
+		a.invalidateMeasureCacheForRef(ref)
+		a.mediaDimsRev++
+		m.rev++
+		return dim.X, dim.Y, true
+	}
+	if m.dimsPending == nil {
+		m.dimsPending = make(map[string]bool)
+	}
+	m.dimsPending[ref] = true
+	a.enqueueMediaDimsProbe(mediaDimJob{
+		ref:       ref,
+		path:      path,
+		gen:       m.dimsGen,
+		activeGen: m.dimsActiveGen,
+		refGen:    m.dimsRetryGen[ref],
+		probeFn:   m.probeDimsFn,
+	})
+	return 0, 0, false
+}
+
+func (a *workspace) imageDims(ref string) (int, int) {
+	w, h, _ := a.imageDimsState(ref)
+	return w, h
 }
 
 func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string, pal palette) {
@@ -397,11 +730,14 @@ func (a *workspace) mediaThumbnailEntryState(ref string, tier int) (mediaThumbna
 }
 
 func (a *workspace) updateMediaOrientation(ref string, bitmap *ui.Bitmap) bool {
-	dim := a.mediaDims[ref]
-	if bitmap != nil && dim.X > 0 && dim.Y > 0 {
+	dim, ok := a.lookupMediaDim(ref)
+	if bitmap != nil && ok && dim.X > 0 && dim.Y > 0 {
 		w, h := bitmap.Size()
 		if (w > h && dim.X < dim.Y) || (w < h && dim.X > dim.Y) {
-			a.mediaDims[ref] = image.Pt(dim.Y, dim.X)
+			swapped := image.Pt(dim.Y, dim.X)
+			a.setMediaDim(ref, swapped)
+			a.setActiveMediaDim(ref, swapped)
+			a.invalidateMeasureCacheForRef(ref)
 			a.mediaDimsRev++
 			a.media.rev++
 			return true

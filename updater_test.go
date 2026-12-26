@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo"
 )
 
 func TestCompareSemver(t *testing.T) {
@@ -1637,4 +1638,369 @@ func TestAndroidKotlinBridgeContracts(t *testing.T) {
 	if !(actIdx < guardIdx && guardIdx < surfIdx) {
 		t.Fatalf("expected EVENT_ACTIVITY_RESUMED before !surfaceLost guard and EVENT_SURFACE_RESUMED after it (act=%d guard=%d surf=%d)", actIdx, guardIdx, surfIdx)
 	}
+}
+
+func TestNormalizeReleaseURL(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://github.com/dongyu-will/folio/releases/tag/v0.5.0", "https://github.com/dongyu-will/folio/releases/tag/v0.5.0"},
+		{"  https://github.com/dongyu-will/folio/releases/tag/v0.5.0 \n", "https://github.com/dongyu-will/folio/releases/tag/v0.5.0"},
+		{"http://github.com/dongyu-will/folio/releases/tag/v0.5.0", folioReleasesURL},
+		{"", folioReleasesURL},
+		{"   ", folioReleasesURL},
+		{"https://", folioReleasesURL},
+		{"://bad-url", folioReleasesURL},
+	}
+	for _, tc := range cases {
+		if got := normalizeReleaseURL(tc.raw); got != tc.want {
+			t.Errorf("normalizeReleaseURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestCompareSemverToken(t *testing.T) {
+	cases := []struct {
+		x, y string
+		want int
+	}{
+		{"1", "1", 0},
+		{"alpha", "alpha", 0},
+		{"2", "10", -1},
+		{"10", "2", 1},
+		{"1", "alpha", -1},
+		{"alpha", "1", 1},
+		{"alpha", "beta", -1},
+		{"beta", "alpha", 1},
+	}
+	for _, tc := range cases {
+		if got := compareSemverToken(tc.x, tc.y); got != tc.want {
+			t.Errorf("compareSemverToken(%q, %q) = %d, want %d", tc.x, tc.y, got, tc.want)
+		}
+	}
+}
+
+func TestFetchUpdateMetadata(t *testing.T) {
+	t.Run("rejects non-HTTPS URL", func(t *testing.T) {
+		if _, err := fetchUpdateMetadata(context.Background(), http.DefaultClient, "http://example.com/meta.json", updateMetadataFetchOptions{
+			reqErrLabel: "检查更新失败",
+			bodyLabel:   "更新清单",
+		}); err == nil {
+			t.Fatal("expected error for non-HTTPS URL, got nil")
+		}
+	})
+
+	t.Run("enforces 2 MiB metadata cap and propagates status checks", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/exact":
+				_, _ = w.Write(bytes.Repeat([]byte("a"), maxUpdateMetadataBytes))
+			case "/oversized":
+				_, _ = w.Write(bytes.Repeat([]byte("a"), maxUpdateMetadataBytes+1))
+			case "/ratelimit403":
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.WriteHeader(http.StatusForbidden)
+			case "/ratelimit429":
+				w.WriteHeader(http.StatusTooManyRequests)
+			case "/bad500":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		prevBackoff := updateMetadataRetryBackoff
+		updateMetadataRetryBackoff = time.Millisecond
+		t.Cleanup(func() { updateMetadataRetryBackoff = prevBackoff })
+
+		data, err := fetchUpdateMetadata(context.Background(), srv.Client(), srv.URL+"/exact", updateMetadataFetchOptions{
+			reqErrLabel: "下载校验文件失败",
+			bodyLabel:   "校验文件",
+		})
+		if err != nil {
+			t.Fatalf("exact cap unexpected error: %v", err)
+		}
+		if len(data) != maxUpdateMetadataBytes {
+			t.Fatalf("len(data) = %d, want %d", len(data), maxUpdateMetadataBytes)
+		}
+
+		if _, err := fetchSHA256Sums(context.Background(), srv.Client(), srv.URL+"/oversized"); err == nil || err.Error() != "校验文件超过最大大小限制" {
+			t.Fatalf("oversized fetchSHA256Sums err = %v, want 校验文件超过最大大小限制", err)
+		}
+		if _, err := fetchSHA256Sums(context.Background(), srv.Client(), srv.URL+"/bad500"); err == nil || err.Error() != "下载校验文件失败：HTTP 500" {
+			t.Fatalf("500 fetchSHA256Sums err = %v, want 下载校验文件失败：HTTP 500", err)
+		}
+		if _, err := checkGitHubRelease(context.Background(), srv.Client(), srv.URL+"/ratelimit403", "0.2.1"); err == nil || !strings.Contains(err.Error(), "GitHub API 请求频率受限（HTTP 403）") {
+			t.Fatalf("403 rate limit err = %v", err)
+		}
+		if _, err := checkGitHubRelease(context.Background(), srv.Client(), srv.URL+"/ratelimit429", "0.2.1"); err == nil || !strings.Contains(err.Error(), "GitHub API 请求频率受限（HTTP 429）") {
+			t.Fatalf("429 rate limit err = %v", err)
+		}
+	})
+}
+
+func TestCallAndroidPlugin(t *testing.T) {
+	origCall := androidPluginCall
+	t.Cleanup(func() { androidPluginCall = origCall })
+
+	var nextJSON string
+	var nextErr error
+	var lastMethod string
+	var lastArgs any
+	androidPluginCall = func(_ context.Context, method string, args, reply any) error {
+		lastMethod = method
+		lastArgs = args
+		if nextErr != nil {
+			return nextErr
+		}
+		return json.Unmarshal([]byte(nextJSON), reply)
+	}
+
+	t.Run("androidUpdateCacheInfoFn success and errors", func(t *testing.T) {
+		nextErr = nil
+		nextJSON = `{"dir":"/cache/updates","usableSpace":1048576}`
+		info, err := androidUpdateCacheInfoFn(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if lastMethod != "updateCacheDir" || info.Dir != "/cache/updates" || info.UsableSpace != 1048576 {
+			t.Fatalf("got method=%q info=%+v", lastMethod, info)
+		}
+
+		nextJSON = `{"error":"permission denied"}`
+		if _, err := androidUpdateCacheInfoFn(context.Background()); err == nil || err.Error() != "permission denied" {
+			t.Fatalf("reply.Error = %v, want permission denied", err)
+		}
+
+		nextErr = errors.New("bridge down")
+		if _, err := androidUpdateCacheInfoFn(context.Background()); err == nil || !errors.Is(err, nextErr) || !strings.Contains(err.Error(), "无法获取更新缓存目录：") {
+			t.Fatalf("wrapped call err = %v, want wrapped bridge down", err)
+		}
+	})
+
+	t.Run("androidInstallAPK statuses and errors", func(t *testing.T) {
+		nextErr = nil
+		nextJSON = `{"status":"permission_required"}`
+		res, err := androidInstallAPK(context.Background(), "/cache/app.apk")
+		if err != nil || !res.PermissionRequired {
+			t.Fatalf("installAPK = (%+v, %v), want PermissionRequired", res, err)
+		}
+		if lastMethod != "installAPK" {
+			t.Fatalf("lastMethod = %q, want installAPK", lastMethod)
+		}
+		if m, ok := lastArgs.(map[string]any); !ok || m["path"] != "/cache/app.apk" {
+			t.Fatalf("lastArgs = %#v, want path=/cache/app.apk", lastArgs)
+		}
+
+		nextJSON = `{"error":"installer unavailable"}`
+		if _, err := androidInstallAPK(context.Background(), "/cache/app.apk"); err == nil || err.Error() != "installer unavailable" {
+			t.Fatalf("reply.Error = %v, want installer unavailable", err)
+		}
+
+		nextErr = errors.New("rpc timeout")
+		if _, err := androidInstallAPK(context.Background(), "/cache/app.apk"); err == nil || !errors.Is(err, nextErr) || !strings.Contains(err.Error(), "无法启动系统安装器：") {
+			t.Fatalf("wrapped call err = %v, want wrapped rpc timeout", err)
+		}
+	})
+
+	t.Run("unwrapped transport error when errPrefix is empty", func(t *testing.T) {
+		nextErr = errors.New("native error")
+		var reply struct {
+			androidPluginReply
+		}
+		err := callAndroidPlugin(context.Background(), "systemProxy", nil, &reply, "")
+		if !errors.Is(err, nextErr) || err.Error() != "native error" {
+			t.Fatalf("callAndroidPlugin err = %v, want native error", err)
+		}
+	})
+}
+
+func TestCheckAppUpdateDarwinMyGoErrorDoesNotFallback(t *testing.T) {
+	t.Run("darwin with mygo enabled returns mygo error without GitHub fallback", func(t *testing.T) {
+		wantErr := errors.New(`mygo: checking for updates: Get "https://github.com/dongyu-will/folio/releases/latest/download/update-darwin-arm64.json": HTTP 503`)
+		githubCalls := 0
+		androidCalls := 0
+
+		info, err := checkAppUpdateWith(
+			context.Background(),
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				return nil, wantErr
+			},
+			func(context.Context) (*updateInfo, error) {
+				androidCalls++
+				return &updateInfo{Version: "9.9.9"}, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return &updateInfo{Version: "0.9.0", ReleaseURL: folioReleasesURL}, nil
+			},
+		)
+		if info != nil {
+			t.Fatalf("expected nil updateInfo on mygo error, got %+v", info)
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
+		}
+		if githubCalls != 0 {
+			t.Fatalf("expected checkGitHubRelease not to be called, got %d calls", githubCalls)
+		}
+		if androidCalls != 0 {
+			t.Fatalf("expected checkAndroidUpdate not to be called, got %d calls", androidCalls)
+		}
+	})
+
+	t.Run("darwin with mygo enabled returns ctx error on cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		githubCalls := 0
+
+		info, err := checkAppUpdateWith(
+			ctx,
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				return nil, errors.New("wrapped cancel")
+			},
+			func(context.Context) (*updateInfo, error) {
+				t.Fatal("androidCheck must not be called on darwin")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return nil, nil
+			},
+		)
+		if info != nil {
+			t.Fatalf("expected nil updateInfo, got %+v", info)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if githubCalls != 0 {
+			t.Fatalf("expected 0 github fallback calls, got %d", githubCalls)
+		}
+	})
+
+	t.Run("darwin with mygo enabled returns signed update and up-to-date nil", func(t *testing.T) {
+		githubCalls := 0
+		info, err := checkAppUpdateWith(
+			context.Background(),
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				return &mygo.Update{Version: "v0.5.0", Notes: "  Signed release  "}, nil
+			},
+			func(context.Context) (*updateInfo, error) { return nil, nil },
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return nil, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if info == nil || !info.UsingMyGo || info.Version != "0.5.0" || info.Notes != "Signed release" || info.mygoUpdate == nil {
+			t.Fatalf("unexpected updateInfo: %+v", info)
+		}
+		if githubCalls != 0 {
+			t.Fatalf("expected 0 github calls, got %d", githubCalls)
+		}
+
+		upToDate, err := checkAppUpdateWith(
+			context.Background(),
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) { return nil, nil },
+			func(context.Context) (*updateInfo, error) { return nil, nil },
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return &updateInfo{Version: "0.5.0"}, nil
+			},
+		)
+		if err != nil || upToDate != nil || githubCalls != 0 {
+			t.Fatalf("up-to-date check got (%+v, %v, githubCalls=%d), want (nil, nil, 0)", upToDate, err, githubCalls)
+		}
+	})
+
+	t.Run("darwin dev build with mygo disabled falls through to GitHub release check", func(t *testing.T) {
+		mygoCalls := 0
+		githubCalls := 0
+		want := &updateInfo{Version: "0.5.0", ReleaseURL: folioReleasesURL}
+
+		info, err := checkAppUpdateWith(
+			context.Background(),
+			"darwin",
+			func() bool { return false },
+			func(context.Context) (*mygo.Update, error) {
+				mygoCalls++
+				return nil, errors.New("should not be called")
+			},
+			func(context.Context) (*updateInfo, error) {
+				t.Fatal("androidCheck must not be called on darwin")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return want, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if info != want || mygoCalls != 0 || githubCalls != 1 {
+			t.Fatalf("got info=%+v mygoCalls=%d githubCalls=%d", info, mygoCalls, githubCalls)
+		}
+	})
+
+	t.Run("android and windows dispatch remain unchanged", func(t *testing.T) {
+		androidCalls := 0
+		githubCalls := 0
+		wantAndroid := &updateInfo{Version: "0.5.0", APKName: "folio-0.5.0-android-arm64.apk"}
+		info, err := checkAppUpdateWith(
+			context.Background(),
+			"android",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				t.Fatal("mygoCheck must not be called on android")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				androidCalls++
+				return wantAndroid, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return nil, nil
+			},
+		)
+		if err != nil || info != wantAndroid || androidCalls != 1 || githubCalls != 0 {
+			t.Fatalf("android dispatch got (%+v, %v, android=%d, github=%d)", info, err, androidCalls, githubCalls)
+		}
+
+		wantWin := &updateInfo{Version: "0.5.0", ReleaseURL: folioReleasesURL}
+		info, err = checkAppUpdateWith(
+			context.Background(),
+			"windows",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				t.Fatal("mygoCheck must not be called on windows")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				t.Fatal("androidCheck must not be called on windows")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return wantWin, nil
+			},
+		)
+		if err != nil || info != wantWin || githubCalls != 1 {
+			t.Fatalf("windows dispatch got (%+v, %v, github=%d)", info, err, githubCalls)
+		}
+	})
 }
