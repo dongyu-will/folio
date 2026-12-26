@@ -89,7 +89,7 @@ private func runOneShot(args: [String]) throws {
     let width = Double(args[1]) ?? 0
     let height = Double(args[2]) ?? 0
     let target = Double(args[3]) ?? 0
-    let data = FileHandle.standardInput.readDataToEndOfFile()
+    let data = try FileHandle.standardInput.readToEnd() ?? Data()
     var pngData: Data?
     autoreleasepool {
         pngData = renderDrawing(data: data, width: width, height: height, target: target)

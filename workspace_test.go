@@ -142,10 +142,10 @@ func TestBlocksCoverBodyAndSanitizeExportName(t *testing.T) {
 	if n.BlocksCoverBody(n.Body) {
 		t.Fatal("edited note must not defer to original blocks")
 	}
-	if got := sanitizeExportName("高数/级数:总结*?"); got != "高数_级数_总结__" {
+	if got := notebook.SanitizeName("高数/级数:总结*?"); got != "高数_级数_总结__" {
 		t.Fatalf("unexpected sanitized filename: %q", got)
 	}
-	if got := sanitizeExportName("   "); got != "Folio" {
+	if got := notebook.SanitizeName("   "); got != "Folio" {
 		t.Fatalf("expected fallback name Folio, got %q", got)
 	}
 }
@@ -296,19 +296,19 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 	// No customizable Folio menu items should hardcode accelerators (let ShortcutRecorder stay conflict-free).
 	for _, it := range []*mygo.MenuItem{
 		refs.checkUpdate, refs.prefs, refs.commandPalette, refs.importItem, refs.exportMD, refs.exportBackup,
-		refs.syncWebDAV, refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
+		refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
 	} {
 		if it.Accelerator != "" {
 			t.Fatalf("customizable menu item %q must not hardcode accelerator %q", it.Label, it.Accelerator)
 		}
+		if it.Icon == nil {
+			t.Fatalf("missing native menu icon for %q", it.Label)
+		}
 	}
 
-	// Initial state: bookNoDocs has notes, no docs, no WebDAV, sidebar visible, canvas mode.
+	// Initial state: bookNoDocs has notes, no docs, sidebar visible, canvas mode.
 	if !refs.importItem.IsEnabled() || !refs.exportMD.IsEnabled() || !refs.exportBackup.IsEnabled() {
 		t.Fatal("expected import/export menu items enabled")
-	}
-	if refs.syncWebDAV.IsEnabled() {
-		t.Fatal("expected syncWebDAV disabled without WebDAVURL")
 	}
 	if !refs.modeCanvas.IsEnabled() || !refs.modeCanvas.IsChecked() || refs.modeSplit.IsEnabled() || refs.modePDF.IsEnabled() {
 		t.Fatalf("unexpected initial mode menu states: canvas=(%v,%v) split=(%v,%v) pdf=(%v,%v)",
@@ -320,12 +320,11 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		t.Fatalf("unexpected sidebar/recite checks: sidebar=%v recite=%v", refs.sidebar.IsChecked(), refs.recite.IsChecked())
 	}
 
-	// Switch to bookWithDocs + enable WebDAV + switch modes + toggle sidebar & recite.
-	app.settings.WebDAVURL = "https://dav.example.com/folio"
+	// Switch to bookWithDocs + switch modes + toggle sidebar & recite.
 	app.setLibrary(notebook.Library{Books: []notebook.Book{bookNoDocs, bookWithDocs}}, bookWithDocs.ID)
 	app.notify()
-	if !refs.syncWebDAV.IsEnabled() || !refs.modeSplit.IsEnabled() || !refs.modePDF.IsEnabled() {
-		t.Fatal("expected WebDAV sync and split/PDF modes enabled")
+	if !refs.modeSplit.IsEnabled() || !refs.modePDF.IsEnabled() {
+		t.Fatal("expected split/PDF modes enabled")
 	}
 
 	app.setMode(splitMode)
@@ -438,5 +437,54 @@ func TestSearchResultSubtitleVariants(t *testing.T) {
 	uniGot := app.searchResultSubtitle("unicode", "target")
 	if !strings.Contains(uniGot, "target") || !strings.HasPrefix(uniGot, "…") {
 		t.Fatalf("expected safe unicode case-fold windowing, got %q", uniGot)
+	}
+}
+
+func TestWorkspaceReplaceBook(t *testing.T) {
+	b1 := notebook.Book{
+		ID:    "h1/t1",
+		Title: "高数",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "旧标题", Body: "旧正文"}},
+	}
+	b2 := notebook.Book{
+		ID:    "h2/t2",
+		Title: "线代",
+		Roots: []string{"m1"},
+		Notes: []notebook.Note{{ID: "m1", Title: "矩阵", Body: "行列式"}},
+	}
+	app := &workspace{}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{b1, b2}}, b1.ID)
+
+	app.query = "旧标题"
+	if hits := app.searchNotes(); !slices.Equal(hits, []string{"n1"}) || !app.cachedQueryReady {
+		t.Fatalf("expected initial cached hit [n1], got %v (ready=%v)", hits, app.cachedQueryReady)
+	}
+
+	// Replacing active book updates a.books, invalidates search, and rebuilds a.tree.
+	b1Updated := b1
+	b1Updated.Title = "高等数学"
+	b1Updated.Notes = []notebook.Note{{ID: "n1", Title: "新标题", Body: "新正文"}}
+	app.replaceBook(b1Updated)
+
+	if app.cachedQueryReady {
+		t.Fatal("expected replaceBook to invalidate search cache")
+	}
+	if app.books[0].Title != "高等数学" || app.tree.book.Title != "高等数学" || app.tree.notes["n1"].Title != "新标题" {
+		t.Fatalf("replaceBook did not update active book/tree: books[0]=%+v tree=%+v", app.books[0], app.tree.book)
+	}
+	if app.books[1].ID != b2.ID || app.books[1].Title != b2.Title {
+		t.Fatalf("replaceBook unexpectedly modified unrelated book: %+v", app.books[1])
+	}
+
+	// Replacing a non-active book updates a.books without clobbering the active a.tree.
+	b2Updated := b2
+	b2Updated.Title = "线性代数"
+	app.replaceBook(b2Updated)
+	if app.books[1].Title != "线性代数" {
+		t.Fatalf("expected non-active book updated in a.books, got %+v", app.books[1])
+	}
+	if app.bookID != b1.ID || app.tree.book.ID != b1.ID || app.tree.book.Title != "高等数学" {
+		t.Fatalf("replacing non-active book clobbered active tree: bookID=%q tree=%+v", app.bookID, app.tree.book)
 	}
 }

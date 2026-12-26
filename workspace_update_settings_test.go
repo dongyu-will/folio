@@ -1144,24 +1144,20 @@ func TestStylusSwitchRevertsAndRetriesOnSaveFailure(t *testing.T) {
 	}
 }
 
-func TestFriendlyErrorWebDAVRedactionAndRawGuard(t *testing.T) {
+func TestFriendlyErrorIntegrityRedactionAndRawGuard(t *testing.T) {
 	cases := []struct {
-		in   string
+		in   error
 		want string
 	}{
-		{"WebDAV 地址不能包含用户名或密码，请填写在下方的账户名与应用密码栏", "用户名或密码"},
-		{"WebDAV 地址不能包含查询参数或片段，请填写纯净的目录地址", "查询参数或片段"},
-		{"为保护同步凭据，远程 WebDAV 地址必须使用 HTTPS", "HTTPS"},
-		{"WebDAV 地址格式无效，需以 http:// 或 https:// 开头", "格式无效"},
-		{"WebDAV 认证失败，请检查用户名或密码", "认证失败"},
-		{"WebDAV 不允许跨主机重定向，已阻止发送凭据", "重定向不安全"},
-		{"WebDAV 远端文件体积超出安全上限，已取消下载", "超出安全大小上限"},
-		{"WebDAV 上传失败（HTTP 507）", "空间不足"},
-		{"WebDAV 下载失败（HTTP 500）", "服务器返回异常"},
+		{notebook.ErrStoreIntegrity, "不完整"},
+		{errors.New("备份清单记录 2 本笔记本，但索引包含 1 本，已取消恢复"), "备份文件不完整"},
+		{errors.New("备份索引损坏：unexpected EOF"), "备份文件不完整"},
+		{errors.New("备份笔记文件损坏：open missing.json: no such file or directory"), "备份文件不完整"},
+		{errors.New("备份文件缺少 index.json"), "备份文件不完整"},
 	}
 	for _, tc := range cases {
-		if got := friendlyError(errors.New(tc.in)); !strings.Contains(got, tc.want) {
-			t.Fatalf("friendlyError(%q) = %q, want substring %q", tc.in, got, tc.want)
+		if got := friendlyError(tc.in); !strings.Contains(got, tc.want) {
+			t.Fatalf("friendlyError(%v) = %q, want substring %q", tc.in, got, tc.want)
 		}
 	}
 
@@ -1379,5 +1375,86 @@ func TestAndroidUpdatePendingPathInstallStateAndSplitScreenResume(t *testing.T) 
 	}
 	if se := tester.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestMacOSMyGoCheckFailureDoesNotPersistLastUpdateCheckUnix(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	staleCheckUnix := time.Now().Add(-13 * time.Hour).Unix()
+	if err := store.SaveSettings(notebook.Settings{LastUpdateCheckUnix: staleCheckUnix}); err != nil {
+		t.Fatalf("save initial settings: %v", err)
+	}
+
+	app := &workspace{
+		store:    store,
+		settings: notebook.Settings{LastUpdateCheckUnix: staleCheckUnix},
+	}
+	app.isOnlineFn = func() bool { return true }
+
+	cdnErr := errors.New(`mygo: checking for updates: Get "https://github.com/dongyu-will/folio/releases/latest/download/update-darwin-arm64.json": dial tcp 20.205.243.166:443: i/o timeout`)
+	mygoCalls := 0
+	githubCalls := 0
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		return checkAppUpdateWith(
+			ctx,
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				mygoCalls++
+				return nil, cdnErr
+			},
+			func(context.Context) (*updateInfo, error) {
+				t.Fatal("androidCheck must not run on darwin")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return &updateInfo{Version: "0.9.0", ReleaseURL: folioReleasesURL}, nil
+			},
+		)
+	}
+
+	// 1. Background auto-check: stays silent and leaves LastUpdateCheckUnix unchanged
+	// so the next launch retries instead of caching a degraded fallback for 12 hours.
+	app.maybeAutoCheckUpdates()
+	if mygoCalls != 1 || githubCalls != 0 {
+		t.Fatalf("auto-check calls: mygo=%d github=%d, want mygo=1 github=0", mygoCalls, githubCalls)
+	}
+	if st := app.updateSnapshot(); st.phase != updateIdle || st.errText != "" || st.info != nil {
+		t.Fatalf("background macOS mygo failure must stay silent, got %+v", st)
+	}
+	if app.settings.LastUpdateCheckUnix != staleCheckUnix {
+		t.Fatalf("background failure modified in-memory LastUpdateCheckUnix: got %d, want %d", app.settings.LastUpdateCheckUnix, staleCheckUnix)
+	}
+	if saved, err := store.ReadSettings(); err != nil || saved.LastUpdateCheckUnix != staleCheckUnix {
+		t.Fatalf("background failure modified persisted LastUpdateCheckUnix: saved=%+v err=%v", saved, err)
+	}
+
+	// 2. Manual check: transitions to updateError with friendly message and leaves
+	// LastUpdateCheckUnix unchanged.
+	app.checkForUpdates()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.updateSnapshot().phase == updateError {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	st := app.updateSnapshot()
+	if st.phase != updateError {
+		t.Fatalf("manual check phase = %d, want updateError (%d)", st.phase, updateError)
+	}
+	wantFriendly := summarizeUpdateError(cdnErr)
+	if st.errText != wantFriendly || st.errText == "" || strings.Contains(st.errText, "https://") || strings.Contains(st.errText, "20.205.243.166") {
+		t.Fatalf("manual check errText = %q, want friendly %q without raw URL/IP", st.errText, wantFriendly)
+	}
+	if mygoCalls != 2 || githubCalls != 0 {
+		t.Fatalf("manual check calls: mygo=%d github=%d, want mygo=2 github=0", mygoCalls, githubCalls)
+	}
+	if app.settings.LastUpdateCheckUnix != staleCheckUnix {
+		t.Fatalf("manual failure modified in-memory LastUpdateCheckUnix: got %d, want %d", app.settings.LastUpdateCheckUnix, staleCheckUnix)
+	}
+	if saved, err := store.ReadSettings(); err != nil || saved.LastUpdateCheckUnix != staleCheckUnix {
+		t.Fatalf("manual failure modified persisted LastUpdateCheckUnix: saved=%+v err=%v", saved, err)
 	}
 }

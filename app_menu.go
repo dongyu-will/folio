@@ -2,7 +2,6 @@ package main
 
 import (
 	"math"
-	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -15,7 +14,6 @@ type appMenuRefs struct {
 	importItem     *mygo.MenuItem
 	exportMD       *mygo.MenuItem
 	exportBackup   *mygo.MenuItem
-	syncWebDAV     *mygo.MenuItem
 	commandPalette *mygo.MenuItem
 	modeCanvas     *mygo.MenuItem
 	modeSplit      *mygo.MenuItem
@@ -30,8 +28,6 @@ type appMenuState struct {
 	hasBook        bool
 	canExportMD    bool
 	hasStore       bool
-	hasWebDAV      bool
-	webdavBusy     bool
 	hasDocs        bool
 	sidebarVisible bool
 	reciteMode     bool
@@ -53,6 +49,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	refs := &appMenuRefs{}
 	refs.checkUpdate = &mygo.MenuItem{
 		Label: "检查更新…",
+		Icon:  mustMenuIcon("updates", icUpdateRefresh),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openPreferencesAtUpdate()
@@ -64,6 +61,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.prefs = &mygo.MenuItem{
 		Label: "设置…",
+		Icon:  mustMenuIcon("settings", icSettings),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openPreferences()
@@ -74,6 +72,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.importItem = &mygo.MenuItem{
 		Label: "导入笔记或 PDF…",
+		Icon:  miImport,
 		Click: runUI(func() {
 			if !a.editing() && !a.busy {
 				a.chooseImport()
@@ -85,6 +84,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.exportMD = &mygo.MenuItem{
 		Label: "导出 Markdown（.zip）…",
+		Icon:  miExport,
 		Click: runUI(func() {
 			if !a.editing() && !a.busy && a.bookID != "" && len(a.tree.book.Notes) > 0 {
 				a.exportMarkdown()
@@ -96,6 +96,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.exportBackup = &mygo.MenuItem{
 		Label: "导出整库备份…",
+		Icon:  mustMenuIcon("backup", icStorage),
 		Click: runUI(func() {
 			if !a.editing() && !a.busy && a.store != nil {
 				a.exportBackup()
@@ -105,19 +106,9 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 			}
 		}),
 	}
-	refs.syncWebDAV = &mygo.MenuItem{
-		Label: "WebDAV 立即同步",
-		Click: runUI(func() {
-			if !a.editing() && !a.busy && !a.webdavBusy && a.store != nil && strings.TrimSpace(a.settings.WebDAVURL) != "" {
-				a.syncSavedWebDAV()
-				a.notify()
-			} else {
-				a.forceSyncAppMenu()
-			}
-		}),
-	}
 	refs.commandPalette = &mygo.MenuItem{
 		Label: "命令面板…",
+		Icon:  mustMenuIcon("commands", icShortcut),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openCommandPalette()
@@ -128,6 +119,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.modeCanvas = &mygo.MenuItem{
 		Label: "画布",
+		Icon:  mustMenuIcon("canvas", icCanvas),
 		Type:  mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {
@@ -143,6 +135,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.modeSplit = &mygo.MenuItem{
 		Label: "分屏",
+		Icon:  mustMenuIcon("split", icSplitColumns),
 		Type:  mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" && a.pdf.document != "" {
@@ -158,6 +151,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.modePDF = &mygo.MenuItem{
 		Label: "PDF",
+		Icon:  miPDF,
 		Type:  mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" && a.pdf.document != "" {
@@ -173,6 +167,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.sidebar = &mygo.MenuItem{
 		Label: "显示侧边栏",
+		Icon:  mustMenuIcon("sidebar", icSidebar),
 		Type:  mygo.MenuItemCheckbox,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {
@@ -183,6 +178,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 	}
 	refs.recite = &mygo.MenuItem{
 		Label: "背诵模式",
+		Icon:  mustMenuIcon("recite", icBook),
 		Type:  mygo.MenuItemCheckbox,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {
@@ -217,8 +213,6 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 				mygo.Separator(),
 				refs.exportMD,
 				refs.exportBackup,
-				mygo.Separator(),
-				refs.syncWebDAV,
 				mygo.Separator(),
 				{Role: mygo.RoleClose},
 			},
@@ -259,8 +253,6 @@ func (a *workspace) currentAppMenuState() appMenuState {
 		hasBook:        hasBook,
 		canExportMD:    hasBook && len(a.tree.book.Notes) > 0,
 		hasStore:       a.store != nil,
-		hasWebDAV:      strings.TrimSpace(a.settings.WebDAVURL) != "",
-		webdavBusy:     a.webdavBusy,
 		hasDocs:        hasBook && a.pdf.document != "",
 		sidebarVisible: hasBook && !a.settings.SidebarCollapsed && !a.sidebarHiddenForSplit,
 		reciteMode:     hasBook && a.reciteMode,
@@ -296,7 +288,6 @@ func (a *workspace) syncAppMenuInternal(force bool) {
 	refs.importItem.SetEnabled(idle && next.hasStore)
 	refs.exportMD.SetEnabled(idle && next.canExportMD)
 	refs.exportBackup.SetEnabled(idle && next.hasStore)
-	refs.syncWebDAV.SetEnabled(idle && !next.webdavBusy && next.hasStore && next.hasWebDAV)
 
 	refs.modeCanvas.SetEnabled(!next.editing && next.hasBook)
 	refs.modeSplit.SetEnabled(!next.editing && next.hasDocs)

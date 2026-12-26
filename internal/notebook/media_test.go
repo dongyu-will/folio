@@ -528,7 +528,7 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 	if _, err := store.SaveNote(res.BookID, "QA-1", "我修改的标题", "我修改的正文"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.update(func(l *Library) (bool, error) {
+	preLib, err := store.update(func(l *Library) (bool, error) {
 		b := &l.Books[0]
 		b.MediaVersion = 4
 		b.Documents[0].Title = "文档 1"
@@ -558,16 +558,28 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 		)
 		b.Roots = append(b.Roots, "GHOST-1", "SKETCH-BG")
 		return true, nil
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := store.RecoverMedia(pkgDir); err != nil {
+	changed, err := store.RecoverMedia(pkgDir, preLib.Books)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected RecoverMedia to report changed=true when upgrading v4 book")
 	}
 	upgradedLib, err := store.Read()
 	if err != nil {
 		t.Fatal(err)
+	}
+	changedAgain, err := store.RecoverMedia(pkgDir, upgradedLib.Books)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changedAgain {
+		t.Fatal("expected RecoverMedia to report changed=false when books are already upgraded")
 	}
 	ub := upgradedLib.Books[0]
 	if ub.MediaVersion != 5 {
