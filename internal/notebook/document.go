@@ -109,6 +109,19 @@ func copyAndHashPDF(dst io.Writer, input io.Reader, expectedSize int64, onProgre
 	return fmt.Sprintf("%x", hash.Sum(nil)), fmt.Sprintf("%x", md5Hash.Sum(nil)), nil
 }
 
+func syncFilePath(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		f, err = os.Open(path)
+		if err != nil {
+			return err
+		}
+	}
+	syncErr := syncFileFn(f)
+	closeErr := f.Close()
+	return errors.Join(syncErr, closeErr)
+}
+
 func (s *Store) addInFlightDocument(id string) {
 	if id == "" {
 		return
@@ -167,7 +180,7 @@ func (s *Store) saveDocument(ctx context.Context, source io.Reader, title string
 	}
 	defer os.Remove(temp.Name())
 	docID, docMD5, copyErr := copyAndHashPDF(temp, input, expectedSize, onProgress)
-	if err := mapDiskSpaceError(errors.Join(copyErr, temp.Sync(), temp.Close())); err != nil {
+	if err := mapDiskSpaceError(errors.Join(copyErr, syncFileFn(temp), temp.Close())); err != nil {
 		return Document{}, "", false, err
 	}
 	doc := Document{ID: docID, Title: title}
@@ -177,6 +190,10 @@ func (s *Store) saveDocument(ctx context.Context, source io.Reader, title string
 		return doc, docMD5, false, nil
 	}
 	if err := os.Rename(temp.Name(), dst); err != nil {
+		s.releaseInFlightDocument(doc.ID)
+		return Document{}, "", false, mapDiskSpaceError(err)
+	}
+	if err := syncDirFn(dir); err != nil {
 		s.releaseInFlightDocument(doc.ID)
 		return Document{}, "", false, mapDiskSpaceError(err)
 	}
@@ -221,7 +238,15 @@ func (s *Store) saveDocumentFromPath(ctx context.Context, path, title string, ca
 		s.releaseInFlightDocument(doc.ID)
 		return Document{}, "", false, err
 	}
+	if err := syncFilePath(path); err != nil {
+		s.releaseInFlightDocument(doc.ID)
+		return Document{}, "", false, mapDiskSpaceError(err)
+	}
 	if err := os.Rename(path, dst); err == nil {
+		if err := syncDirFn(filepath.Dir(dst)); err != nil {
+			s.releaseInFlightDocument(doc.ID)
+			return Document{}, "", false, mapDiskSpaceError(err)
+		}
 		return doc, docMD5, true, nil
 	}
 	s.releaseInFlightDocument(doc.ID)
