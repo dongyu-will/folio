@@ -177,6 +177,7 @@ func (a *workspace) releaseMemoryCaches() {
 	a.drawing.pdf, a.drawing.canvas = inkLayers{}, inkLayers{}
 	a.layoutCache = mindmapLayoutCache{gen: a.layoutCache.gen}
 	a.measureCache = nil
+	a.measureCacheByRef = nil
 	a.measureCacheTreeID = 0
 	a.secTitleCache = nil
 	a.secTitleCacheGen = 0

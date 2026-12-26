@@ -853,6 +853,227 @@ func TestMediaDimsCacheBounded(t *testing.T) {
 	}
 }
 
+func makeDistinctMediaRefBook(count int) (notebook.Book, []string) {
+	refs := make([]string, count)
+	kids := make([]string, count)
+	notes := make([]notebook.Note, 0, count+1)
+	for i := 0; i < count; i++ {
+		ref := fmt.Sprintf("%064x.png", i+1)
+		refs[i] = ref
+		id := fmt.Sprintf("img-%05d", i)
+		kids[i] = id
+		notes = append(notes, notebook.Note{
+			ID:    id,
+			Title: fmt.Sprintf("图卡 %d", i),
+			Clip:  ref,
+		})
+	}
+	notes = append([]notebook.Note{{
+		ID:       "root",
+		Title:    "大图谱根节点",
+		Children: kids,
+	}}, notes...)
+	return notebook.Book{
+		ID:    fmt.Sprintf("large-media-%d", count),
+		Title: fmt.Sprintf("大图谱 %d", count),
+		Roots: []string{"root"},
+		Notes: notes,
+	}, refs
+}
+
+func drainAllMediaDimsCallbacks(t *testing.T, app *workspace, uiCh chan func()) int {
+	t.Helper()
+	total := 0
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		drained := 0
+		for {
+			select {
+			case fn := <-uiCh:
+				fn()
+				drained++
+				total++
+			default:
+				goto checkIdle
+			}
+		}
+	checkIdle:
+		p := &app.media.dimsProber
+		p.mu.Lock()
+		idle := len(p.queue) == 0 && p.busy == 0 && p.workers == 0 && len(p.results) == 0 && !p.flushScheduled
+		p.mu.Unlock()
+		if idle && app.media.decoding == 0 && drained == 0 && len(uiCh) == 0 {
+			return total
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out draining async media dims callbacks")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestAsyncImageDimsConvergesAboveMediaDimsCacheLimit(t *testing.T) {
+	counts := []int{mediaDimsMaxEntries, mediaDimsMaxEntries + 1, 5000}
+
+	for _, count := range counts {
+		t.Run(fmt.Sprintf("mapLayout_%d", count), func(t *testing.T) {
+			store := notebook.NewStore(t.TempDir())
+			book, refs := makeDistinctMediaRefBook(count)
+			otherBook := notebook.Book{
+				ID:    "other-book",
+				Title: "切换书籍",
+				Roots: []string{"o1"},
+				Notes: []notebook.Note{{ID: "o1", Title: "纯文字"}},
+			}
+			lib := notebook.Library{Books: []notebook.Book{book, otherBook}}
+
+			uiCh := make(chan func(), 1024)
+			var probes atomic.Int64
+			app := &workspace{
+				store:     store,
+				rev:       ui.NewSignal[uint64](0),
+				canvasRev: ui.NewSignal[uint64](0),
+			}
+			app.postUI = func(fn func()) { uiCh <- fn }
+			app.media.probeDimsFn = func(path string) (image.Point, mediaFailKind) {
+				probes.Add(1)
+				return image.Pt(240, 120), mediaFailNone
+			}
+			app.setLibrary(lib, book.ID)
+
+			// First layout schedules all distinct image refs without blocking.
+			app.mapLayout()
+			drainAllMediaDimsCallbacks(t, app, uiCh)
+
+			// First settled layout uses all resolved 240x120 dimensions.
+			nodes, _, _ := app.mapLayout()
+			drainAllMediaDimsCallbacks(t, app, uiCh)
+			if len(nodes) != count+1 {
+				t.Fatalf("expected %d nodes, got %d", count+1, len(nodes))
+			}
+			if got := probes.Load(); got != int64(count) {
+				t.Fatalf("expected exactly %d probes after initial settle, got %d", count, got)
+			}
+			if len(app.mediaDims) > mediaDimsMaxEntries {
+				t.Fatalf("expected cross-book mediaDims bounded <= %d, got %d", mediaDimsMaxEntries, len(app.mediaDims))
+			}
+			for _, nd := range nodes {
+				if nd.id == "root" {
+					continue
+				}
+				if len(nd.imageHeight) != 1 || nd.imageHeight[0] == 64 {
+					t.Fatalf("expected settled image height for %q (not 64px fallback), got %v", nd.id, nd.imageHeight)
+				}
+			}
+
+			// Five consecutive idle cycles must enqueue zero probes and trigger zero layout invalidations.
+			stableProbes := probes.Load()
+			stableDimsRev := app.mediaDimsRev
+			stableLayoutGen := app.layoutCache.gen
+			for cycle := 0; cycle < 5; cycle++ {
+				app.mapLayout()
+				flushed := drainAllMediaDimsCallbacks(t, app, uiCh)
+				if flushed != 0 {
+					t.Fatalf("cycle %d: expected 0 callbacks while idle, got %d", cycle, flushed)
+				}
+				if probes.Load() != stableProbes {
+					t.Fatalf("cycle %d: expected 0 new probes while idle, got %d", cycle, probes.Load()-stableProbes)
+				}
+				if app.mediaDimsRev != stableDimsRev {
+					t.Fatalf("cycle %d: expected mediaDimsRev unchanged (%d), got %d", cycle, stableDimsRev, app.mediaDimsRev)
+				}
+				if app.layoutCache.gen != stableLayoutGen {
+					t.Fatalf("cycle %d: expected layoutCache.gen unchanged (%d), got %d", cycle, stableLayoutGen, app.layoutCache.gen)
+				}
+			}
+
+			// Selective invalidation: retrying one ref invalidates only that card in measureCache, not all cards.
+			measureBefore := len(app.measureCache)
+			app.retryMedia(refs[0])
+			if len(app.measureCache) != measureBefore-1 {
+				t.Fatalf("expected retryMedia to invalidate only 1 card from measureCache (%d -> %d), got %d", measureBefore, measureBefore-1, len(app.measureCache))
+			}
+			app.mapLayout()
+			drainAllMediaDimsCallbacks(t, app, uiCh)
+			app.mapLayout()
+			drainAllMediaDimsCallbacks(t, app, uiCh)
+			if got := probes.Load(); got != stableProbes+1 {
+				t.Fatalf("expected retryMedia of 1 ref to trigger exactly 1 probe, got %d", got-stableProbes)
+			}
+
+			// Switching books releases active-layout dims while keeping cross-book cache bounded.
+			app.setLibrary(lib, otherBook.ID)
+			if len(app.media.activeDims) != 0 {
+				t.Fatalf("expected book switch to clear activeDims, got %d", len(app.media.activeDims))
+			}
+			if len(app.mediaDims) > mediaDimsMaxEntries {
+				t.Fatalf("expected cross-book mediaDims bounded <= %d after switch, got %d", mediaDimsMaxEntries, len(app.mediaDims))
+			}
+		})
+	}
+
+	for _, count := range counts {
+		t.Run(fmt.Sprintf("window_1280x760_%d", count), func(t *testing.T) {
+			store := notebook.NewStore(t.TempDir())
+			book, _ := makeDistinctMediaRefBook(count)
+			lib := notebook.Library{Books: []notebook.Book{book}}
+
+			uiCh := make(chan func(), 1024)
+			var probes atomic.Int64
+			app := &workspace{store: store}
+			app.postUI = func(fn func()) { uiCh <- fn }
+			app.media.probeDimsFn = func(path string) (image.Point, mediaFailKind) {
+				probes.Add(1)
+				return image.Pt(240, 120), mediaFailNone
+			}
+			app.setLibrary(lib, book.ID)
+			app.page = browse
+			app.settings.GraphLayout = notebook.LayoutCards
+
+			tester := ui.NewTester(app.view, 1280, 760)
+			tester.Frame()
+			drainAllMediaDimsCallbacks(t, app, uiCh)
+			tester.Frame()
+			drainAllMediaDimsCallbacks(t, app, uiCh)
+
+			if got := probes.Load(); got != int64(count) {
+				t.Fatalf("expected %d probes to settle initial render, got %d", count, got)
+			}
+			if len(app.mediaDims) > mediaDimsMaxEntries {
+				t.Fatalf("expected cross-book mediaDims bounded <= %d, got %d", mediaDimsMaxEntries, len(app.mediaDims))
+			}
+
+			stableProbes := probes.Load()
+			stableDimsRev := app.mediaDimsRev
+			stableLayoutGen := app.layoutCache.gen
+			for cycle := 0; cycle < 5; cycle++ {
+				tester.Advance(16 * time.Millisecond)
+				tester.Frame()
+				drainAllMediaDimsCallbacks(t, app, uiCh)
+				if probes.Load() != stableProbes {
+					t.Fatalf("cycle %d: expected 0 new probes while idle, got %d", cycle, probes.Load()-stableProbes)
+				}
+				if app.mediaDimsRev != stableDimsRev {
+					t.Fatalf("cycle %d: expected mediaDimsRev unchanged (%d), got %d", cycle, stableDimsRev, app.mediaDimsRev)
+				}
+				if app.layoutCache.gen != stableLayoutGen {
+					t.Fatalf("cycle %d: expected layoutCache.gen unchanged (%d), got %d", cycle, stableLayoutGen, app.layoutCache.gen)
+				}
+			}
+
+			if u := tester.Untracked(); len(u) > 0 {
+				t.Fatalf("idle large mindmap untracked reads: %v", u)
+			}
+			if ow := tester.OwnedWrites(); len(ow) > 0 {
+				t.Fatalf("idle large mindmap owned writes: %v", ow)
+			}
+			if se := tester.StaticEffects(); len(se) > 0 {
+				t.Fatalf("idle large mindmap static effects: %v", se)
+			}
+		})
+	}
+}
+
 func BenchmarkMapLayoutImageDims200(b *testing.B) {
 	store := notebook.NewStore(b.TempDir())
 	book, refs := makeImageHeavyBook(b, store, 200)

@@ -153,19 +153,21 @@ type mediaOriginal struct {
 }
 
 type mediaDimJob struct {
-	ref     string
-	path    string
-	gen     uint64
-	refGen  uint64
-	probeFn func(string) (image.Point, mediaFailKind)
+	ref       string
+	path      string
+	gen       uint64
+	activeGen uint64
+	refGen    uint64
+	probeFn   func(string) (image.Point, mediaFailKind)
 }
 
 type mediaDimResult struct {
-	ref    string
-	dim    image.Point
-	fail   mediaFailKind
-	gen    uint64
-	refGen uint64
+	ref       string
+	dim       image.Point
+	fail      mediaFailKind
+	gen       uint64
+	activeGen uint64
+	refGen    uint64
 }
 
 type mediaDimsProber struct {
@@ -187,13 +189,16 @@ type mediaViewState struct {
 	original        mediaOriginal
 	readingOriginal bool
 
-	dimsStore    *notebook.Store
-	dimsPending  map[string]bool
-	dimsRetryGen map[string]uint64
-	dimsOrder    []string
-	dimsGen      uint64
-	dimsProber   mediaDimsProber
-	probeDimsFn  func(path string) (image.Point, mediaFailKind)
+	dimsStore     *notebook.Store
+	activeDims    map[string]image.Point
+	dimsPending   map[string]bool
+	dimsRetryGen  map[string]uint64
+	dimsOrder     []string
+	dimsGen       uint64
+	dimsActiveGen uint64
+	dimsResetRev  uint64
+	dimsProber    mediaDimsProber
+	probeDimsFn   func(path string) (image.Point, mediaFailKind)
 }
 
 // clearMediaCache evicts heavy thumbnail and original bitmaps while retaining
@@ -208,11 +213,22 @@ func (a *workspace) clearMediaCache() {
 	m.rev++
 }
 
+// clearActiveMediaDims drops settled dimensions pinned to the previously open
+// book while retaining the bounded cross-book a.mediaDims cache.
+func (a *workspace) clearActiveMediaDims() {
+	m := &a.media
+	m.dimsActiveGen++
+	m.activeDims = nil
+}
+
 // resetMediaDims clears cached image dimensions and discards in-flight probes.
 // Only called when the backing store changes or a backup restore replaces the library.
 func (a *workspace) resetMediaDims() {
 	m := &a.media
 	m.dimsGen++
+	m.dimsActiveGen++
+	m.dimsResetRev++
+	m.activeDims = nil
 	m.dimsPending = nil
 	m.dimsRetryGen = nil
 	m.dimsOrder = nil
@@ -250,6 +266,26 @@ func (a *workspace) setMediaDim(ref string, dim image.Point) {
 		a.media.dimsOrder = append(a.media.dimsOrder, ref)
 	}
 	a.mediaDims[ref] = dim
+}
+
+func (a *workspace) setActiveMediaDim(ref string, dim image.Point) {
+	if ref == "" || a.tree.id == 0 {
+		return
+	}
+	if a.media.activeDims == nil {
+		a.media.activeDims = make(map[string]image.Point)
+	}
+	a.media.activeDims[ref] = dim
+}
+
+func (a *workspace) lookupMediaDim(ref string) (image.Point, bool) {
+	if dim, ok := a.mediaDims[ref]; ok {
+		return dim, true
+	}
+	if dim, ok := a.media.activeDims[ref]; ok {
+		return dim, true
+	}
+	return image.Point{}, false
 }
 
 func (a *workspace) evictOldestMediaDim() bool {
@@ -342,11 +378,13 @@ func (a *workspace) retryMedia(ref string) {
 	}
 	a.syncMediaDimsStore()
 	delete(a.mediaDims, ref)
+	delete(a.media.activeDims, ref)
 	delete(a.media.dimsPending, ref)
 	if a.media.dimsRetryGen == nil {
 		a.media.dimsRetryGen = make(map[string]uint64)
 	}
 	a.media.dimsRetryGen[ref]++
+	a.invalidateMeasureCacheForRef(ref)
 	a.mediaDimsRev++
 	a.media.rev++
 	delete(a.media.failByRef, ref)
@@ -431,11 +469,12 @@ func (a *workspace) runMediaDimsWorker() {
 		p.mu.Lock()
 		p.busy--
 		p.results = append(p.results, mediaDimResult{
-			ref:    job.ref,
-			dim:    dim,
-			fail:   fail,
-			gen:    job.gen,
-			refGen: job.refGen,
+			ref:       job.ref,
+			dim:       dim,
+			fail:      fail,
+			gen:       job.gen,
+			activeGen: job.activeGen,
+			refGen:    job.refGen,
 		})
 		shouldFlush := !p.flushScheduled && (len(p.results) >= mediaDimBatchSize || len(p.queue) == 0)
 		if shouldFlush {
@@ -487,7 +526,11 @@ func (a *workspace) flushMediaDimsBatch() {
 			}
 		}
 		a.setMediaDim(res.ref, dim)
+		if res.activeGen == m.dimsActiveGen {
+			a.setActiveMediaDim(res.ref, dim)
+		}
 		a.setMediaFail(res.ref, res.fail)
+		a.invalidateMeasureCacheForRef(res.ref)
 		applied++
 	}
 	if applied > 0 {
@@ -504,6 +547,14 @@ func (a *workspace) imageDimsState(ref string) (int, int, bool) {
 	}
 	a.syncMediaDimsStore()
 	if dim, ok := a.mediaDims[ref]; ok {
+		if a.tree.id != 0 {
+			if _, inActive := a.media.activeDims[ref]; !inActive {
+				a.setActiveMediaDim(ref, dim)
+			}
+		}
+		return dim.X, dim.Y, true
+	}
+	if dim, ok := a.media.activeDims[ref]; ok {
 		return dim.X, dim.Y, true
 	}
 	m := &a.media
@@ -513,7 +564,9 @@ func (a *workspace) imageDimsState(ref string) (int, int, bool) {
 	path := a.store.MediaPath(ref)
 	if path == "" {
 		a.setMediaDim(ref, image.Point{})
+		a.setActiveMediaDim(ref, image.Point{})
 		a.setMediaFail(ref, mediaFailMissing)
+		a.invalidateMeasureCacheForRef(ref)
 		a.mediaDimsRev++
 		m.rev++
 		return 0, 0, true
@@ -525,7 +578,9 @@ func (a *workspace) imageDimsState(ref string) (int, int, bool) {
 		}
 		dim, fail := probe(path)
 		a.setMediaDim(ref, dim)
+		a.setActiveMediaDim(ref, dim)
 		a.setMediaFail(ref, fail)
+		a.invalidateMeasureCacheForRef(ref)
 		a.mediaDimsRev++
 		m.rev++
 		return dim.X, dim.Y, true
@@ -535,11 +590,12 @@ func (a *workspace) imageDimsState(ref string) (int, int, bool) {
 	}
 	m.dimsPending[ref] = true
 	a.enqueueMediaDimsProbe(mediaDimJob{
-		ref:     ref,
-		path:    path,
-		gen:     m.dimsGen,
-		refGen:  m.dimsRetryGen[ref],
-		probeFn: m.probeDimsFn,
+		ref:       ref,
+		path:      path,
+		gen:       m.dimsGen,
+		activeGen: m.dimsActiveGen,
+		refGen:    m.dimsRetryGen[ref],
+		probeFn:   m.probeDimsFn,
 	})
 	return 0, 0, false
 }
@@ -674,11 +730,14 @@ func (a *workspace) mediaThumbnailEntryState(ref string, tier int) (mediaThumbna
 }
 
 func (a *workspace) updateMediaOrientation(ref string, bitmap *ui.Bitmap) bool {
-	dim, ok := a.mediaDims[ref]
+	dim, ok := a.lookupMediaDim(ref)
 	if bitmap != nil && ok && dim.X > 0 && dim.Y > 0 {
 		w, h := bitmap.Size()
 		if (w > h && dim.X < dim.Y) || (w < h && dim.X > dim.Y) {
-			a.setMediaDim(ref, image.Pt(dim.Y, dim.X))
+			swapped := image.Pt(dim.Y, dim.X)
+			a.setMediaDim(ref, swapped)
+			a.setActiveMediaDim(ref, swapped)
+			a.invalidateMeasureCacheForRef(ref)
 			a.mediaDimsRev++
 			a.media.rev++
 			return true
