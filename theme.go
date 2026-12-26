@@ -889,10 +889,6 @@ func renderNoteRichText(p palette, text string, fontSize, lineHeight float32, se
 	renderRichContent(p, text, fontSize, lineHeight, selectable, opts)
 }
 
-func renderRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool) {
-	renderNoteRichBlock(p, blk, fallbackText, fontSize, lineHeight, selectable, richRenderOpts{})
-}
-
 func renderNoteRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool, opts richRenderOpts) {
 	txt := fallbackText
 	if txt == "" {

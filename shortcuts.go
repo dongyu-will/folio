@@ -491,13 +491,6 @@ func (a *workspace) shortcutSummary() string {
 	return summary
 }
 
-func (a *workspace) tooltipWithShortcutID(label, id string) string {
-	if sc := shortcutDisplayText(a.shortcutFor(id)); sc != "" {
-		return label + " (" + sc + ")"
-	}
-	return label
-}
-
 func (a *workspace) tooltipFuncWithShortcutID(label, id string) func() string {
 	return func() string {
 		var ks ui.KeyShortcut
