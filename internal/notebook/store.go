@@ -623,89 +623,113 @@ func mergeBookUpdate(target *Book, incoming Book) {
 	target.PDFsScanned = target.PDFsScanned || incoming.PDFsScanned
 }
 
-func (s *Store) RenameBook(bookID, title string) (Library, error) {
+func noteHasMediaRefs(n Note) bool {
+	if n.Clip != "" {
+		return true
+	}
+	for _, blk := range n.Blocks {
+		if blk.Image != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) RenameBook(bookID, title string) (Book, error) {
 	title = strings.TrimSpace(title)
 	if title == "" || len(title) > 1000 || strings.ContainsAny(title, "\r\n") {
-		return Library{}, errors.New("请输入有效的笔记本名称")
+		return Book{}, errors.New("请输入有效的笔记本名称")
 	}
-	return s.editBook(bookID, func(book *Book) error {
-		if book.Title == title {
-			return nil
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx, _, err := s.readIndex()
+	if err != nil {
+		return Book{}, err
+	}
+	pos := slices.IndexFunc(idx.Books, func(e bookEntry) bool { return e.ID == bookID })
+	if pos < 0 {
+		return Book{}, errors.New("找不到此笔记本")
+	}
+	book, err := s.readBookFile(idx.Books[pos].File)
+	if errors.Is(err, os.ErrNotExist) {
+		return Book{}, errors.New("找不到此笔记本")
+	}
+	if err != nil {
+		return Book{}, err
+	}
+	oldTitle := book.Title
+	if book.Title != title {
 		if book.SourceTitle == "" {
 			book.SourceTitle = book.Title
 		}
 		book.Title = title
-		return nil
-	}, false)
+	}
+	book.UpdatedAt = max(webdavNowUnix(), book.UpdatedAt)
+	if err := s.writeBook(book); err != nil {
+		return Book{}, err
+	}
+	if oldTitle != book.Title || idx.Books[pos].Title != book.Title {
+		// The shard owns the current title; keep the index's cached title in sync.
+		idx.Books[pos].Title = book.Title
+		idx.DeletedBooks = pruneTombstones(idx.DeletedBooks, webdavNowUnix())
+		if err := s.writeIndex(idx); err != nil {
+			return Book{}, fmt.Errorf("无法更新笔记本索引：%w", err)
+		}
+	}
+	return book, nil
 }
 
-func (s *Store) DeleteNote(bookID, noteID string) (Library, error) {
-	return s.editBook(bookID, func(book *Book) error {
-		idx := indexNote(book, noteID)
-		if noteID == "" || idx < 0 {
-			return errors.New("找不到这条笔记")
-		}
-		now := webdavNowUnix()
-		tombTS := max(now, book.Notes[idx].UpdatedAt)
-		parentID := ""
-		for _, pn := range book.Notes {
-			if slices.Contains(pn.Children, noteID) {
-				parentID = pn.ID
-				break
-			}
-		}
-		splicedChildren := slices.Clone(book.Notes[idx].Children)
-		removeNotes(book, []string{noteID})
-		for _, cid := range splicedChildren {
-			if ci := indexNote(book, cid); ci >= 0 {
-				book.Notes[ci].ParentID = parentID
-				book.Notes[ci].ParentUpdatedAt = max(now, book.Notes[ci].ParentUpdatedAt+1)
-			}
-		}
-		if book.DeletedNoteAt == nil {
-			book.DeletedNoteAt = make(map[string]int64)
-		}
-		book.DeletedNoteAt[noteID] = tombTS
-		if !strings.HasPrefix(noteID, userNotePrefix) && !slices.Contains(book.DeletedNotes, noteID) {
-			book.DeletedNotes = append(book.DeletedNotes, noteID)
-		}
-		book.UpdatedAt = max(now, book.UpdatedAt)
-		return nil
-	}, true)
-}
-
-func (s *Store) editBook(bookID string, edit func(*Book) error, collect bool) (Library, error) {
+func (s *Store) DeleteNote(bookID, noteID string) (Book, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	library, err := s.read()
+	book, found, err := s.readBookShard(bookID)
 	if err != nil {
-		return Library{}, err
+		return Book{}, err
 	}
-	i := indexBook(&library, bookID)
-	if i < 0 {
-		return Library{}, errors.New("找不到此笔记本")
+	if !found {
+		return Book{}, errors.New("找不到此笔记本")
 	}
-	book := &library.Books[i]
-	oldTitle := book.Title
-	if err := edit(book); err != nil {
-		return Library{}, err
+	idx := indexNote(&book, noteID)
+	if noteID == "" || idx < 0 {
+		return Book{}, errors.New("找不到这条笔记")
 	}
-	book.UpdatedAt = max(webdavNowUnix(), book.UpdatedAt)
-	if err := s.writeBook(*book); err != nil {
-		return Library{}, err
-	}
-	if oldTitle != book.Title {
-		// The shard owns the current title; keep the index's cached title in sync.
-		if err := s.writeIndex(makeIndexWithDeleted(library.Books, s.readDeletedBooksLocked())); err != nil {
-			return Library{}, fmt.Errorf("无法更新笔记本索引：%w", err)
+	hadMedia := noteHasMediaRefs(book.Notes[idx])
+	now := webdavNowUnix()
+	tombTS := max(now, book.Notes[idx].UpdatedAt)
+	parentID := ""
+	for _, pn := range book.Notes {
+		if slices.Contains(pn.Children, noteID) {
+			parentID = pn.ID
+			break
 		}
 	}
-	if collect {
-		s.gcMedia(library.Books)
+	splicedChildren := slices.Clone(book.Notes[idx].Children)
+	removeNotes(&book, []string{noteID})
+	for _, cid := range splicedChildren {
+		if ci := indexNote(&book, cid); ci >= 0 {
+			book.Notes[ci].ParentID = parentID
+			book.Notes[ci].ParentUpdatedAt = max(now, book.Notes[ci].ParentUpdatedAt+1)
+		}
 	}
-	return library, nil
+	if book.DeletedNoteAt == nil {
+		book.DeletedNoteAt = make(map[string]int64)
+	}
+	book.DeletedNoteAt[noteID] = tombTS
+	if !strings.HasPrefix(noteID, userNotePrefix) && !slices.Contains(book.DeletedNotes, noteID) {
+		book.DeletedNotes = append(book.DeletedNotes, noteID)
+	}
+	book.UpdatedAt = max(now, book.UpdatedAt)
+	if err := s.writeBook(book); err != nil {
+		return Book{}, err
+	}
+	if hadMedia {
+		if library, readErr := s.read(); readErr == nil {
+			s.gcMedia(library.Books)
+		}
+	}
+	return book, nil
 }
 
 // removeNotes splices surviving children into the removed nodes' positions.
@@ -757,13 +781,12 @@ func removeNotes(book *Book, ids []string) {
 
 // RecoverMedia upgrades books imported before attachments were supported.
 // Only matching archive fingerprints can change an existing notebook.
-func (s *Store) RecoverMedia(downloads string) error {
-	library, err := s.Read()
-	if err != nil {
-		return err
-	}
+// It inspects the already-loaded books slice and reports whether any book changed.
+func (s *Store) RecoverMedia(downloads string, books []Book) (bool, error) {
+	var err error
+	changed := false
 	seen := make(map[string]bool)
-	for _, book := range library.Books {
+	for _, book := range books {
 		source := book.Source
 		missingPDFs := !book.PDFsScanned && strings.EqualFold(filepath.Ext(source), ".marginpkg")
 		if (!missingPDFs && book.MediaVersion >= mediaVersion(s.inkRenderer)) ||
@@ -771,11 +794,18 @@ func (s *Store) RecoverMedia(downloads string) error {
 			continue
 		}
 		seen[source] = true
-		if _, readErr := s.importFile(filepath.Join(downloads, source), true, ImportOptions{}); !errors.Is(readErr, os.ErrNotExist) {
-			err = errors.Join(err, readErr)
+		res, readErr := s.importFile(filepath.Join(downloads, source), true, ImportOptions{})
+		if readErr != nil {
+			if !errors.Is(readErr, os.ErrNotExist) {
+				err = errors.Join(err, readErr)
+			}
+			continue
+		}
+		if res.Added > 0 || res.Updated > 0 {
+			changed = true
 		}
 	}
-	return err
+	return changed, err
 }
 
 func mergeDocuments(previous, incoming []Document) ([]Document, bool) {
@@ -826,6 +856,9 @@ func (s *Store) readBookShard(bookID string) (Book, bool, error) {
 		return Book{}, false, nil
 	}
 	book, err := s.readBookFile(idx.Books[pos].File)
+	if errors.Is(err, os.ErrNotExist) {
+		return Book{}, false, nil
+	}
 	if err != nil {
 		return Book{}, false, err
 	}
@@ -922,33 +955,33 @@ func isDescendantNote(book Book, rootID, candidateID string) bool {
 }
 
 // SaveNote persists edits by rewriting only the single target book shard.
-func (s *Store) SaveNote(bookID, noteID, title, body string) (Library, error) {
+func (s *Store) SaveNote(bookID, noteID, title, body string) (Book, error) {
 	return s.saveNote(bookID, noteID, title, body, false, nil, nil, nil)
 }
 
 // SaveNoteWithMeta persists title/body plus optional color, tags, and parent move.
-func (s *Store) SaveNoteWithMeta(bookID, noteID, title, body string, color *int, tags []string, newParentID *string) (Library, error) {
+func (s *Store) SaveNoteWithMeta(bookID, noteID, title, body string, color *int, tags []string, newParentID *string) (Book, error) {
 	return s.saveNote(bookID, noteID, title, body, true, color, tags, newParentID)
 }
 
-func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, color *int, tags []string, newParentID *string) (Library, error) {
+func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, color *int, tags []string, newParentID *string) (Book, error) {
 	title, err := validateNoteInput(title, body)
 	if err != nil {
-		return Library{}, err
+		return Book{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	book, found, err := s.readBookShard(bookID)
 	if err != nil {
-		return Library{}, err
+		return Book{}, err
 	}
 	if !found {
-		return Library{}, errors.New("找不到这条笔记")
+		return Book{}, errors.New("找不到这条笔记")
 	}
 	j := indexNote(&book, noteID)
 	if j < 0 {
-		return Library{}, errors.New("找不到这条笔记")
+		return Book{}, errors.New("找不到这条笔记")
 	}
 	now := webdavNowUnix()
 	n := &book.Notes[j]
@@ -956,10 +989,10 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 		target := *newParentID
 		if target != "" {
 			if indexNote(&book, target) < 0 {
-				return Library{}, errors.New("找不到目标归属笔记")
+				return Book{}, errors.New("找不到目标归属笔记")
 			}
 			if isDescendantNote(book, noteID, target) {
-				return Library{}, errors.New("不能把笔记移动到自己或下级笔记中")
+				return Book{}, errors.New("不能把笔记移动到自己或下级笔记中")
 			}
 		}
 		book.Roots = slices.DeleteFunc(book.Roots, func(id string) bool { return id == noteID })
@@ -989,32 +1022,32 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 	n.UpdatedAt = max(now, n.UpdatedAt)
 	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
-		return Library{}, err
+		return Book{}, err
 	}
-	return s.read()
+	return book, nil
 }
 
 // AddNote appends a new child note under parentID (or root if empty) and
 // rewrites only that book's shard file.
-func (s *Store) AddNote(bookID, parentID, title, body string) (Library, string, error) {
+func (s *Store) AddNote(bookID, parentID, title, body string) (Book, string, error) {
 	return s.AddNoteWithMeta(bookID, parentID, title, body, nil, nil)
 }
 
 // AddNoteWithMeta appends a new child note with optional color and tags.
-func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int, tags []string) (Library, string, error) {
+func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int, tags []string) (Book, string, error) {
 	title, err := validateNoteInput(title, body)
 	if err != nil {
-		return Library{}, "", err
+		return Book{}, "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	book, found, err := s.readBookShard(bookID)
 	if err != nil {
-		return Library{}, "", err
+		return Book{}, "", err
 	}
 	if !found {
-		return Library{}, "", errors.New("找不到此笔记本")
+		return Book{}, "", errors.New("找不到此笔记本")
 	}
 	now := webdavNowUnix()
 	noteID := userNotePrefix + uuid.NewString()
@@ -1045,10 +1078,9 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 	})
 	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
-		return Library{}, "", err
+		return Book{}, "", err
 	}
-	library, err := s.read()
-	return library, noteID, err
+	return book, noteID, nil
 }
 
 type ExcerptNoteInput struct {
@@ -1063,15 +1095,15 @@ type ExcerptNoteInput struct {
 
 // AddExcerptNote creates a persisted Note for a PDF box excerpt, saving its
 // cropped PNG clip into media/ and attaching its normalized highlight region.
-func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Library, string, error) {
+func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string, error) {
 	var clipName string
 	if len(in.ClipPNG) > 0 {
 		if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
-			return Library{}, "", err
+			return Book{}, "", err
 		}
 		clipName = fmt.Sprintf("%x.png", sha256.Sum256(in.ClipPNG))
 		if _, err := writeImmutableFile(filepath.Join(s.mediaDir(), clipName), in.ClipPNG); err != nil {
-			return Library{}, "", err
+			return Book{}, "", err
 		}
 	}
 
@@ -1089,10 +1121,10 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Library, str
 
 	book, found, err := s.readBookShard(bookID)
 	if err != nil {
-		return Library{}, "", err
+		return Book{}, "", err
 	}
 	if !found {
-		return Library{}, "", errors.New("找不到此笔记本")
+		return Book{}, "", errors.New("找不到此笔记本")
 	}
 
 	now := webdavNowUnix()
@@ -1132,10 +1164,9 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Library, str
 	book.Notes = append(book.Notes, n)
 	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
-		return Library{}, "", err
+		return Book{}, "", err
 	}
-	library, err := s.read()
-	return library, noteID, err
+	return book, noteID, nil
 }
 
 // DeleteBook deletes a notebook shard and garbage-collects orphaned media files.
@@ -1333,14 +1364,16 @@ func (s *Store) gcMedia(books []Book) {
 }
 
 func (s *Store) Book(id string) (Book, error) {
-	library, err := s.Read()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	book, found, err := s.readBookShard(id)
 	if err != nil {
 		return Book{}, err
 	}
-	if i := indexBook(&library, id); i >= 0 {
-		return library.Books[i], nil
+	if !found {
+		return Book{}, errors.New("找不到此笔记本")
 	}
-	return Book{}, errors.New("找不到此笔记本")
+	return book, nil
 }
 
 func bookTopicID(bookID string) string {

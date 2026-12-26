@@ -747,13 +747,13 @@ func (a *workspace) bookSettings(p palette, compact bool) {
 func (a *workspace) renameBook(title string) {
 	bookID := a.bookID
 	a.work(func() func() {
-		library, err := a.store.RenameBook(bookID, title)
+		book, err := a.store.RenameBook(bookID, title)
 		return func() {
 			if err != nil {
 				a.showError(err)
 				return
 			}
-			a.setLibrary(library, bookID)
+			a.replaceBook(book)
 			a.showMessage("已重命名笔记本", false)
 		}
 	})

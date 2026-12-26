@@ -939,6 +939,23 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 	}
 }
 
+func (a *workspace) replaceBook(book notebook.Book) {
+	if i := slices.IndexFunc(a.books, func(b notebook.Book) bool { return b.ID == book.ID }); i >= 0 {
+		a.books[i] = book
+	} else {
+		a.books = append(a.books, book)
+	}
+	a.invalidateSearch()
+	if a.bookID == "" {
+		a.setLibrary(notebook.Library{Books: a.books}, book.ID)
+		return
+	}
+	if a.bookID == book.ID {
+		a.bookChoice = book.ID
+		a.tree = buildTree(book)
+	}
+}
+
 func bookTopicKey(id string) string {
 	_, topic, ok := strings.Cut(id, "/")
 	if !ok {
