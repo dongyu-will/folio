@@ -1251,8 +1251,8 @@ func resolveAPKWithinDir(dir, candidate string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	rel, err := filepath.Rel(canonDir, canonTarget)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	rel, ok := relPathStrictlyWithinDir(canonDir, canonTarget)
+	if !ok {
 		return "", false
 	}
 	info, err := os.Stat(canonTarget)

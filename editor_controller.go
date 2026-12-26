@@ -24,25 +24,9 @@ func formatTagsInput(tags []string) string {
 }
 
 func (a *workspace) isDescendantOf(rootID, candidateID string) bool {
-	if rootID == candidateID {
-		return true
-	}
-	seen := map[string]bool{rootID: true}
-	stack := []string{rootID}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		for _, cid := range a.tree.kids[cur] {
-			if cid == candidateID {
-				return true
-			}
-			if !seen[cid] {
-				seen[cid] = true
-				stack = append(stack, cid)
-			}
-		}
-	}
-	return false
+	return notebook.IsDescendant(rootID, candidateID, func(id string) []string {
+		return a.tree.kids[id]
+	})
 }
 
 func (a *workspace) validParentCandidates(noteID string) []string {
@@ -209,7 +193,7 @@ func (a *workspace) exportMarkdown() {
 		return
 	}
 	book := a.tree.book
-	fileName := sanitizeExportName(book.Title) + ".zip"
+	fileName := notebook.SanitizeName(book.Title) + ".zip"
 	a.showProgress("正在导出 Markdown…")
 	a.work(func() func() {
 		tmp, err := os.CreateTemp("", "mgnote-export-*.zip")
@@ -295,10 +279,6 @@ func (a *workspace) confirmDeleteNote() {
 			a.showMessage("已删除笔记", false)
 		}
 	})
-}
-
-func sanitizeExportName(title string) string {
-	return notebook.SanitizeName(title)
 }
 
 func (a *workspace) confirmDeleteBook() {
