@@ -593,7 +593,6 @@ func (a *workspace) imageView(p palette, width, height float32) {
 
 	zoomSig := ui.NewSignal(mobile.Zoom{Scale: min(a.previewZoom, previewZoomMax)})
 	lastPreview := ui.NewSignal("")
-	zoomDown := ui.NewSignal(false)
 	var stageEl ui.Element
 
 	zoomScaleOf := func(z mobile.Zoom) float32 {
@@ -637,7 +636,7 @@ func (a *workspace) imageView(p palette, width, height float32) {
 			}
 		}
 	})
-	ui.Watch(zoomSig.Get, func(cur, prev mobile.Zoom) {
+	ui.Watch(zoomSig.Get, func(cur, _ mobile.Zoom) {
 		bk := ui.Untrack(bmpKey.Get)
 		maxZ := ui.Untrack(maxZoomMemo.Get)
 		clamped := clampPreviewZoom(cur, bk.bitmap, width, height, maxZ)
@@ -645,9 +644,6 @@ func (a *workspace) imageView(p palette, width, height float32) {
 			math.Abs(float64(clamped.X-cur.X)) > 0.001 ||
 			math.Abs(float64(clamped.Y-cur.Y)) > 0.001 {
 			zoomSig.Set(clamped)
-		}
-		if prev.Scale > 0 {
-			zoomDown.Set(clamped.Scale < prev.Scale)
 		}
 		a.previewZoom = clamped.Scale
 	})
@@ -668,13 +664,12 @@ func (a *workspace) imageView(p palette, width, height float32) {
 	type previewNavKey struct {
 		imgs    []string
 		current string
-		dir     int8
 	}
 	navKey := ui.NewMemoFunc(func() previewNavKey {
 		a.trackUI()
-		return previewNavKey{imgs: a.previewImagesList(), current: a.preview, dir: a.previewDir}
+		return previewNavKey{imgs: a.previewImagesList(), current: a.preview}
 	}, func(x, y previewNavKey) bool {
-		return x.current == y.current && x.dir == y.dir && slices.Equal(x.imgs, y.imgs)
+		return x.current == y.current && slices.Equal(x.imgs, y.imgs)
 	})
 	zoomAtMin := ui.NewMemo(func() bool {
 		return zoomScaleOf(zoomSig.Get()) <= previewZoomMin+0.001
@@ -694,7 +689,7 @@ func (a *workspace) imageView(p palette, width, height float32) {
 				if len(nk.imgs) > 1 {
 					imgIdx := max(0, slices.Index(nk.imgs, nk.current))
 					designToolbarButton(p, icChevronLeft, "上一张", btnSz, false, false, func() { a.stepPreviewImage(-1) })
-					ui.Textf("%d / %d", imgIdx+1, len(nk.imgs)).Style(s.FontSize(12.5), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).ContentTransition(ctNumeric(nk.dir < 0))
+					ui.Textf("%d / %d", imgIdx+1, len(nk.imgs)).Style(s.FontSize(12.5), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).ContentTransition(ctNumeric)
 					designToolbarButton(p, icChevronRight, "下一张", btnSz, false, false, func() { a.stepPreviewImage(1) })
 				}
 			})
@@ -715,7 +710,7 @@ func (a *workspace) imageView(p palette, width, height float32) {
 				ui.Text(func() string {
 					return fmt.Sprintf("%d%%", int(zoomScaleOf(zoomSig.Get())*100+.5))
 				}).Style(s.FontSize(12), s.FontWeight(600), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).
-					ContentTransition(ctNumeric(zoomDown.Peek()))
+					ContentTransition(ctNumeric)
 			})
 			ui.DynamicOn(zoomAtMax.Get, func(disabled bool) {
 				designToolbarButton(p, icPlus, "放大图片", btnSz, false, disabled, func() {
