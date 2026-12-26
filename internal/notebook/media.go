@@ -12,7 +12,6 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
-	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
@@ -20,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -222,6 +220,8 @@ type mediaImport struct {
 	sources   map[string]*sourceBlob
 	savedKeys map[string]string
 	ink       string
+	inkPoolMu sync.Mutex
+	inkPool   *inkWorkerPool
 	sink      mediaSink
 
 	filesMu sync.Mutex
@@ -266,14 +266,26 @@ func newMediaImportWithCtx(ctx context.Context, ink string, sink mediaSink) *med
 }
 
 func (m *mediaImport) context() context.Context {
-	if m.ctx != nil {
+	if m != nil && m.ctx != nil {
 		return m.ctx
 	}
 	return context.Background()
 }
 
 func (m *mediaImport) canceled() bool {
-	return m.ctx != nil && m.ctx.Err() != nil
+	return m != nil && m.ctx != nil && m.ctx.Err() != nil
+}
+
+func (m *mediaImport) getInkPool() *inkWorkerPool {
+	if m.ink == "" {
+		return nil
+	}
+	m.inkPoolMu.Lock()
+	defer m.inkPoolMu.Unlock()
+	if m.inkPool == nil {
+		m.inkPool = newInkWorkerPool(m.ink, importRenderWorkers())
+	}
+	return m.inkPool
 }
 
 func (m *mediaImport) acquireLargeCanvas(pixels int64) (func(), bool) {
@@ -312,6 +324,13 @@ func (m *mediaImport) err() error {
 // releaseTransient drops raw source blobs and ink memoization tables once note
 // media attachment finishes so peak memory falls before PDF/shard writes.
 func (m *mediaImport) releaseTransient() {
+	m.inkPoolMu.Lock()
+	pool := m.inkPool
+	m.inkPool = nil
+	m.inkPoolMu.Unlock()
+	if pool != nil {
+		pool.close()
+	}
 	m.sources = nil
 	m.savedKeys = nil
 	m.inkCounts = nil
@@ -1799,15 +1818,21 @@ func (m *mediaImport) renderInkCandidate(candidate []byte, width, height, pixels
 		return nil, nil
 	}
 	if m.ink != "" {
-		ctx, cancel := context.WithTimeout(m.context(), 3*time.Second)
-		command := exec.CommandContext(ctx, m.ink, strconv.Itoa(width), strconv.Itoa(height), strconv.Itoa(pixels))
-		command.Stdin = bytes.NewReader(candidate)
-		out, err := command.Output()
-		cancel()
+		parentCtx := m.context()
+		if parentCtx.Err() != nil {
+			return nil, nil
+		}
+		var out []byte
+		var err error
+		if pool := m.getInkPool(); pool != nil {
+			out, err = pool.render(parentCtx, candidate, width, height, pixels)
+		} else {
+			out, err = renderInkOneShotWithTimeout(parentCtx, m.ink, candidate, width, height, pixels)
+		}
 		if err == nil && len(out) > 0 {
 			return out, nil
 		}
-		if m.canceled() {
+		if parentCtx.Err() != nil {
 			return nil, nil
 		}
 	}
