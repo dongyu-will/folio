@@ -403,7 +403,13 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 			}
 			a.commitStrokes(key, append(slices.Clone(d.strokes(key)), stroke))
 		case strokeEraser, partialEraser:
-			if next, changed := eraseStrokes(d.strokes(key), stroke.Points, 9/scale, tool == strokeEraser); changed {
+			strokes := d.strokes(key)
+			layers := &d.canvas
+			if key != "" {
+				layers = &d.pdf
+			}
+			layers.bounds.update(strokes)
+			if next, changed := eraseStrokesWithBounds(strokes, layers.bounds.boxes, stroke.Points, 9/scale, tool == strokeEraser); changed {
 				a.commitStrokes(key, next)
 			}
 		case lassoTool:
@@ -462,11 +468,8 @@ func (a *workspace) selectInk(polygon []inkPoint) {
 		return
 	}
 	d := &a.drawing
-	for i, stroke := range d.data.Ink {
-		if sampleStroke(stroke.Points, 6, func(p inkPoint) bool { return pointInLasso(p, polygon) }) {
-			d.selected = append(d.selected, i)
-		}
-	}
+	d.canvas.bounds.update(d.data.Ink)
+	d.selected = selectStrokesWithBounds(d.data.Ink, d.canvas.bounds.boxes, polygon)
 	if len(d.selected) > 0 {
 		d.lasso = polygon
 	}
@@ -482,11 +485,16 @@ func (a *workspace) editLasso(action string) {
 	}
 	next := d.data
 	next.Ink = make([]inkStroke, 0, len(d.data.Ink))
+	selIdx := 0
 	for i, stroke := range d.data.Ink {
-		if !slices.Contains(d.selected, i) {
+		for selIdx < len(d.selected) && d.selected[selIdx] < i {
+			selIdx++
+		}
+		if selIdx >= len(d.selected) || d.selected[selIdx] != i {
 			next.Ink = append(next.Ink, stroke)
 			continue
 		}
+		selIdx++
 		if action == "color" {
 			stroke.Color = penColors[d.color]
 			if stroke.Marker {
