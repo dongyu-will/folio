@@ -16,9 +16,12 @@ from urllib.parse import unquote, urlparse
 
 SHA256_PLAIN_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 SHA256_COLON_RE = re.compile(r"^([0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2}$")
-SIGNER_DN_RE = re.compile(r"^Signer #(\d+) certificate DN:\s*(.*)$", re.IGNORECASE)
+SIGNER_PREFIX_RE = r"(?:Signer #\d+|V\d+(?:\.\d+)? Signer(?:\s*#\d+)?:)"
+SIGNER_DN_RE = re.compile(
+    rf"^({SIGNER_PREFIX_RE})\s+certificate DN:\s*(.*)$", re.IGNORECASE
+)
 SIGNER_SHA256_RE = re.compile(
-    r"^Signer #(\d+) certificate SHA-256 digest:\s*(\S+)\s*$", re.IGNORECASE
+    rf"^({SIGNER_PREFIX_RE})\s+certificate SHA-256 digest:\s*(.*)$", re.IGNORECASE
 )
 ANDROID_DEBUG_DN_RE = re.compile(r"CN\s*=\s*Android Debug", re.IGNORECASE)
 
@@ -223,25 +226,43 @@ def find_apksigner() -> str:
     raise AssertionError("unreachable")
 
 
-def parse_apksigner_output(output: str) -> tuple[dict[int, str], dict[int, str]]:
-    dns: dict[int, str] = {}
-    digests: dict[int, str] = {}
+def canonical_signer_id(raw_prefix: str) -> str:
+    return re.sub(r"\s+", " ", raw_prefix.rstrip(":").strip())
+
+
+def parse_apksigner_output(output: str) -> tuple[dict[str, str], dict[str, str]]:
+    dns: dict[str, str] = {}
+    digests: dict[str, str] = {}
+    labels: dict[str, str] = {}
     for line in output.splitlines():
         stripped = line.strip()
         dn_match = SIGNER_DN_RE.match(stripped)
         if dn_match:
-            idx = int(dn_match.group(1))
-            if idx in dns:
-                fail(f"Duplicate Signer #{idx} certificate DN in apksigner output")
-            dns[idx] = dn_match.group(2).strip()
+            label = canonical_signer_id(dn_match.group(1))
+            key = label.lower()
+            labels.setdefault(key, label)
+            if key in dns:
+                fail(f"Duplicate {labels[key]} certificate DN in apksigner output")
+            dn_value = dn_match.group(2).strip()
+            if not dn_value:
+                fail(f"Empty {labels[key]} certificate DN in apksigner output")
+            dns[key] = dn_value
             continue
         sha_match = SIGNER_SHA256_RE.match(stripped)
         if sha_match:
-            idx = int(sha_match.group(1))
-            if idx in digests:
-                fail(f"Duplicate Signer #{idx} SHA-256 digest in apksigner output")
-            digests[idx] = sha_match.group(2).strip()
-    return dns, digests
+            label = canonical_signer_id(sha_match.group(1))
+            key = label.lower()
+            labels.setdefault(key, label)
+            if key in digests:
+                fail(f"Duplicate {labels[key]} SHA-256 digest in apksigner output")
+            digest_value = sha_match.group(2).strip()
+            if not digest_value:
+                fail(f"Empty {labels[key]} SHA-256 digest in apksigner output")
+            digests[key] = digest_value
+    return (
+        {labels[k]: v for k, v in dns.items()},
+        {labels[k]: v for k, v in digests.items()},
+    )
 
 
 def cmd_verify_android_apk(args: argparse.Namespace) -> None:
@@ -285,9 +306,9 @@ def cmd_verify_android_apk(args: argparse.Namespace) -> None:
         "ANDROID_RELEASE_CERT_SHA256",
     )
 
-    for idx, dn in sorted(dns.items()):
+    for signer_id, dn in sorted(dns.items()):
         if ANDROID_DEBUG_DN_RE.search(dn):
-            fail(f"Refusing to publish debug-signed Android APK ({apk_path}): Signer #{idx} DN={dn}")
+            fail(f"Refusing to publish debug-signed Android APK ({apk_path}): {signer_id} DN={dn}")
 
     if set(dns.keys()) != set(raw_digests.keys()):
         fail(
@@ -295,10 +316,10 @@ def cmd_verify_android_apk(args: argparse.Namespace) -> None:
             f"DNs={sorted(dns.keys())}, digests={sorted(raw_digests.keys())}"
         )
 
-    normalized_digests: dict[int, str] = {}
-    for idx, raw_digest in sorted(raw_digests.items()):
-        normalized_digests[idx] = normalize_sha256_digest(
-            raw_digest, f"apksigner Signer #{idx} SHA-256 digest"
+    normalized_digests: dict[str, str] = {}
+    for signer_id, raw_digest in sorted(raw_digests.items()):
+        normalized_digests[signer_id] = normalize_sha256_digest(
+            raw_digest, f"apksigner {signer_id} SHA-256 digest"
         )
 
     if len(normalized_digests) != 1:
@@ -307,15 +328,15 @@ def cmd_verify_android_apk(args: argparse.Namespace) -> None:
             f"(unexpected signer identities: {sorted(normalized_digests.values())})"
         )
 
-    ((signer_idx, actual_digest),) = normalized_digests.items()
+    ((signer_id, actual_digest),) = normalized_digests.items()
     if actual_digest != expected:
         fail(
             f"Android APK signer SHA-256 mismatch for {apk_path}: "
-            f"Signer #{signer_idx} digest {actual_digest} does not match expected ANDROID_RELEASE_CERT_SHA256"
+            f"{signer_id} digest {actual_digest} does not match expected ANDROID_RELEASE_CERT_SHA256"
         )
 
     print(
-        f"Verified Android APK release signer identity: Signer #{signer_idx} matches ANDROID_RELEASE_CERT_SHA256"
+        f"Verified Android APK release signer identity: {signer_id} matches ANDROID_RELEASE_CERT_SHA256"
     )
 
 

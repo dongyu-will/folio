@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -392,6 +394,42 @@ func TestReleaseGatesAndroidSignerPinningMock(t *testing.T) {
 			"Signer #2 certificate DN: CN=Unexpected Extra, O=Extra\n"+
 			"Signer #2 certificate SHA-256 digest: "+wrongDigest)
 
+	v3ExpectedBin := makeMockApksigner("apksigner-v3-expected",
+		"V3.0 Signer: certificate DN: CN=Folio Release, O=Folio\n"+
+			"V3.0 Signer: certificate SHA-256 digest: "+expectedDigest)
+	v3WrongNonDebugBin := makeMockApksigner("apksigner-v3-wrong",
+		"V3.0 Signer: certificate DN: CN=Other Non-Debug, O=Other\n"+
+			"V3.0 Signer: certificate SHA-256 digest: "+wrongDigest)
+	v3DebugBin := makeMockApksigner("apksigner-v3-debug",
+		"V3.0 Signer: certificate DN: C=US, O=Android, CN=Android Debug\n"+
+			"V3.0 Signer: certificate SHA-256 digest: "+expectedDigest)
+	v3MissingDNBin := makeMockApksigner("apksigner-v3-missing-dn",
+		"V3.0 Signer: certificate SHA-256 digest: "+expectedDigest)
+	v3MissingDigestBin := makeMockApksigner("apksigner-v3-missing-digest",
+		"V3.0 Signer: certificate DN: CN=Folio Release, O=Folio")
+	v3EmptyOutputBin := makeMockApksigner("apksigner-v3-empty",
+		"WARNING: no signer certificate lines present")
+	v3MalformedDigestBin := makeMockApksigner("apksigner-v3-malformed-digest",
+		"V3.0 Signer: certificate DN: CN=Folio Release, O=Folio\n"+
+			"V3.0 Signer: certificate SHA-256 digest: not-a-sha256")
+	v3ExtraSignerBin := makeMockApksigner("apksigner-v3-extra",
+		"V3.0 Signer: certificate DN: CN=Folio Release, O=Folio\n"+
+			"V3.0 Signer: certificate SHA-256 digest: "+expectedDigest+"\n"+
+			"V3.1 Signer: certificate DN: CN=Unexpected Rotated, O=Other\n"+
+			"V3.1 Signer: certificate SHA-256 digest: "+wrongDigest)
+	v3MixedExtraSignerBin := makeMockApksigner("apksigner-v3-mixed-extra",
+		"V3.0 Signer: certificate DN: CN=Folio Release, O=Folio\n"+
+			"V3.0 Signer: certificate SHA-256 digest: "+expectedDigest+"\n"+
+			"Signer #1 certificate DN: CN=Unexpected Legacy, O=Other\n"+
+			"Signer #1 certificate SHA-256 digest: "+wrongDigest)
+	v3InconsistentSignerBin := makeMockApksigner("apksigner-v3-inconsistent",
+		"V3.0 Signer: certificate DN: CN=Folio Release, O=Folio\n"+
+			"Signer #1 certificate SHA-256 digest: "+expectedDigest)
+	v3DuplicateSignerBin := makeMockApksigner("apksigner-v3-duplicate",
+		"V3.0 Signer: certificate DN: CN=Folio Release, O=Folio\n"+
+			"V3.0 Signer: certificate SHA-256 digest: "+expectedDigest+"\n"+
+			"V3.0 Signer: certificate SHA-256 digest: "+wrongDigest)
+
 	cases := []struct {
 		name       string
 		bin        string
@@ -457,6 +495,123 @@ func TestReleaseGatesAndroidSignerPinningMock(t *testing.T) {
 		{
 			name:     "debug signer allowed in rehearsal mode",
 			bin:      debugBin,
+			mode:     "rehearsal",
+			expected: "",
+			wantPass: true,
+		},
+		{
+			name:     "V3.0 Signer expected signer passes (plain hex)",
+			bin:      v3ExpectedBin,
+			mode:     "signed",
+			expected: expectedDigest,
+			wantPass: true,
+		},
+		{
+			name:     "V3.0 Signer expected signer passes (colon-separated uppercase)",
+			bin:      v3ExpectedBin,
+			mode:     "signed",
+			expected: expectedColon,
+			wantPass: true,
+		},
+		{
+			name:       "V3.0 Signer wrong non-debug signer rejected",
+			bin:        v3WrongNonDebugBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "mismatch",
+		},
+		{
+			name:       "V3.0 Signer debug signer rejected even if digest matches",
+			bin:        v3DebugBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "debug-signed",
+		},
+		{
+			name:       "V3.0 Signer missing expected pin rejected",
+			bin:        v3ExpectedBin,
+			mode:       "signed",
+			expected:   "",
+			wantPass:   false,
+			wantSubstr: "Missing required ANDROID_RELEASE_CERT_SHA256",
+		},
+		{
+			name:       "V3.0 Signer malformed expected pin rejected",
+			bin:        v3ExpectedBin,
+			mode:       "signed",
+			expected:   "not-a-valid-sha256",
+			wantPass:   false,
+			wantSubstr: "Malformed ANDROID_RELEASE_CERT_SHA256",
+		},
+		{
+			name:       "V3.0 Signer missing certificate DN rejected",
+			bin:        v3MissingDNBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "did not include a signer certificate DN",
+		},
+		{
+			name:       "V3.0 Signer missing SHA-256 digest rejected",
+			bin:        v3MissingDigestBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "did not include a signer SHA-256 digest",
+		},
+		{
+			name:       "V3.0 Signer unverifiable output without signer lines rejected",
+			bin:        v3EmptyOutputBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "did not include a signer certificate DN",
+		},
+		{
+			name:       "V3.0 Signer malformed output digest rejected",
+			bin:        v3MalformedDigestBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "Malformed apksigner V3.0 Signer SHA-256 digest",
+		},
+		{
+			name:       "V3.0 Signer unexpected additional V3.1 signer rejected",
+			bin:        v3ExtraSignerBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "Expected exactly 1 release signer",
+		},
+		{
+			name:       "V3.0 Signer unexpected additional Signer #1 rejected",
+			bin:        v3MixedExtraSignerBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "Expected exactly 1 release signer",
+		},
+		{
+			name:       "V3.0 Signer inconsistent DN and digest signer prefixes rejected",
+			bin:        v3InconsistentSignerBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "Inconsistent signer entries",
+		},
+		{
+			name:       "V3.0 Signer duplicate SHA-256 digest rejected",
+			bin:        v3DuplicateSignerBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "Duplicate V3.0 Signer SHA-256 digest",
+		},
+		{
+			name:     "V3.0 Signer debug signer allowed in rehearsal mode",
+			bin:      v3DebugBin,
 			mode:     "rehearsal",
 			expected: "",
 			wantPass: true,
@@ -582,17 +737,27 @@ func generateKeystoreAndSignAPK(t *testing.T, keytoolBin, apksignerBin, aapt2Bin
 		t.Fatalf("apksigner sign %s failed: %v\n%s", name, err, string(out))
 	}
 
-	verifyCmd := exec.Command(apksignerBin, "verify", "--print-certs", apkPath)
-	out, err := verifyCmd.CombinedOutput()
+	certPath := filepath.Join(dir, name+".der")
+	exportCmd := exec.Command(
+		keytoolBin,
+		"-exportcert",
+		"-keystore", ksPath,
+		"-storepass", "changeit",
+		"-alias", "release",
+		"-file", certPath,
+	)
+	if out, err := exportCmd.CombinedOutput(); err != nil {
+		t.Fatalf("keytool exportcert %s failed: %v\n%s", name, err, string(out))
+	}
+	certDER, err := os.ReadFile(certPath)
 	if err != nil {
-		t.Fatalf("apksigner verify %s failed: %v\n%s", name, err, string(out))
+		t.Fatalf("read exported cert %s: %v", certPath, err)
 	}
-	re := regexp.MustCompile(`(?m)^Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$`)
-	m := re.FindSubmatch(out)
-	if m == nil {
-		t.Fatalf("could not parse SHA-256 digest from apksigner output:\n%s", string(out))
+	if _, err := x509.ParseCertificate(certDER); err != nil {
+		t.Fatalf("parse exported cert %s: %v", certPath, err)
 	}
-	return apkPath, strings.ToLower(string(m[1]))
+	sum := sha256.Sum256(certDER)
+	return apkPath, hex.EncodeToString(sum[:])
 }
 
 func TestReleaseGatesAndroidSignerPinningRealApksigner(t *testing.T) {
