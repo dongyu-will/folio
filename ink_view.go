@@ -403,7 +403,13 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 			}
 			a.commitStrokes(key, append(slices.Clone(d.strokes(key)), stroke))
 		case strokeEraser, partialEraser:
-			if next, changed := eraseStrokes(d.strokes(key), stroke.Points, 9/scale, tool == strokeEraser); changed {
+			strokes := d.strokes(key)
+			layers := &d.canvas
+			if key != "" {
+				layers = &d.pdf
+			}
+			layers.bounds.update(strokes)
+			if next, changed := eraseStrokesWithBounds(strokes, layers.bounds.boxes, stroke.Points, 9/scale, tool == strokeEraser); changed {
 				a.commitStrokes(key, next)
 			}
 		case lassoTool:
@@ -462,11 +468,8 @@ func (a *workspace) selectInk(polygon []inkPoint) {
 		return
 	}
 	d := &a.drawing
-	for i, stroke := range d.data.Ink {
-		if sampleStroke(stroke.Points, 6, func(p inkPoint) bool { return pointInLasso(p, polygon) }) {
-			d.selected = append(d.selected, i)
-		}
-	}
+	d.canvas.bounds.update(d.data.Ink)
+	d.selected = selectStrokesWithBounds(d.data.Ink, d.canvas.bounds.boxes, polygon)
 	if len(d.selected) > 0 {
 		d.lasso = polygon
 	}
@@ -482,11 +485,16 @@ func (a *workspace) editLasso(action string) {
 	}
 	next := d.data
 	next.Ink = make([]inkStroke, 0, len(d.data.Ink))
+	selIdx := 0
 	for i, stroke := range d.data.Ink {
-		if !slices.Contains(d.selected, i) {
+		for selIdx < len(d.selected) && d.selected[selIdx] < i {
+			selIdx++
+		}
+		if selIdx >= len(d.selected) || d.selected[selIdx] != i {
 			next.Ink = append(next.Ink, stroke)
 			continue
 		}
+		selIdx++
 		if action == "color" {
 			stroke.Color = penColors[d.color]
 			if stroke.Marker {
@@ -640,7 +648,22 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 		if mode == pdfMode {
 			maxButtons = 8
 		}
-		if avail := width - 24 - 2*padH - 12; avail > 0 && maxButtons*(size+gap) > avail {
+		// A thumbnail rail or a dragged split can leave less than one row
+		// even at the minimum button size. Keep the end buttons reachable.
+		wrap := width < 236
+		var wrapStyle s.Attr
+		if wrap {
+			cols := float32(4)
+			if mode == splitMode {
+				cols = 5
+			}
+			padV, padH, gap = 4, 4, 2
+			frame := 2*padH + 2 + (cols-1)*gap
+			size = clamp(float32(math.Floor(float64((width-8-frame)/cols))), 20, 34)
+			btnH, closeSize = 30, min(size, 30)
+			barH = 2*btnH + gap + 2*padV + 2
+			wrapStyle = s.Of(s.Width(frame+cols*size), s.Wrap(true), s.Justify(s.Center))
+		} else if avail := width - 24 - 2*padH - 12; avail > 0 && maxButtons*(size+gap) > avail {
 			gap = 2
 			if width < 360 {
 				gap = 1
@@ -666,10 +689,10 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 				inkRetryPill(p, "ink-save-retry", "有未保存笔迹 · 重试", func() { a.saveDrawing(d.data); a.notify() })
 			}
 			if d.toolPrefs {
-				a.penOptions(p)
+				a.penOptions(p, width)
 			}
 			ui.Row().Style(
-				s.Height(barH), s.Padding(padV, padH), s.Gap(gap), s.Radius(14), s.Align(s.Center),
+				s.Height(barH), s.Padding(padV, padH), s.Gap(gap), s.Radius(14), s.Align(s.Center), wrapStyle,
 				s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
 				s.Shadow(s.BoxShadow{X: 0, Y: 5, Blur: 14, Spread: -3, Color: p.shadow}),
 			).Children(func() {
@@ -732,7 +755,9 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 				if mode != canvasMode {
 					toolButton(excerptTool, icons[dockExcerpt], "框选摘录")
 				}
-				ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
+				if !wrap {
+					ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
+				}
 				a.inkButtonTip(p, size, btnH, icons[dockUndo], "撤销手写", a.tooltipFuncWithShortcutID("撤销手写", scUndoInk), false, len(d.undo) == 0, func() {
 					a.stepDrawing(true)
 					a.notifyAll()
@@ -848,12 +873,15 @@ func (a *workspace) inkButtonWithCue(p palette, size, height float32, icon *ui.S
 	})
 }
 
-func (a *workspace) penOptions(p palette) {
+func (a *workspace) penOptions(p palette, paneWidth float32) {
 	d := &a.drawing
 	touch := a.touchUI()
+	tight := paneWidth < 194
 	if d.tool == strokeEraser || d.tool == partialEraser {
 		ui.Row().Key("pen-options").Style(trFloatingBarStatic).Children(func() {
-			segmentsSized(p, touch, []segment[inkTool]{{"整笔橡皮", strokeEraser}, {"局部橡皮", partialEraser}}, d.tool, func(value inkTool) {
+			segmentsWithLayout(p, touch, segmentLayout{stackIcons: tight}, []segment[inkTool]{
+				{"整笔橡皮", strokeEraser, icEraseStroke}, {"局部橡皮", partialEraser, icErasePart},
+			}, d.tool, func(value inkTool) {
 				d.tool = value
 				a.notify()
 			})
@@ -873,12 +901,19 @@ func (a *workspace) penOptions(p palette) {
 	if touch {
 		barH, swBtnW, swBtnH, swDot, wBtnW, wBtnH = 40, 30, 32, 18, 32, 32
 	}
-	ui.Row().Key("pen-options").Style(
-		s.Height(barH), s.Padding(0, 10, 0, 10), s.Radius(barH/2), s.Gap(5), s.Align(s.Center),
-		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
-		s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
-		trFloatingBarStatic,
-	).Children(func() {
+	padX, gap := float32(10), float32(5)
+	direction := s.Direction(s.Horizontal)
+	stack := paneWidth < 300
+	if paneWidth < 380 {
+		padX, gap = 6, 2
+		swBtnW, wBtnW = min(swBtnW, 24), min(wBtnW, 24)
+	}
+	if stack {
+		// Keep colors and line weights together, inside the stylus exclusion zone.
+		direction = s.Direction(s.Vertical)
+		barH, swBtnH, wBtnH = 58, 24, 24
+	}
+	swatches := func() {
 		for i, label := range labels {
 			color := strokeColor(inkStroke{Color: colors[i]}, p)
 			selected := d.color == i
@@ -902,7 +937,8 @@ func (a *workspace) penOptions(p palette) {
 				)
 			})
 		}
-		ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
+	}
+	weights := func() {
 		activeW := d.penWidth
 		if activeW == 0 {
 			activeW = 3.5
@@ -937,17 +973,38 @@ func (a *workspace) penOptions(p palette) {
 		}
 		if d.tool == penTool {
 			shapeH := float32(24)
-			if touch {
+			if touch && !stack {
 				shapeH = 30
 			}
 			var shapeActive s.Attr
 			if !d.shapeOff {
 				shapeActive = s.Of(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder))
 			}
-			settingButtonWithHeight(p, shapeH, "图形吸附", nil, false, false, func() {
+			toggleShape := func() {
 				d.shapeOff = !d.shapeOff
 				a.notify()
-			}).Style(shapeActive, touchHitSlop(touch, 44, shapeH), pressPoseAttr(false)).Tooltip("画完停顿自动规整直线与几何图形")
+			}
+			var shape ui.Element
+			if tight {
+				shape = designToolbarButton(p, icSnapShapes, "图形吸附", shapeH, false, false, toggleShape).
+					Style(touchHitSlop(touch, shapeH, shapeH))
+			} else {
+				shape = settingButtonWithHeight(p, shapeH, "图形吸附", icSnapShapes, false, false, toggleShape).
+					Style(touchHitSlop(touch, 44, shapeH))
+			}
+			shape.Style(shapeActive).Selected(!d.shapeOff).Tooltip("画完停顿自动规整直线与几何图形")
 		}
+	}
+	ui.Row().Key("pen-options").Style(
+		direction, s.Height(barH), s.Padding(0, padX), s.Radius(min(20, barH/2)), s.Gap(gap), s.Align(s.Center), s.Justify(s.Center),
+		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+		s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
+		trFloatingBarStatic,
+	).Children(func() {
+		ui.Row().Style(s.Gap(gap), s.Align(s.Center)).Children(swatches)
+		if !stack {
+			ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
+		}
+		ui.Row().Style(s.Gap(gap), s.Align(s.Center)).Children(weights)
 	})
 }

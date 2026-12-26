@@ -105,8 +105,9 @@ type workspace struct {
 	layoutCache                    mindmapLayoutCache
 	minimapBuilds                  uint64
 	measureCache                   map[cardMeasureKey]cardMeasure
+	measureCacheByRef              map[string][]cardMeasureKey
 	measureCacheTreeID             uint64
-	measureCacheMediaRev           uint64
+	measureCacheResetRev           uint64
 	measureCacheHasDocs            bool
 	secTitleCache                  map[secTitleKey]func(*ui.Painter, float32, float32, style.Color)
 	secTitleCacheGen               uint64
@@ -119,9 +120,11 @@ type workspace struct {
 	cachedQueryReady bool
 	cachedHits       []string
 
-	readerScroll   *ui.ScrollState
-	outlineScroll  *ui.ScrollState
-	settingsScroll *ui.ScrollState
+	readerScroll           *ui.ScrollState
+	outlineScroll          *ui.ScrollState
+	settingsScroll         *ui.ScrollState
+	settingsStorageReq     int
+	settingsStorageHandled int
 
 	uiCtx                                          *ui.Context
 	rev                                            *ui.Signal[uint64]
@@ -881,6 +884,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.bookID, a.bookChoice, a.scope, a.selected, a.query = "", "", "", "", ""
 		a.activeTrail = nil
 		a.clearMediaCache()
+		a.clearActiveMediaDims()
 		a.cardMenuOpen = false
 		a.pdfHighlightNoteID = ""
 		a.pdfTOCOpen = false
@@ -903,6 +907,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.canvasReady = false
 		a.resetExpanded()
 		a.clearMediaCache()
+		a.clearActiveMediaDims()
 		a.cardMenuOpen = false
 		a.pdfHighlightNoteID = ""
 		a.pdfTOCOpen = false
@@ -936,6 +941,23 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 				log.Printf("folio warning: save lastBookId %q: %v", book.ID, err)
 			}
 		}
+	}
+}
+
+func (a *workspace) replaceBook(book notebook.Book) {
+	if i := slices.IndexFunc(a.books, func(b notebook.Book) bool { return b.ID == book.ID }); i >= 0 {
+		a.books[i] = book
+	} else {
+		a.books = append(a.books, book)
+	}
+	a.invalidateSearch()
+	if a.bookID == "" {
+		a.setLibrary(notebook.Library{Books: a.books}, book.ID)
+		return
+	}
+	if a.bookID == book.ID {
+		a.bookChoice = book.ID
+		a.tree = buildTree(book)
 	}
 }
 
