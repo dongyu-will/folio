@@ -120,9 +120,11 @@ type workspace struct {
 	cachedQueryReady bool
 	cachedHits       []string
 
-	readerScroll   *ui.ScrollState
-	outlineScroll  *ui.ScrollState
-	settingsScroll *ui.ScrollState
+	readerScroll           *ui.ScrollState
+	outlineScroll          *ui.ScrollState
+	settingsScroll         *ui.ScrollState
+	settingsStorageReq     int
+	settingsStorageHandled int
 
 	uiCtx                                          *ui.Context
 	rev                                            *ui.Signal[uint64]
@@ -659,7 +661,7 @@ func (a *workspace) touchUI() bool {
 func (a *workspace) enterSplitMode() {
 	a.mode = splitMode
 	a.drawing.dockOpen = true
-	if a.lastViewW > 0 && a.lastViewW < 1040 && !a.settings.SidebarCollapsed {
+	if a.lastViewW > 0 && a.lastViewW < 1160 && !a.settings.SidebarCollapsed {
 		a.sidebarHiddenForSplit = true
 	}
 }
