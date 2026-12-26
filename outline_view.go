@@ -480,7 +480,11 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 							return false
 						}
 						render := func() {
-							iw, ih := a.imageDims(ref)
+							iw, ih, settled := a.imageDimsState(ref)
+							if !settled {
+								a.loadingMediaPlaceholder(p, ref, "oimg-load-", imgMaxW)
+								return
+							}
 							if iw <= 0 || ih <= 0 {
 								a.brokenMediaPlaceholder(p, ref, "oimg-err-")
 								return

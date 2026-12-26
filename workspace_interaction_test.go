@@ -71,6 +71,46 @@ func TestWave1EditorDiscardGuardAndUntitledEdit(t *testing.T) {
 	}
 }
 
+func TestNarrowSettingsInkAndEditorControls(t *testing.T) {
+	a := &workspace{forceTouchUI: true}
+	book := notebook.Book{ID: "small", Title: "数学", Roots: []string{"a"}, Notes: []notebook.Note{{ID: "a", Title: "数列"}}}
+	a.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	a.drawing.dockOpen, a.drawing.tool, a.drawing.toolPrefs = true, strokeEraser, true
+	tt := ui.NewTester(a.view, 320, 740)
+	defer tt.Close()
+	settleFrames(tt, time.Second)
+	clickVisibleControl(t, tt, "局部橡皮")
+	if a.drawing.tool != partialEraser || !tt.Checked("局部橡皮") {
+		t.Fatal("eraser selection did not follow the icon button")
+	}
+	clickVisibleControl(t, tt, "设置")
+	for _, name := range []string{"浅色", "深色", "跟随系统"} {
+		if !visibleControl(t, tt, name).Segment {
+			t.Fatalf("%q lost its theme segment", name)
+		}
+	}
+	clickVisibleControl(t, tt, "关闭设置")
+	a.openNote("a")
+	a.notify()
+	settleFrames(tt, time.Second)
+	clickVisibleControl(t, tt, "编辑")
+	a.sigDraftTitle.Set("收敛数列")
+	settleFrames(tt, time.Second)
+	clickVisibleControl(t, tt, "取消")
+	prompt := visibleControl(t, tt, "有未保存的修改，确定放弃吗？").Bounds
+	for _, name := range []string{"继续编辑", "放弃修改"} {
+		if visibleControl(t, tt, name).Bounds.Y < prompt.Y+prompt.H {
+			t.Fatalf("narrow editor must give %q a separate row below the prompt", name)
+		}
+	}
+	clickVisibleControl(t, tt, "继续编辑")
+	if a.discardPrompt || a.draftTitle != "收敛数列" {
+		t.Fatal("continuing the edit lost the draft")
+	}
+	visibleControl(t, tt, "保存")
+	assertReactiveClean(t, tt)
+}
+
 func TestWave1ToastAboveSettingsAndPersistentError(t *testing.T) {
 	app := &workspace{store: notebook.NewStore(t.TempDir())}
 	app.preferencesOpen = true
