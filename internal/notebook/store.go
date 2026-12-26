@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -54,36 +53,6 @@ type Store struct {
 	inFlightDocuments map[string]int
 }
 
-// PartialReadError is returned by Store.Read and Store.ReconcileStartup when
-// one or more book shards failed to load while the remaining healthy notebooks
-// were returned.
-type PartialReadError struct {
-	Failed int
-	Files  []string
-	Errs   []error
-}
-
-func (e *PartialReadError) Error() string {
-	if e == nil || e.Failed <= 0 {
-		return ""
-	}
-	return fmt.Sprintf("有 %d 个笔记本数据损坏无法读取，已加载其余正常笔记本", e.Failed)
-}
-
-func (e *PartialReadError) Unwrap() []error {
-	if e == nil {
-		return nil
-	}
-	return e.Errs
-}
-
-func isPartialReadError(err error) bool {
-	var partial *PartialReadError
-	return errors.As(err, &partial)
-}
-
-var bookShardFile = regexp.MustCompile(`^[a-f0-9]{64}\.json$`)
-
 type ImportResult struct {
 	Library Library `json:"library"`
 	BookID  string  `json:"bookId"`
@@ -119,65 +88,9 @@ func (s *Store) Read() (Library, error) {
 	return s.read()
 }
 
-// ReconcileStartup loads the library under s.mu, rebuilding index.json from
-// intact books/*.json shards if index.json is missing or corrupt, and removes
-// unreferenced orphan books/<sha256>.json shards only when index.json loaded
-// cleanly with zero shard read errors (without rebuilding or migrating).
-func (s *Store) ReconcileStartup() (Library, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	state, err := s.readWithState(true)
-	if err != nil {
-		return Library{}, err
-	}
-	if state.indexPresent && !state.rebuiltIndex && !state.migrated && len(state.failedEntries) == 0 {
-		s.gcBooks(state.index)
-	}
-	return state.library, state.partialError()
-}
-
-type indexReadResult struct {
-	index         libraryIndex
-	migrated      *Library
-	rebuiltBooks  []Book
-	failedEntries []bookEntry
-	failedErrs    []error
-	indexPresent  bool
-	rebuiltIndex  bool
-}
-
-type readState struct {
-	library       Library
-	index         libraryIndex
-	failedEntries []bookEntry
-	failedErrs    []error
-	indexPresent  bool
-	rebuiltIndex  bool
-	migrated      bool
-}
-
-func (r readState) partialError() error {
-	if len(r.failedEntries) == 0 {
-		return nil
-	}
-	files := make([]string, 0, len(r.failedEntries))
-	for _, e := range r.failedEntries {
-		files = append(files, e.File)
-	}
-	return &PartialReadError{
-		Failed: len(r.failedEntries),
-		Files:  files,
-		Errs:   r.failedErrs,
-	}
-}
-
 func (s *Store) read() (Library, error) {
-	state, err := s.readWithState(false)
-	if err != nil {
-		return Library{}, err
-	}
-	return state.library, state.partialError()
+	_, lib, err := s.readIndexAndLibraryLocked()
+	return lib, err
 }
 
 func validateBookEntryFile(file string) error {
@@ -276,71 +189,16 @@ func (s *Store) readIndexAndLibraryLocked() (libraryIndex, Library, error) {
 	return idx, Library{Books: books}, nil
 }
 
-func (s *Store) readWithState(allowRebuild bool) (readState, error) {
-	res, err := s.readIndexWithState(allowRebuild)
-	if err != nil {
-		return readState{}, err
-	}
-	if res.migrated != nil {
-		return readState{
-			library:      *res.migrated,
-			index:        res.index,
-			indexPresent: true,
-			migrated:     true,
-		}, nil
-	}
-	if res.rebuiltIndex {
-		return readState{
-			library:       Library{Books: res.rebuiltBooks},
-			index:         res.index,
-			failedEntries: res.failedEntries,
-			failedErrs:    res.failedErrs,
-			indexPresent:  res.indexPresent,
-			rebuiltIndex:  true,
-		}, nil
-	}
-	books := make([]Book, 0, len(res.index.Books))
-	var failedEntries []bookEntry
-	var failedErrs []error
-	for _, entry := range res.index.Books {
-		book, err := readValidatedBookShardFromDir(s.booksDir(), entry)
-		if err != nil {
-			failedEntries = append(failedEntries, entry)
-			failedErrs = append(failedErrs, err)
-			continue
-		}
-		books = append(books, book)
-	}
-	return readState{
-		library:       Library{Books: books},
-		index:         res.index,
-		failedEntries: failedEntries,
-		failedErrs:    failedErrs,
-		indexPresent:  res.indexPresent,
-	}, nil
-}
-
 // readIndex loads index.json, transparently migrating a legacy single-file
 // library.json into sharded books/<hash>.json files on first access.
 func (s *Store) readIndex() (libraryIndex, *Library, error) {
-	res, err := s.readIndexWithState(false)
-	if err != nil {
-		return libraryIndex{}, nil, err
-	}
-	return res.index, res.migrated, nil
-}
-
-func (s *Store) readIndexWithState(allowRebuild bool) (indexReadResult, error) {
 	data, err := os.ReadFile(s.indexPath())
 	if errors.Is(err, os.ErrNotExist) {
 		legacyData, legacyErr := os.ReadFile(s.legacyPath())
 		if errors.Is(legacyErr, os.ErrNotExist) {
-			if allowRebuild {
-				return s.rebuildIndexFromShards(nil)
-			}
 			entries, dirErr := os.ReadDir(s.booksDir())
 			if dirErr != nil && !errors.Is(dirErr, os.ErrNotExist) {
-				return indexReadResult{}, dirErr
+				return libraryIndex{}, nil, dirErr
 			}
 			for _, entry := range entries {
 				name := entry.Name()
@@ -348,190 +206,50 @@ func (s *Store) readIndexWithState(allowRebuild bool) (indexReadResult, error) {
 					continue
 				}
 				if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() {
-					return indexReadResult{}, fmt.Errorf("%w：缺少 index.json，但本地仍存在笔记本分片文件", ErrStoreIntegrity)
+					return libraryIndex{}, nil, fmt.Errorf("%w：缺少 index.json，但本地仍存在笔记本分片文件", ErrStoreIntegrity)
 				}
 			}
-			return indexReadResult{index: libraryIndex{Version: 1, Books: []bookEntry{}}}, nil
+			return libraryIndex{Version: 1, Books: []bookEntry{}}, nil, nil
 		}
 		if legacyErr != nil {
-			return indexReadResult{}, legacyErr
+			return libraryIndex{}, nil, legacyErr
 		}
 		var legacy Library
 		if err := json.Unmarshal(legacyData, &legacy); err != nil {
-			return indexReadResult{}, fmt.Errorf("无法读取本地笔记库：%w", err)
+			return libraryIndex{}, nil, fmt.Errorf("无法读取本地笔记库：%w", err)
 		}
 		if legacy.Books == nil {
 			legacy.Books = []Book{}
 		}
 		if err := s.writeAllShards(legacy, nil); err != nil {
-			return indexReadResult{}, err
+			return libraryIndex{}, nil, err
 		}
 		_ = os.Remove(s.legacyPath())
-		return indexReadResult{
-			index:        makeIndex(legacy.Books),
-			migrated:     &legacy,
-			indexPresent: true,
-		}, nil
+		return makeIndex(legacy.Books), &legacy, nil
 	}
 	if err != nil {
-		return indexReadResult{}, err
+		return libraryIndex{}, nil, err
 	}
 	var idx libraryIndex
-	if parseErr := json.Unmarshal(data, &idx); parseErr != nil {
-		indexErr := fmt.Errorf("%w：无法读取本地笔记索引：%w", ErrStoreIntegrity, parseErr)
-		if allowRebuild {
-			return s.rebuildIndexFromShards(indexErr)
-		}
-		return indexReadResult{}, indexErr
+	if err := json.Unmarshal(data, &idx); err != nil {
+		return libraryIndex{}, nil, fmt.Errorf("%w：无法读取本地笔记索引：%w", ErrStoreIntegrity, err)
 	}
 	if idx.Version < 0 || idx.Version > 1 {
-		return indexReadResult{}, fmt.Errorf("%w：不受支持的索引版本 %d", ErrStoreIntegrity, idx.Version)
+		return libraryIndex{}, nil, fmt.Errorf("%w：不受支持的索引版本 %d", ErrStoreIntegrity, idx.Version)
 	}
-	return indexReadResult{index: idx, indexPresent: true}, nil
-}
-
-// rebuildIndexFromShards scans intact books/*.json shards (ignoring hidden temp
-// files), rebuilds libraryIndex via makeIndexWithPreserved, and writes
-// index.json atomically. It never deletes any file under books/.
-func (s *Store) rebuildIndexFromShards(corruptIndexErr error) (indexReadResult, error) {
-	entries, err := os.ReadDir(s.booksDir())
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if corruptIndexErr != nil {
-				return indexReadResult{}, corruptIndexErr
-			}
-			return indexReadResult{index: libraryIndex{Version: 1, Books: []bookEntry{}}}, nil
-		}
-		return indexReadResult{}, err
-	}
-
-	var books []Book
-	seenIDs := make(map[string]int)
-	var failedEntries []bookEntry
-	var failedErrs []error
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		data, readErr := os.ReadFile(filepath.Join(s.booksDir(), name))
-		if readErr != nil {
-			failedEntries = append(failedEntries, bookEntry{File: name})
-			failedErrs = append(failedErrs, fmt.Errorf("%w：无法读取笔记本分片文件 %q：%w", ErrStoreIntegrity, name, readErr))
-			continue
-		}
-		var book Book
-		if parseErr := json.Unmarshal(data, &book); parseErr != nil {
-			failedEntries = append(failedEntries, bookEntry{File: name})
-			failedErrs = append(failedErrs, fmt.Errorf("%w：无法读取笔记本数据：%w", ErrStoreIntegrity, parseErr))
-			continue
-		}
-		if book.ID == "" {
-			failedEntries = append(failedEntries, bookEntry{File: name})
-			failedErrs = append(failedErrs, fmt.Errorf("%w：无法读取笔记本数据：缺少笔记本标识", ErrStoreIntegrity))
-			continue
-		}
-		if prevIdx, exists := seenIDs[book.ID]; exists {
-			if name == bookFileName(book.ID) {
-				books[prevIdx] = book
-			}
-			continue
-		}
-		seenIDs[book.ID] = len(books)
-		books = append(books, book)
-	}
-
-	if len(books) == 0 && len(failedEntries) == 0 {
-		if corruptIndexErr != nil {
-			return indexReadResult{}, corruptIndexErr
-		}
-		return indexReadResult{index: libraryIndex{Version: 1, Books: []bookEntry{}}}, nil
-	}
-
-	if books == nil {
-		books = []Book{}
-	}
-	idx := makeIndexWithPreserved(books, failedEntries)
-	if len(books) > 0 {
-		if err := s.writeIndex(idx); err != nil {
-			return indexReadResult{}, err
-		}
-	}
-	return indexReadResult{
-		index:         idx,
-		rebuiltBooks:  books,
-		failedEntries: failedEntries,
-		failedErrs:    failedErrs,
-		indexPresent:  len(books) > 0,
-		rebuiltIndex:  true,
-	}, nil
-}
-
-func (s *Store) gcBooks(idx libraryIndex) {
-	referenced := make(map[string]bool, len(idx.Books))
-	for _, entry := range idx.Books {
-		if entry.File != "" {
-			referenced[entry.File] = true
-		}
-		if entry.ID != "" {
-			referenced[bookFileName(entry.ID)] = true
-		}
-	}
-	entries, err := os.ReadDir(s.booksDir())
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || !bookShardFile.MatchString(name) {
-			continue
-		}
-		if !referenced[name] {
-			_ = os.Remove(filepath.Join(s.booksDir(), name))
-		}
-	}
+	return idx, nil, nil
 }
 
 func makeIndex(books []Book) libraryIndex {
-	return makeIndexWithPreserved(books, nil)
-}
-
-func makeIndexWithPreserved(books []Book, preserved []bookEntry) libraryIndex {
-	entries := make([]bookEntry, 0, len(books)+len(preserved))
-	present := make(map[string]bool, len(books))
-	presentFiles := make(map[string]bool, len(books))
+	entries := make([]bookEntry, 0, len(books))
 	for _, b := range books {
-		file := bookFileName(b.ID)
-		present[b.ID] = true
-		presentFiles[file] = true
 		entries = append(entries, bookEntry{
 			ID:           b.ID,
 			Title:        b.Title,
 			Source:       b.Source,
 			MediaVersion: b.MediaVersion,
-			File:         file,
+			File:         bookFileName(b.ID),
 		})
-	}
-	for _, entry := range preserved {
-		if entry.ID != "" {
-			if present[entry.ID] {
-				continue
-			}
-			present[entry.ID] = true
-		}
-		if entry.File != "" && presentFiles[entry.File] {
-			continue
-		}
-		if entry.File != "" {
-			presentFiles[entry.File] = true
-		}
-		entries = append(entries, entry)
 	}
 	return libraryIndex{Version: 1, Books: entries}
 }
@@ -567,10 +285,6 @@ func (s *Store) writeBook(book Book) error {
 }
 
 func (s *Store) writeAllShards(library Library, dirty map[string]bool) error {
-	return s.writeAllShardsPreserving(library, dirty, nil)
-}
-
-func (s *Store) writeAllShardsPreserving(library Library, dirty map[string]bool, preserved []bookEntry) error {
 	// Ensure a brand-new store has a valid empty index before writing the first
 	// shard so an interrupted initial import remains readable and retryable.
 	if _, err := os.Stat(s.indexPath()); errors.Is(err, os.ErrNotExist) {
@@ -589,7 +303,7 @@ func (s *Store) writeAllShardsPreserving(library Library, dirty map[string]bool,
 			return err
 		}
 	}
-	return s.writeIndex(makeIndexWithPreserved(library.Books, preserved))
+	return s.writeIndex(makeIndex(library.Books))
 }
 
 func (s *Store) Import(path string) (ImportResult, error) {
@@ -621,7 +335,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 				return
 			}
 			library, err := s.Read()
-			if err != nil && !isPartialReadError(err) {
+			if err != nil {
 				return
 			}
 			isNew := func(book Book) bool {
@@ -647,7 +361,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	if format == ".marginpkg" {
 		if !existingOnly {
 			needPDFs = true
-		} else if snapshot, snapErr := s.Read(); snapErr == nil || isPartialReadError(snapErr) {
+		} else if snapshot, snapErr := s.Read(); snapErr == nil {
 			needPDFs = slices.ContainsFunc(books, func(b Book) bool {
 				if indexBook(&snapshot, b.ID) >= 0 {
 					return true
@@ -671,8 +385,8 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 		documents, err := s.importPackagePDFs(opts.Ctx, path, configs, opts.OnProgress)
 		if err != nil {
 			s.mu.Lock()
-			if state, readErr := s.readWithState(false); readErr == nil && len(state.failedEntries) == 0 {
-				s.gcDocuments(state.library.Books)
+			if lib, readErr := s.read(); readErr == nil {
+				s.gcDocuments(lib.Books)
 			}
 			s.mu.Unlock()
 			return ImportResult{}, err
@@ -687,11 +401,10 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	state, err := s.readWithState(false)
+	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		return ImportResult{}, err
 	}
-	library := state.library
 	result := ImportResult{BookID: books[0].ID}
 	resultBookID := ""
 	dirty := make(map[string]bool)
@@ -784,7 +497,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 				}
 			}
 		}
-		if err := s.writeAllShardsPreserving(library, dirty, state.failedEntries); err != nil {
+		if err := s.writeAllShards(library, dirty); err != nil {
 			return ImportResult{}, err
 		}
 		releaseDocs()
@@ -792,13 +505,13 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			_ = os.Remove(filepath.Join(s.booksDir(), oldFile))
 		}
 		sink.finalize(referencedMedia(library.Books))
-		if mergedUpdate && len(state.failedEntries) == 0 {
+		if mergedUpdate {
 			s.gcMedia(library.Books)
 		}
 	} else {
 		sink.finalize(nil)
 		releaseDocs()
-		if needPDFs && len(state.failedEntries) == 0 {
+		if needPDFs {
 			s.gcDocuments(library.Books)
 		}
 	}
@@ -1205,8 +918,8 @@ func (s *Store) DeleteNote(bookID, noteID string) (Book, error) {
 		return Book{}, err
 	}
 	if hadMedia {
-		if state, readErr := s.readWithState(false); readErr == nil && len(state.failedEntries) == 0 {
-			s.gcMedia(state.library.Books)
+		if library, readErr := s.read(); readErr == nil {
+			s.gcMedia(library.Books)
 		}
 	}
 	return book, nil
@@ -1692,16 +1405,10 @@ func (s *Store) DeleteBook(bookID string) (Library, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	state, err := s.readWithState(false)
+	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		return Library{}, err
 	}
-	for _, ferr := range state.failedErrs {
-		if errors.Is(ferr, os.ErrNotExist) {
-			return Library{}, state.partialError()
-		}
-	}
-	library := state.library
 	i := indexBook(&library, bookID)
 	if i < 0 {
 		return Library{}, errors.New("找不到此笔记本")
@@ -1712,20 +1419,16 @@ func (s *Store) DeleteBook(bookID string) (Library, error) {
 	library.Books = slices.Delete(library.Books, i, i+1)
 	drawingStillReferenced := slices.ContainsFunc(library.Books, func(b Book) bool {
 		return drawingFileName(b.ID) == removedDrawKey
-	}) || slices.ContainsFunc(state.failedEntries, func(e bookEntry) bool {
-		return e.ID != "" && drawingFileName(e.ID) == removedDrawKey
 	})
-	if err := s.writeIndex(makeIndexWithPreserved(library.Books, state.failedEntries)); err != nil {
+	if err := s.writeIndex(makeIndex(library.Books)); err != nil {
 		return Library{}, err
 	}
 	_ = os.Remove(filepath.Join(s.booksDir(), removedFile))
 	if !drawingStillReferenced {
 		s.deleteDrawing(removedBook.ID)
 	}
-	if len(state.failedEntries) == 0 {
-		s.gcMedia(library.Books)
-		s.gcDocuments(library.Books)
-	}
+	s.gcMedia(library.Books)
+	s.gcDocuments(library.Books)
 	return library, nil
 }
 

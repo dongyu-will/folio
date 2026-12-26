@@ -250,22 +250,19 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state, err := s.readWithState(false)
+	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		return ImportResult{}, err
 	}
-	library := state.library
 	book := Book{ID: "pdf-" + doc.ID, Title: doc.Title, Source: source, Documents: []Document{doc}}
 	if indexBook(&library, book.ID) >= 0 {
 		releaseDoc()
 		return ImportResult{Library: library, BookID: book.ID}, nil
 	}
 	library.Books = append(library.Books, book)
-	if err := s.writeAllShardsPreserving(library, map[string]bool{book.ID: true}, state.failedEntries); err != nil {
+	if err := s.writeAllShards(library, map[string]bool{book.ID: true}); err != nil {
 		releaseDoc()
-		if len(state.failedEntries) == 0 {
-			s.gcDocuments(library.Books[:len(library.Books)-1])
-		}
+		s.gcDocuments(library.Books[:len(library.Books)-1])
 		return ImportResult{}, mapDiskSpaceError(err)
 	}
 	releaseDoc()
