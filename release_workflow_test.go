@@ -84,6 +84,32 @@ func TestReleaseWorkflowReferencesAllGates(t *testing.T) {
 			t.Errorf(".github/workflows/release.yml missing expected gate reference %q", want)
 		}
 	}
+
+	genSumsIdx := strings.Index(content, "- name: Generate SHA256SUMS")
+	verifyPublishIdx := strings.Index(content, "- name: Verify required release artifacts")
+	if genSumsIdx < 0 || verifyPublishIdx < 0 {
+		t.Fatalf("missing expected publish steps: Generate SHA256SUMS=%d, Verify required release artifacts=%d", genSumsIdx, verifyPublishIdx)
+	}
+	if genSumsIdx > verifyPublishIdx {
+		t.Errorf("expected Generate SHA256SUMS (idx %d) before Verify required release artifacts (idx %d)", genSumsIdx, verifyPublishIdx)
+	}
+
+	for _, stepName := range []string{
+		"- name: Verify macOS release artifacts",
+		"- name: Verify required release artifacts",
+	} {
+		idx := strings.Index(content, stepName)
+		if idx < 0 {
+			t.Fatalf("missing step %q in release.yml", stepName)
+		}
+		block := content[idx:]
+		if next := strings.Index(block[len(stepName):], "\n      - "); next >= 0 {
+			block = block[:len(stepName)+next]
+		}
+		if !strings.Contains(block, "TAG: ${{ needs.prepare.outputs.tag }}") {
+			t.Errorf("step %q missing TAG env wiring in release.yml:\n%s", stepName, block)
+		}
+	}
 }
 
 func TestReleaseGatesMissingKeysOnTagAndPublicRelease(t *testing.T) {
@@ -832,26 +858,425 @@ func TestReleaseGatesAndroidSignerPinningRealApksigner(t *testing.T) {
 	// Also verify signed publish artifact gate with valid manifests.
 	t.Run("signed publish artifacts gate passes with complete valid bundle", func(t *testing.T) {
 		distDir := filepath.Join(tmp, "signed-dist")
-		writeFile(t, filepath.Join(distDir, "Folio-0.4.0-darwin-arm64.tar.gz"), []byte("tar"))
-		writeFile(t, filepath.Join(distDir, "folio-0.4.0-android-arm64.apk"), []byte("apk"))
-		darwinManifest, _ := json.Marshal(map[string]string{
-			"version":   "0.4.0",
-			"url":       "https://github.com/dongyu-will/folio/releases/download/v0.4.0/Folio-0.4.0-darwin-arm64.tar.gz",
-			"signature": "sig-base64",
+		tarBytes := []byte("tar-archive-payload")
+		apkBytes := []byte("apk-binary-payload")
+		apkSum := sha256.Sum256(apkBytes)
+		apkSHA := hex.EncodeToString(apkSum[:])
+		apkName := "folio-0.4.0-android-arm64.apk"
+		apkURL := "https://github.com/dongyu-will/folio/releases/download/v0.4.0/" + apkName
+
+		writeFile(t, filepath.Join(distDir, "Folio-0.4.0-darwin-arm64.tar.gz"), tarBytes)
+		writeFile(t, filepath.Join(distDir, apkName), apkBytes)
+		darwinManifest, _ := json.Marshal(map[string]any{
+			"version":    "0.4.0",
+			"url":        "https://github.com/dongyu-will/folio/releases/download/v0.4.0/Folio-0.4.0-darwin-arm64.tar.gz",
+			"size":       len(tarBytes),
+			"signature":  "legacy-sig-base64",
+			"signature2": "sig2-base64",
 		})
-		androidManifest, _ := json.Marshal(map[string]string{
+		androidManifest, _ := json.Marshal(map[string]any{
 			"version": "0.4.0",
-			"apkName": "folio-0.4.0-android-arm64.apk",
+			"apkUrl":  apkURL,
+			"apkName": apkName,
+			"apkSize": len(apkBytes),
+			"sha256":  apkSHA,
+			"apks": map[string]any{
+				"arm64": map[string]any{
+					"url":    apkURL,
+					"name":   apkName,
+					"size":   len(apkBytes),
+					"sha256": apkSHA,
+				},
+			},
 		})
 		writeFile(t, filepath.Join(distDir, "update-darwin-arm64.json"), darwinManifest)
 		writeFile(t, filepath.Join(distDir, "update-android.json"), androidManifest)
+		writeFile(t, filepath.Join(distDir, "SHA256SUMS"), []byte(apkSHA+"  "+apkName+"\n"))
 
 		out, err := runReleaseGate(t, map[string]string{
 			"VERSION":      "0.4.0",
+			"TAG":          "v0.4.0",
 			"IS_REHEARSAL": "false",
 		}, "verify-publish-artifacts", "--dir", distDir)
 		if err != nil {
 			t.Fatalf("signed publish artifacts check failed: %v\n%s", err, out)
+		}
+	})
+}
+
+func TestReleaseGatesManifestAndChecksumValidation(t *testing.T) {
+	const (
+		ver       = "0.4.0"
+		tag       = "v0.4.0"
+		tarName   = "Folio-0.4.0-darwin-arm64.tar.gz"
+		dmgName   = "Folio-0.4.0.dmg"
+		apkName   = "folio-0.4.0-android-arm64.apk"
+		tarURL    = "https://github.com/dongyu-will/folio/releases/download/v0.4.0/" + tarName
+		apkURL    = "https://github.com/dongyu-will/folio/releases/download/v0.4.0/" + apkName
+		wrongHash = "0000000000000000000000000000000000000000000000000000000000000000"
+	)
+	tarBytes := []byte("macos-update-tarball-bytes")
+	apkBytes := []byte("android-release-apk-bytes")
+	apkSum := sha256.Sum256(apkBytes)
+	apkSHA := hex.EncodeToString(apkSum[:])
+
+	newDarwinManifest := func() map[string]any {
+		return map[string]any{
+			"version":    ver,
+			"url":        tarURL,
+			"size":       len(tarBytes),
+			"signature":  "legacy-sig",
+			"signature2": "v2-sig-base64",
+		}
+	}
+
+	newAndroidManifest := func() map[string]any {
+		return map[string]any{
+			"version": ver,
+			"apkUrl":  apkURL,
+			"apkName": apkName,
+			"apkSize": len(apkBytes),
+			"sha256":  apkSHA,
+			"apks": map[string]any{
+				"arm64": map[string]any{
+					"url":    apkURL,
+					"name":   apkName,
+					"size":   len(apkBytes),
+					"sha256": apkSHA,
+				},
+			},
+		}
+	}
+
+	marshalJSON := func(t *testing.T, v any) []byte {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		return b
+	}
+
+	t.Run("verify-macos-artifacts cases", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			tag        string
+			mutate     func(m map[string]any)
+			wantPass   bool
+			wantSubstr string
+		}{
+			{
+				name:     "valid manifest with TAG passes",
+				tag:      tag,
+				wantPass: true,
+			},
+			{
+				name:     "valid manifest without TAG passes",
+				tag:      "",
+				wantPass: true,
+			},
+			{
+				name: "missing signature2 rejected even when legacy signature exists",
+				tag:  tag,
+				mutate: func(m map[string]any) {
+					delete(m, "signature2")
+				},
+				wantPass:   false,
+				wantSubstr: "signature2",
+			},
+			{
+				name: "empty signature2 rejected",
+				tag:  tag,
+				mutate: func(m map[string]any) {
+					m["signature2"] = "   "
+				},
+				wantPass:   false,
+				wantSubstr: "signature2",
+			},
+			{
+				name: "missing size rejected",
+				tag:  tag,
+				mutate: func(m map[string]any) {
+					delete(m, "size")
+				},
+				wantPass:   false,
+				wantSubstr: "'size'",
+			},
+			{
+				name: "mismatched size rejected",
+				tag:  tag,
+				mutate: func(m map[string]any) {
+					m["size"] = len(tarBytes) + 1
+				},
+				wantPass:   false,
+				wantSubstr: "mismatch",
+			},
+			{
+				name: "bool size rejected",
+				tag:  tag,
+				mutate: func(m map[string]any) {
+					m["size"] = true
+				},
+				wantPass:   false,
+				wantSubstr: "positive integer",
+			},
+			{
+				name: "non-HTTPS url rejected",
+				tag:  tag,
+				mutate: func(m map[string]any) {
+					m["url"] = "http://github.com/dongyu-will/folio/releases/download/v0.4.0/" + tarName
+				},
+				wantPass:   false,
+				wantSubstr: "https://",
+			},
+			{
+				name:       "TAG path mismatch rejected",
+				tag:        "v0.5.0",
+				wantPass:   false,
+				wantSubstr: "release tag",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeFile(t, filepath.Join(dir, dmgName), []byte("dmg-bytes"))
+				writeFile(t, filepath.Join(dir, tarName), tarBytes)
+				m := newDarwinManifest()
+				if tc.mutate != nil {
+					tc.mutate(m)
+				}
+				writeFile(t, filepath.Join(dir, "update-darwin-arm64.json"), marshalJSON(t, m))
+
+				env := map[string]string{
+					"VERSION":      ver,
+					"SIGNING_MODE": "signed",
+					"TAG":          tc.tag,
+				}
+				out, err := runReleaseGate(t, env, "verify-macos-artifacts", "--dir", dir)
+				if tc.wantPass && err != nil {
+					t.Fatalf("expected pass, got error: %v\n%s", err, out)
+				}
+				if !tc.wantPass && err == nil {
+					t.Fatalf("expected failure, got pass:\n%s", out)
+				}
+				if tc.wantSubstr != "" && !strings.Contains(out, tc.wantSubstr) {
+					t.Fatalf("expected output containing %q, got:\n%s", tc.wantSubstr, out)
+				}
+			})
+		}
+	})
+
+	t.Run("verify-publish-artifacts cases", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			tag         string
+			mutateMac   func(m map[string]any)
+			mutateAnd   func(m map[string]any)
+			sumsContent *string // nil = default two-space format; empty = write empty file
+			omitSums    bool
+			wantPass    bool
+			wantSubstr  string
+		}{
+			{
+				name:     "valid bundle with two-space SHA256SUMS and TAG passes",
+				tag:      tag,
+				wantPass: true,
+			},
+			{
+				name: "valid bundle with asterisk SHA256SUMS and no TAG passes",
+				tag:  "",
+				sumsContent: func() *string {
+					s := "# checksums\n" + apkSHA + " *" + apkName + "\r\n"
+					return &s
+				}(),
+				wantPass: true,
+			},
+			{
+				name: "missing macOS signature2 rejected",
+				tag:  tag,
+				mutateMac: func(m map[string]any) {
+					delete(m, "signature2")
+				},
+				wantPass:   false,
+				wantSubstr: "signature2",
+			},
+			{
+				name: "mismatched macOS size rejected",
+				tag:  tag,
+				mutateMac: func(m map[string]any) {
+					m["size"] = len(tarBytes) - 1
+				},
+				wantPass:   false,
+				wantSubstr: "'size' mismatch",
+			},
+			{
+				name: "non-HTTPS macOS url rejected",
+				tag:  tag,
+				mutateMac: func(m map[string]any) {
+					m["url"] = "http://github.com/dongyu-will/folio/releases/download/v0.4.0/" + tarName
+				},
+				wantPass:   false,
+				wantSubstr: "https://",
+			},
+			{
+				name:       "macOS TAG mismatch rejected",
+				tag:        "v9.9.9",
+				wantPass:   false,
+				wantSubstr: "release tag",
+			},
+			{
+				name: "Android non-HTTPS apkUrl rejected",
+				tag:  tag,
+				mutateAnd: func(m map[string]any) {
+					m["apkUrl"] = "http://github.com/dongyu-will/folio/releases/download/v0.4.0/" + apkName
+				},
+				wantPass:   false,
+				wantSubstr: "https://",
+			},
+			{
+				name: "Android apkUrl filename mismatch rejected",
+				tag:  tag,
+				mutateAnd: func(m map[string]any) {
+					m["apkUrl"] = "https://github.com/dongyu-will/folio/releases/download/v0.4.0/other.apk"
+				},
+				wantPass:   false,
+				wantSubstr: "filename mismatch",
+			},
+			{
+				name: "Android non-HTTPS apks.arm64.url rejected",
+				tag:  tag,
+				mutateAnd: func(m map[string]any) {
+					m["apks"].(map[string]any)["arm64"].(map[string]any)["url"] = "http://github.com/dongyu-will/folio/releases/download/v0.4.0/" + apkName
+				},
+				wantPass:   false,
+				wantSubstr: "https://",
+			},
+			{
+				name: "Android apks.arm64.url TAG mismatch rejected",
+				tag:  tag,
+				mutateAnd: func(m map[string]any) {
+					m["apks"].(map[string]any)["arm64"].(map[string]any)["url"] = "https://github.com/dongyu-will/folio/releases/download/v0.3.9/" + apkName
+				},
+				wantPass:   false,
+				wantSubstr: "release tag",
+			},
+			{
+				name: "Android bool apkSize rejected",
+				tag:  tag,
+				mutateAnd: func(m map[string]any) {
+					m["apkSize"] = true
+				},
+				wantPass:   false,
+				wantSubstr: "positive integer",
+			},
+			{
+				name: "Android wrong apks.arm64.size rejected",
+				tag:  tag,
+				mutateAnd: func(m map[string]any) {
+					m["apks"].(map[string]any)["arm64"].(map[string]any)["size"] = len(apkBytes) + 10
+				},
+				wantPass:   false,
+				wantSubstr: "'apks.arm64.size' mismatch",
+			},
+			{
+				name: "Android wrong top-level sha256 rejected",
+				tag:  tag,
+				mutateAnd: func(m map[string]any) {
+					m["sha256"] = wrongHash
+				},
+				wantPass:   false,
+				wantSubstr: "'sha256' mismatch",
+			},
+			{
+				name: "Android malformed apks.arm64.sha256 rejected",
+				tag:  tag,
+				mutateAnd: func(m map[string]any) {
+					m["apks"].(map[string]any)["arm64"].(map[string]any)["sha256"] = "not-a-hex-digest"
+				},
+				wantPass:   false,
+				wantSubstr: "64-char hex",
+			},
+			{
+				name:       "missing SHA256SUMS rejected",
+				tag:        tag,
+				omitSums:   true,
+				wantPass:   false,
+				wantSubstr: "Missing or empty",
+			},
+			{
+				name: "empty SHA256SUMS rejected",
+				tag:  tag,
+				sumsContent: func() *string {
+					s := ""
+					return &s
+				}(),
+				wantPass:   false,
+				wantSubstr: "Missing or empty",
+			},
+			{
+				name: "SHA256SUMS missing APK entry rejected",
+				tag:  tag,
+				sumsContent: func() *string {
+					s := wrongHash + "  " + tarName + "\n"
+					return &s
+				}(),
+				wantPass:   false,
+				wantSubstr: "missing valid SHA-256 entry",
+			},
+			{
+				name: "SHA256SUMS mismatched APK digest rejected",
+				tag:  tag,
+				sumsContent: func() *string {
+					s := wrongHash + "  " + apkName + "\n"
+					return &s
+				}(),
+				wantPass:   false,
+				wantSubstr: "SHA-256 mismatch",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				distDir := t.TempDir()
+				writeFile(t, filepath.Join(distDir, tarName), tarBytes)
+				writeFile(t, filepath.Join(distDir, apkName), apkBytes)
+
+				mac := newDarwinManifest()
+				if tc.mutateMac != nil {
+					tc.mutateMac(mac)
+				}
+				writeFile(t, filepath.Join(distDir, "update-darwin-arm64.json"), marshalJSON(t, mac))
+
+				and := newAndroidManifest()
+				if tc.mutateAnd != nil {
+					tc.mutateAnd(and)
+				}
+				writeFile(t, filepath.Join(distDir, "update-android.json"), marshalJSON(t, and))
+
+				if !tc.omitSums {
+					sums := apkSHA + "  " + apkName + "\n"
+					if tc.sumsContent != nil {
+						sums = *tc.sumsContent
+					}
+					writeFile(t, filepath.Join(distDir, "SHA256SUMS"), []byte(sums))
+				}
+
+				out, err := runReleaseGate(t, map[string]string{
+					"VERSION":      ver,
+					"TAG":          tc.tag,
+					"IS_REHEARSAL": "false",
+				}, "verify-publish-artifacts", "--dir", distDir)
+				if tc.wantPass && err != nil {
+					t.Fatalf("expected pass, got error: %v\n%s", err, out)
+				}
+				if !tc.wantPass && err == nil {
+					t.Fatalf("expected failure, got pass:\n%s", out)
+				}
+				if tc.wantSubstr != "" && !strings.Contains(out, tc.wantSubstr) {
+					t.Fatalf("expected output containing %q, got:\n%s", tc.wantSubstr, out)
+				}
+			})
 		}
 	})
 }
