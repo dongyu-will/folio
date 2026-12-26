@@ -28,7 +28,6 @@ func (a *workspace) focusSidebarSearch(wide bool) {
 	}
 	a.sidebarHiddenForSplit = false
 	if !wide {
-		a.pageDir = 1
 		a.page = libraryScreen
 	} else if a.settings.SidebarCollapsed {
 		next := a.settings
@@ -581,7 +580,6 @@ func (a *workspace) runCommandPaletteItem(id string) {
 	case "cmd:sidebar":
 		if a.bookID != "" {
 			if !a.lastViewWide {
-				a.pageDir = 1
 				a.page = libraryScreen
 			} else {
 				a.toggleSidebar()

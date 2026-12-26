@@ -185,7 +185,7 @@ if args.count == 2 && args[1] == "--daemon" {
     do {
         try runOneShot(args: args)
     } catch {
-        FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+        try? FileHandle.standardError.write(contentsOf: Data((error.localizedDescription + "\n").utf8))
         exit(1)
     }
 }

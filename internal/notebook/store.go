@@ -1126,24 +1126,21 @@ func cloneColorPtr(c *int) *int {
 	return &v
 }
 
-func isDescendantNote(book Book, rootID, candidateID string) bool {
+// IsDescendant reports whether candidateID is rootID or reachable from rootID
+// via childrenOf using iterative DFS.
+func IsDescendant(rootID, candidateID string, childrenOf func(string) []string) bool {
 	if rootID == candidateID {
 		return true
 	}
-	byID := make(map[string]int, len(book.Notes))
-	for i, n := range book.Notes {
-		byID[n.ID] = i
+	if childrenOf == nil {
+		return false
 	}
 	seen := map[string]bool{rootID: true}
 	stack := []string{rootID}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		idx, ok := byID[cur]
-		if !ok {
-			continue
-		}
-		for _, cid := range book.Notes[idx].Children {
+		for _, cid := range childrenOf(cur) {
 			if cid == candidateID {
 				return true
 			}
@@ -1154,6 +1151,23 @@ func isDescendantNote(book Book, rootID, candidateID string) bool {
 		}
 	}
 	return false
+}
+
+func isDescendantNote(book Book, rootID, candidateID string) bool {
+	if rootID == candidateID {
+		return true
+	}
+	byID := make(map[string]int, len(book.Notes))
+	for i, n := range book.Notes {
+		byID[n.ID] = i
+	}
+	return IsDescendant(rootID, candidateID, func(id string) []string {
+		idx, ok := byID[id]
+		if !ok {
+			return nil
+		}
+		return book.Notes[idx].Children
+	})
 }
 
 // SaveNote persists edits by rewriting only the single target book shard.
@@ -1589,8 +1603,6 @@ func BookTopicID(bookID string) string {
 	return ""
 }
 
-func bookTopicID(bookID string) string { return BookTopicID(bookID) }
-
 func canonicalBookID(bookID string) string {
 	if topic := BookTopicID(bookID); topic != "" {
 		return topicBookPrefix + topic
@@ -1620,11 +1632,11 @@ func indexBook(library *Library, id string) int {
 }
 
 func indexBookByTopic(library *Library, bookID string) int {
-	topic := bookTopicID(bookID)
+	topic := BookTopicID(bookID)
 	if topic == "" {
 		return -1
 	}
-	return slices.IndexFunc(library.Books, func(book Book) bool { return bookTopicID(book.ID) == topic })
+	return slices.IndexFunc(library.Books, func(book Book) bool { return BookTopicID(book.ID) == topic })
 }
 
 func indexNote(book *Book, id string) int {

@@ -163,7 +163,7 @@ func newBoundedZipEntryReader(ctx context.Context, entry *zip.File, src io.Reade
 		}
 		if avail, err := availableSpaceFn(targetDir); err == nil {
 			if avail < minFreeSpaceReserve {
-				return nil, fmt.Errorf("%w（至少需要 %s，当前剩余 %s）", errNoDiskSpace, formatSpaceBytes(minFreeSpaceReserve), formatSpaceBytes(avail))
+				return nil, fmt.Errorf("%w（至少需要 %s，当前剩余 %s）", errNoDiskSpace, FormatByteSize(minFreeSpaceReserve), FormatByteSize(avail))
 			}
 			diskCap := avail - minFreeSpaceReserve
 			if diskCap < limit {

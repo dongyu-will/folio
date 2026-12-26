@@ -12,7 +12,8 @@ var errNoDiskSpace = errors.New("设备存储空间不足，无法导入该文�
 
 var availableSpaceFn = availableSpace
 
-func formatSpaceBytes(n int64) string {
+// FormatByteSize formats a byte count as a human-readable GB, MB, KB, or B string.
+func FormatByteSize(n int64) string {
 	switch {
 	case n >= 1<<30:
 		return fmt.Sprintf("%.1f GB", float64(n)/(1<<30))
@@ -43,7 +44,7 @@ func checkAvailableSpace(dir string, needed int64) error {
 	}
 	required := needed + minFreeSpaceReserve
 	if avail < required {
-		return fmt.Errorf("%w（至少需要 %s，当前剩余 %s）", errNoDiskSpace, formatSpaceBytes(required), formatSpaceBytes(avail))
+		return fmt.Errorf("%w（至少需要 %s，当前剩余 %s）", errNoDiskSpace, FormatByteSize(required), FormatByteSize(avail))
 	}
 	return nil
 }

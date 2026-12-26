@@ -110,8 +110,6 @@ var dockIcons = [2][7]*ui.SVG{
 
 func (a *workspace) loadDrawing(bookID string) {
 	a.drawing = drawingState{}
-	a.shapeSnapAt = time.Time{}
-	a.shapeSnapKey = ""
 	if a.store == nil || bookID == "" {
 		return
 	}
@@ -237,7 +235,6 @@ func (a *workspace) stepDrawing(undo bool) {
 	d.data = next
 	d.lasso, d.selected = nil, nil
 	d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
-	a.shapeSnapAt = time.Time{}
 	if key := diffDrawingPageKey(prevData.Pages, next.Pages); key != "" {
 		if colon := strings.LastIndex(key, ":"); colon > 0 {
 			docID := key[:colon]
@@ -349,7 +346,6 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 			a.cancelShapeCheck()
 			*gesture = inkGesture{}
 			d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
-			a.shapeSnapAt = time.Time{}
 			return true
 		}
 		points := gesture.stroke.Points
@@ -362,7 +358,6 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 			if dist >= 1.8 {
 				gesture.lastMove, gesture.regularized, gesture.shapeTried = now, nil, false
 				d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
-				a.shapeSnapAt = time.Time{}
 				if !d.shapeOff && gesture.tool == penTool && len(gesture.stroke.Points) >= 4 {
 					a.scheduleShapeCheck(470 * time.Millisecond)
 				} else {
@@ -375,7 +370,6 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 		if distance(point, last)*scale > 4 {
 			gesture.regularized = nil
 			d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
-			a.shapeSnapAt = time.Time{}
 		}
 		if distance(point, last)*scale > 1 {
 			point.Pressure = last.Pressure
@@ -441,8 +435,6 @@ func (a *workspace) checkShape() {
 		g.regularized[i].Y /= g.scale
 	}
 	if len(g.regularized) > 1 && !instant && !reduceMotion {
-		a.shapeSnapAt = now
-		a.shapeSnapKey = g.key
 		d.shapeSnapAt = now
 		d.shapeSnapKey = g.key
 		d.shapeSnapPoints = slices.Clone(g.regularized)
@@ -689,13 +681,26 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 					a.notify()
 				})
 				toolButton := func(tool inkTool, icon *ui.SVG, label string) {
-					a.inkButton(p, size, btnH, icon, label, d.tool == tool, false, func() {
+					configurable := tool == penTool || tool == markerTool
+					active := d.tool == tool
+					tip := func() string {
+						if active && configurable {
+							return label + " · 再次点击调整选项"
+						}
+						return label
+					}
+					var cue inkButtonCue
+					if active && configurable {
+						cue.chevron = true
+						cue.expanded = d.toolPrefs
+						cue.color, cue.hasColor = activeInkSwatchColor(tool, d.color, p)
+					}
+					a.inkButtonWithCue(p, size, btnH, icon, label, tip, active, false, cue, func() {
 						d.penBrowseMode = false
 						hapticSelection()
 						if d.tool == tool {
-							d.toolPrefs = !d.toolPrefs
-							if d.toolPrefs && tool != penTool && tool != markerTool && tool != strokeEraser && tool != partialEraser {
-								d.tool, d.toolPrefs, d.penBrowseMode = panTool, false, true
+							if configurable {
+								d.toolPrefs = !d.toolPrefs
 							}
 						} else {
 							d.tool, d.toolPrefs = tool, false
@@ -708,7 +713,15 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 				}
 				toolButton(penTool, icons[dockPen], "钢笔")
 				toolButton(markerTool, icons[dockHighlighter], "荧光笔")
-				a.inkButton(p, size, btnH, icons[dockEraser], "橡皮", d.tool == strokeEraser || d.tool == partialEraser, false, func() {
+				eraserActive := d.tool == strokeEraser || d.tool == partialEraser
+				eraserTip := func() string {
+					if eraserActive {
+						return "橡皮 · 再次点击调整选项"
+					}
+					return "橡皮"
+				}
+				eraserCue := inkButtonCue{chevron: eraserActive, expanded: d.toolPrefs}
+				a.inkButtonWithCue(p, size, btnH, icons[dockEraser], "橡皮", eraserTip, eraserActive, false, eraserCue, func() {
 					d.penBrowseMode = false
 					hapticSelection()
 					if d.tool != strokeEraser && d.tool != partialEraser {
@@ -757,11 +770,39 @@ func inkRetryPill(p palette, key, label string, onClick func()) {
 	})
 }
 
+type inkButtonCue struct {
+	chevron  bool
+	expanded bool
+	hasColor bool
+	color    s.Color
+}
+
+func activeInkSwatchColor(tool inkTool, colorIdx int, p palette) (s.Color, bool) {
+	switch tool {
+	case penTool:
+		if colorIdx < 0 || colorIdx >= len(penColors) {
+			colorIdx = 0
+		}
+		return strokeColor(inkStroke{Color: penColors[colorIdx]}, p), true
+	case markerTool:
+		if colorIdx < 0 || colorIdx >= len(markerColors) {
+			colorIdx = 0
+		}
+		return strokeColor(inkStroke{Color: markerColors[colorIdx]}, p), true
+	default:
+		return s.Color{}, false
+	}
+}
+
 func (a *workspace) inkButton(p palette, size, height float32, icon *ui.SVG, label string, active, disabled bool, action func()) {
 	a.inkButtonTip(p, size, height, icon, label, func() string { return label }, active, disabled, action)
 }
 
 func (a *workspace) inkButtonTip(p palette, size, height float32, icon *ui.SVG, label string, tip func() string, active, disabled bool, action func()) {
+	a.inkButtonWithCue(p, size, height, icon, label, tip, active, disabled, inkButtonCue{}, action)
+}
+
+func (a *workspace) inkButtonWithCue(p palette, size, height float32, icon *ui.SVG, label string, tip func() string, active, disabled bool, cue inkButtonCue, action func()) {
 	fg := p.secondary
 	var activeAttr, hoverAttr s.Attr
 	if active {
@@ -774,8 +815,15 @@ func (a *workspace) inkButtonTip(p palette, size, height float32, icon *ui.SVG, 
 		hoverAttr = s.Hover(s.Background(p.hover))
 	}
 	icSize := float32(16)
+	chevronSize, chevronInset := float32(8), float32(2)
+	dotSize, dotInset := float32(7), float32(2)
 	if height >= 36 {
 		icSize = 18
+		chevronSize, chevronInset = 9, 2.5
+		dotSize, dotInset = 8, 2.5
+	} else if size < 28 {
+		chevronSize, chevronInset = 7, 1
+		dotSize, dotInset = 6, 1
 	}
 	ui.ButtonBase().Key(label).Style(
 		s.Width(size), s.Height(height),
@@ -783,6 +831,24 @@ func (a *workspace) inkButtonTip(p palette, size, height float32, icon *ui.SVG, 
 		activeAttr, hoverAttr, touchHitSlop(a.touchUI(), size, height), pressPoseAttr(disabled),
 	).Label(label).Tooltip(tip).FocusRingColor(p.accent).Selected(active).Disabled(disabled).OnClick(action).Children(func() {
 		ui.Icon(icon).Style(s.Width(icSize), s.Height(icSize), s.TextColor(fg))
+		if cue.chevron {
+			chev := icChevronUp
+			if cue.expanded {
+				chev = icChevronDown
+			}
+			ui.Icon(chev).Key("ink-cue-chevron").Style(
+				s.Position(s.Absolute), s.Top(chevronInset), s.Right(chevronInset),
+				s.Width(chevronSize), s.Height(chevronSize), s.TextColor(fg),
+			).IgnoreInput(true)
+		}
+		if cue.hasColor {
+			ui.Box().Key("ink-cue-swatch").Style(
+				s.Position(s.Absolute), s.Bottom(dotInset), s.Right(dotInset),
+				s.Width(dotSize), s.Height(dotSize), s.Radius(99),
+				s.Background(cue.color), s.BorderWidth(1), s.BorderColor(p.elevated),
+				trColorMicro,
+			).IgnoreInput(true)
+		}
 	})
 }
 

@@ -7,7 +7,7 @@ let height = Double(arguments[2]) ?? 0
 let target = Double(arguments[3]) ?? 0
 
 do {
-    let data = FileHandle.standardInput.readDataToEndOfFile()
+    let data = try FileHandle.standardInput.readToEnd() ?? Data()
     let drawing = try PKDrawing(data: data)
     let rect = width > 0 && height > 0
         ? CGRect(x: 0, y: 0, width: width, height: height)

@@ -74,7 +74,6 @@ type pdfState struct {
 	searchTruncated bool
 	searchIndex     int
 	searchBusy      bool
-	searchDoc       string
 	searchDone      bool
 	searchErr       string
 	searchSeq       uint64
@@ -818,7 +817,6 @@ func (a *workspace) clearPDFSearch() {
 	a.pdf.searchTruncated = false
 	a.pdf.searchIndex = 0
 	a.pdf.searchBusy = false
-	a.pdf.searchDoc = ""
 	a.pdf.searchDone = false
 	a.pdf.searchErr = ""
 	ensurePDFScroll(&a.pdf.searchScroll).ScrollTo(0, 0)
@@ -871,7 +869,6 @@ func (a *workspace) startPDFSearch() {
 	a.pdf.searchBusy = true
 	a.pdf.searchDone = false
 	a.pdf.searchErr = ""
-	a.pdf.searchDoc = docID
 	a.pdf.searchHits = nil
 	a.pdf.searchTruncated = false
 	a.pdf.searchIndex = 0
