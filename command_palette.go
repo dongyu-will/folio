@@ -272,6 +272,17 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Shortcut: a.shortcutFor(scToggleRecite),
 			Disabled: editing || !hasBook || a.page != browse,
 		},
+	}
+	if a.reciteMode {
+		items = append(items, command.Item{
+			ID:       "cmd:recite-reset",
+			Title:    "全部重新遮盖",
+			Detail:   "重新遮盖当前范围内的所有已揭晓笔记与 PDF 遮罩",
+			Keywords: "recite reset mask hide all 背诵 重新遮盖 全部 重置 复习",
+			Disabled: editing || !hasBook || a.page != browse,
+		})
+	}
+	items = append(items, []command.Item{
 		{
 			ID:       "cmd:sidebar",
 			Title:    sidebarTitle,
@@ -409,7 +420,7 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Keywords: "update upgrade version 更新 检查 版本",
 			Disabled: editing || updateBusy,
 		},
-	}
+	}...)
 
 	seenBooks := map[string]bool{a.bookID: true}
 	for _, b := range a.books {
@@ -576,6 +587,10 @@ func (a *workspace) runCommandPaletteItem(id string) {
 	case "cmd:recite":
 		if a.bookID != "" {
 			a.toggleReciteMode()
+		}
+	case "cmd:recite-reset":
+		if a.bookID != "" && a.reciteMode {
+			a.resetReciteProgress()
 		}
 	case "cmd:sidebar":
 		if a.bookID != "" {

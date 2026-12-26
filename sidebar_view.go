@@ -490,6 +490,14 @@ func (a *workspace) buildNoteContextMenu(m *ui.Menu, p palette, id string, trail
 	}
 	switch kind {
 	case noteMenuCard, noteMenuOutline:
+		if a.reciteMode && a.revealedNotes[id] {
+			m.Item("重新遮盖").Icon(miRecite).OnClick(func() {
+				a.cardMenuOpen = false
+				a.setNoteRevealed(id, false)
+				hapticLight()
+				a.notify()
+			})
+		}
 		m.Item("查看详情").Icon(miNote).OnClick(func() { a.openNoteWithTrail(id, trail) })
 		m.Item("编辑笔记").Icon(miEdit).Disabled(a.busy).OnClick(func() {
 			selectTarget()

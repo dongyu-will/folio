@@ -552,6 +552,19 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 							a.notify()
 						})
 					}
+					if a.reciteMode && a.revealedNotes[item.id] {
+						btnH := float32(26)
+						if a.touchUI() {
+							btnH = 34
+						}
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+							pillButton(p, "重新遮盖", icBook, false, false, func() {
+								a.setNoteRevealed(item.id, false)
+								hapticLight()
+								a.notify()
+							}).Key("orehide-"+item.id).Style(s.Height(btnH), s.MinHeight(btnH))
+						})
+					}
 				})
 			}
 		})

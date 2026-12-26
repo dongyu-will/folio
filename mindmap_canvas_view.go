@@ -598,6 +598,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 		type actionBarKey struct {
 			showBar    bool
 			showLasso  bool
+			showRehide bool
 			selectedID string
 			selectedX  float32
 			selectedY  float32
@@ -620,6 +621,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 			k.showLasso = showLasso
 			k.busy = a.busy
 			if showBar {
+				k.showRehide = a.reciteMode && a.revealedNotes[st.selectedNode.id]
 				k.selectedID = st.selectedNode.id
 				k.selectedX = st.selectedBox.X
 				k.selectedY = st.selectedBox.Y

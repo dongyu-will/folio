@@ -2013,3 +2013,412 @@ func TestSidebarSearchLazySubtitlesAndVirtualization(t *testing.T) {
 		t.Fatalf("sidebar lazy search static effects: %v", se)
 	}
 }
+
+func TestRecitationStudyBarRehideAndUntitledCues(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	_ = store.SaveSettings(notebook.Settings{GraphLayout: notebook.LayoutCards, SidebarCollapsed: true})
+	p42 := int64(42)
+	book := notebook.Book{
+		ID:    "recite-study-book",
+		Title: "",
+		Roots: []string{"root", "n4", "n5", "n6"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "突触可塑性", Children: []string{"n1", "n2", "n3"}},
+			{
+				ID:        "n1",
+				Title:     "长时程增强 (LTP)",
+				Body:      "高频刺激突触前神经元后，突触传递效率持久增强。",
+				Page:      &p42,
+				MaskRects: []notebook.HighlightRect{{Page: 42, X: 0.1, Y: 0.1, W: 0.3, H: 0.1}},
+			},
+			{ID: "n2", Title: "", Clip: "sketch.png"},
+			{ID: "n3", Title: "", Body: "无标题文本卡片内容"},
+			{ID: "n4", Title: "", Tags: []string{"核心概念"}, Body: "带标签的无标题卡片"},
+			{ID: "n5", Title: "", Clip: "diagram.png"},
+			{ID: "n6", Title: "", Body: "纯文本无父标题无标签卡片"},
+		},
+		Documents: []notebook.Document{{ID: "doc1", Title: "神经科学讲义"}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.setNote("root")
+	app.settings.SidebarCollapsed = true
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. Study bar is hidden when reciteMode is false.
+	if tester.HasText("全部重新遮盖") || tester.HasText("全部揭晓") || tester.HasText("退出背诵") {
+		t.Fatalf("study bar should be hidden when reciteMode is false; texts=%v", tester.Texts())
+	}
+	// Command palette omits cmd:recite-reset when reciteMode is false.
+	for _, it := range app.commandPaletteItems(false, &commandPaletteCache{}) {
+		if it.ID == "cmd:recite-reset" {
+			t.Fatal("cmd:recite-reset should not be present when reciteMode is false")
+		}
+	}
+
+	// Capture baseline mindmap card dimensions to guarantee zero layout shift in reciteMode.
+	beforeNodes, _, _ := app.mapLayout()
+	beforeDims := make(map[string][2]float32, len(beforeNodes))
+	for _, nd := range beforeNodes {
+		beforeDims[nd.id] = [2]float32{nd.w, nd.h}
+	}
+
+	// 2. Enable reciteMode via toolbar button and verify study bar + cues + stable dimensions.
+	if err := tester.Click("背诵"); err != nil {
+		t.Fatalf("enable reciteMode: %v", err)
+	}
+	tester.Frame()
+	if !app.reciteMode {
+		t.Fatal("expected reciteMode enabled")
+	}
+	if !tester.HasText("已揭晓 0 / 6") || !tester.HasText("全部重新遮盖") || !tester.HasText("全部揭晓") || !tester.HasText("退出背诵") {
+		t.Fatalf("expected contextual study bar with 0 / 6 progress in canvasMode; texts=%v", tester.Texts())
+	}
+	afterNodes, _, _ := app.mapLayout()
+	for _, nd := range afterNodes {
+		if got, ok := beforeDims[nd.id]; ok && (got[0] != nd.w || got[1] != nd.h) {
+			t.Fatalf("card %s dimensions shifted in reciteMode: before=%v after=(%v,%v)", nd.id, got, nd.w, nd.h)
+		}
+	}
+
+	// Verify untitled cue derivation for all priority tiers.
+	if got := app.untitledReciteCue("n2", []string{"root", "n2"}, app.tree.notes["n2"]); got != "突触可塑性 · 手写 / 附图笔记" {
+		t.Fatalf("unexpected cue for parent+image card n2: %q", got)
+	}
+	if got := app.untitledReciteCue("n3", []string{"root", "n3"}, app.tree.notes["n3"]); got != "突触可塑性" {
+		t.Fatalf("unexpected cue for parent+text card n3: %q", got)
+	}
+	if got := app.untitledReciteCue("n4", []string{"", "n4"}, app.tree.notes["n4"]); got != "核心概念" {
+		t.Fatalf("unexpected cue for tag card n4: %q", got)
+	}
+	if got := app.untitledReciteCue("n5", []string{"", "n5"}, app.tree.notes["n5"]); got != "手写 / 附图笔记" {
+		t.Fatalf("unexpected cue for image-only card n5: %q", got)
+	}
+	if got := app.untitledReciteCue("n6", []string{"", "n6"}, app.tree.notes["n6"]); got != "未命名笔记" {
+		t.Fatalf("unexpected fallback cue for plain untitled card n6: %q", got)
+	}
+	for _, cue := range []string{"突触可塑性 · 手写 / 附图笔记", "核心概念", "手写 / 附图笔记", "未命名笔记"} {
+		if !tester.HasText(cue) {
+			t.Fatalf("expected masked untitled card cue %q rendered on canvas; texts=%v", cue, tester.Texts())
+		}
+	}
+
+	// 3. Reveal n1 on mindmap, open cardActionBar, and re-hide via 重新遮盖.
+	if err := tester.Click("长时程增强 (LTP)"); err != nil {
+		t.Fatalf("click masked card n1 to reveal: %v", err)
+	}
+	tester.Frame()
+	if !app.revealedNotes["n1"] {
+		t.Fatal("expected n1 revealed after click")
+	}
+	if !tester.HasText("已揭晓 1 / 6") {
+		t.Fatalf("expected progress updated to 已揭晓 1 / 6; texts=%v", tester.Texts())
+	}
+	// Second click selects n1 and opens cardActionBar with 重新遮盖.
+	if err := tester.Click("长时程增强 (LTP)"); err != nil {
+		t.Fatalf("click revealed card n1 to open cardActionBar: %v", err)
+	}
+	tester.Frame()
+	if app.page != browse || !app.cardMenuOpen {
+		t.Fatalf("expected browse mode with cardActionBar open, page=%v cardMenuOpen=%v", app.page, app.cardMenuOpen)
+	}
+	if !tester.HasText("重新遮盖") {
+		t.Fatalf("expected 重新遮盖 action in cardActionBar; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("重新遮盖"); err != nil {
+		t.Fatalf("click 重新遮盖 in cardActionBar: %v", err)
+	}
+	tester.Frame()
+	if app.cardMenuOpen {
+		t.Fatal("expected cardMenuOpen cleared after clicking 重新遮盖 in cardActionBar")
+	}
+	if app.revealedNotes["n1"] {
+		t.Fatal("expected n1 re-hidden after clicking 重新遮盖 in cardActionBar")
+	}
+	if !tester.HasText("已揭晓 0 / 6") {
+		t.Fatalf("expected progress back to 已揭晓 0 / 6 after re-hide; texts=%v", tester.Texts())
+	}
+
+	// 4. Reveal n1 and re-hide via mindmap card context menu.
+	app.cardMenuOpen = false
+	app.setNoteRevealed("n1", true)
+	app.notify()
+	tester.Advance(500 * time.Millisecond)
+	n1Rect, ok := tester.Find("长时程增强 (LTP)")
+	if !ok {
+		t.Fatal("expected n1 card on canvas")
+	}
+	tester.RightClickAt(ui.Point{X: n1Rect.X + n1Rect.W/2, Y: n1Rect.Y + n1Rect.H/2})
+	tester.Frame()
+	if !tester.HasText("重新遮盖") {
+		t.Fatalf("expected 重新遮盖 in mindmap context menu at %+v; texts=%v", n1Rect, tester.Texts())
+	}
+	tester.Frame()
+	if err := tester.Click("重新遮盖"); err != nil {
+		t.Fatalf("click 重新遮盖 in card context menu: %v", err)
+	}
+	tester.Frame()
+	if app.revealedNotes["n1"] {
+		t.Fatal("expected n1 re-hidden via mindmap context menu")
+	}
+
+	// 5. Outline view: reveal n1, re-hide via inline obody- pill button, and via outline context menu.
+	app.setLayoutMode(notebook.LayoutOutline)
+	tester.Frame()
+	app.setNoteRevealed("n1", true)
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("重新遮盖") {
+		t.Fatalf("expected inline 重新遮盖 pill in revealed outline card; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("重新遮盖"); err != nil {
+		t.Fatalf("click inline 重新遮盖 pill in outline: %v", err)
+	}
+	tester.Frame()
+	if app.revealedNotes["n1"] {
+		t.Fatal("expected n1 re-hidden via outline inline pill")
+	}
+	app.setNoteRevealed("n1", true)
+	app.notify()
+	tester.Advance(500 * time.Millisecond)
+	outRect, ok := tester.Find("长时程增强 (LTP)")
+	if !ok {
+		t.Fatal("expected n1 outline card")
+	}
+	tester.RightClickAt(ui.Point{X: outRect.X + outRect.W/2, Y: outRect.Y + outRect.H/2})
+	tester.Frame()
+	if !tester.HasText("查看详情") || !tester.HasText("重新遮盖") {
+		t.Fatalf("expected outline context menu with 重新遮盖; texts=%v", tester.Texts())
+	}
+	if err := tester.Click("重新遮盖"); err != nil {
+		t.Fatalf("click 重新遮盖 in outline context menu: %v", err)
+	}
+	tester.Frame()
+	if app.revealedNotes["n1"] {
+		t.Fatal("expected n1 re-hidden via outline context menu")
+	}
+
+	// 6. Study bar 全部揭晓 and 全部重新遮盖 + command palette cmd:recite-reset in canvasMode.
+	if err := tester.Click("全部揭晓"); err != nil {
+		t.Fatalf("click 全部揭晓: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("已揭晓 6 / 6") {
+		t.Fatalf("expected 已揭晓 6 / 6 after 全部揭晓 in canvasMode; texts=%v", tester.Texts())
+	}
+	if !app.revealedNotes["n1"] || len(app.revealedMasks) != 0 {
+		t.Fatalf("expected canvasMode 全部揭晓 to reveal notes only, not PDF masks: notes=%v masks=%v", app.revealedNotes, app.revealedMasks)
+	}
+	if err := tester.Click("全部重新遮盖"); err != nil {
+		t.Fatalf("click 全部重新遮盖: %v", err)
+	}
+	tester.Frame()
+	if !app.reciteMode {
+		t.Fatal("expected reciteMode to remain active after 全部重新遮盖")
+	}
+	if !tester.HasText("已揭晓 0 / 6") {
+		t.Fatalf("expected 已揭晓 0 / 6 after 全部重新遮盖; texts=%v", tester.Texts())
+	}
+	if len(app.revealedNotes) != 0 || len(app.revealedMasks) != 0 {
+		t.Fatalf("expected revealed maps cleared, got notes=%v masks=%v", app.revealedNotes, app.revealedMasks)
+	}
+
+	// Verify command palette exposes cmd:recite-reset and executes resetReciteProgress.
+	app.revealAllRecite()
+	tester.Frame()
+	foundResetCmd := false
+	for _, it := range app.commandPaletteItems(false, &commandPaletteCache{}) {
+		if it.ID == "cmd:recite-reset" && it.Title == "全部重新遮盖" && !it.Disabled {
+			foundResetCmd = true
+			break
+		}
+	}
+	if !foundResetCmd {
+		t.Fatal("expected enabled cmd:recite-reset in commandPaletteItems when reciteMode is active")
+	}
+	app.runCommandPaletteItem("cmd:recite-reset")
+	tester.Frame()
+	if !app.reciteMode || len(app.revealedNotes) != 0 || len(app.revealedMasks) != 0 {
+		t.Fatalf("expected cmd:recite-reset to clear revealed state while keeping reciteMode; recite=%v notes=%v masks=%v", app.reciteMode, app.revealedNotes, app.revealedMasks)
+	}
+
+	// 7. Mode & scope alignment for progress, revealAllRecite, and scoped resetReciteProgress.
+	// 7a. canvasMode scoped to "root" (n1, n2, n3 = 3 notes): resetting preserves out-of-scope n4 and PDF mask.
+	app.setNoteRevealed("n1", true)
+	app.setNoteRevealed("n4", true)
+	app.setMaskRevealed("n1:42:0", true)
+	app.selectScope("root")
+	tester.Frame()
+	if !tester.HasText("已揭晓 1 / 3") {
+		t.Fatalf("expected canvasMode scoped progress 已揭晓 1 / 3; texts=%v", tester.Texts())
+	}
+	app.resetReciteProgress()
+	tester.Frame()
+	if app.revealedNotes["n1"] {
+		t.Fatal("expected in-scope n1 cleared by scoped resetReciteProgress")
+	}
+	if !app.revealedNotes["n4"] {
+		t.Fatal("expected out-of-scope n4 preserved by scoped resetReciteProgress")
+	}
+	if !app.revealedMasks["n1:42:0"] {
+		t.Fatal("expected PDF mask preserved by canvasMode resetReciteProgress")
+	}
+
+	// 7b. splitMode: includes both notes and PDF masks in scope (root subtree: n1, n2, n3 + n1:42:0 = 4).
+	app.mode = splitMode
+	app.notifyAll()
+	tester.Frame()
+	if !tester.HasText("已揭晓 1 / 4") {
+		t.Fatalf("expected splitMode scoped progress 已揭晓 1 / 4 (mask revealed); texts=%v", tester.Texts())
+	}
+	app.revealAllRecite()
+	tester.Frame()
+	if !tester.HasText("已揭晓 4 / 4") {
+		t.Fatalf("expected splitMode scoped progress 已揭晓 4 / 4 after revealAllRecite; texts=%v", tester.Texts())
+	}
+	if !app.revealedNotes["n1"] || !app.revealedMasks["n1:42:0"] {
+		t.Fatalf("expected splitMode revealAllRecite to reveal both notes and masks: notes=%v masks=%v", app.revealedNotes, app.revealedMasks)
+	}
+	app.resetReciteProgress()
+	tester.Frame()
+	if app.revealedNotes["n1"] || app.revealedMasks["n1:42:0"] {
+		t.Fatalf("expected splitMode scoped reset to clear in-scope notes & masks: notes=%v masks=%v", app.revealedNotes, app.revealedMasks)
+	}
+	if !app.revealedNotes["n4"] {
+		t.Fatal("expected splitMode scoped reset to preserve out-of-scope n4")
+	}
+
+	// 7c. pdfMode: counts/reveals/resets PDF masks only (ignores scope and note reveals).
+	app.mode = pdfMode
+	app.notifyAll()
+	tester.Frame()
+	if !tester.HasText("已揭晓 0 / 1") {
+		t.Fatalf("expected pdfMode progress 已揭晓 0 / 1; texts=%v", tester.Texts())
+	}
+	app.revealAllRecite()
+	tester.Frame()
+	if !tester.HasText("已揭晓 1 / 1") {
+		t.Fatalf("expected pdfMode progress 已揭晓 1 / 1; texts=%v", tester.Texts())
+	}
+	if app.revealedNotes["n1"] || !app.revealedMasks["n1:42:0"] {
+		t.Fatalf("expected pdfMode revealAllRecite to touch masks only: notes=%v masks=%v", app.revealedNotes, app.revealedMasks)
+	}
+	app.resetReciteProgress()
+	tester.Frame()
+	if app.revealedMasks["n1:42:0"] {
+		t.Fatal("expected pdfMode resetReciteProgress to clear PDF mask")
+	}
+	if !app.revealedNotes["n4"] {
+		t.Fatal("expected pdfMode resetReciteProgress to preserve revealed notes")
+	}
+
+	// Restore canvasMode and full scope.
+	app.mode = canvasMode
+	app.selectScope("")
+	app.notifyAll()
+	tester.Frame()
+
+	// 8. Exiting reciteMode via 退出背诵 hides study bar and clears revealed maps.
+	app.revealAllRecite()
+	tester.Frame()
+	if err := tester.Click("退出背诵"); err != nil {
+		t.Fatalf("click 退出背诵: %v", err)
+	}
+	tester.Frame()
+	if app.reciteMode {
+		t.Fatal("expected reciteMode disabled after clicking 退出背诵")
+	}
+	if len(app.revealedNotes) != 0 || len(app.revealedMasks) != 0 {
+		t.Fatalf("expected revealed maps cleared on exit; notes=%v masks=%v", app.revealedNotes, app.revealedMasks)
+	}
+	if tester.HasText("全部重新遮盖") || tester.HasText("退出背诵") {
+		t.Fatalf("expected study bar hidden after exiting reciteMode; texts=%v", tester.Texts())
+	}
+
+	// 9. Narrow 360x844 viewport + >=100 maskable notes (3-digit progress) layout bounds check.
+	bigNotes := make([]notebook.Note, 0, 340)
+	bigRoots := make([]string, 0, 340)
+	for i := range 340 {
+		id := fmt.Sprintf("bn-%03d", i)
+		bigRoots = append(bigRoots, id)
+		bigNotes = append(bigNotes, notebook.Note{
+			ID:    id,
+			Title: fmt.Sprintf("卡片 %d", i),
+			Body:  fmt.Sprintf("背诵内容 %d", i),
+		})
+	}
+	bigStore := notebook.NewStore(t.TempDir())
+	_ = bigStore.SaveSettings(notebook.Settings{GraphLayout: notebook.LayoutOutline, SidebarCollapsed: true})
+	bigApp := &workspace{store: bigStore, forceTouchUI: true}
+	bigApp.setLibrary(notebook.Library{Books: []notebook.Book{{
+		ID:    "recite-340-book",
+		Title: "三位数背诵本",
+		Roots: bigRoots,
+		Notes: bigNotes,
+	}}}, "recite-340-book")
+	bigApp.settings.SidebarCollapsed = true
+	bigApp.toggleReciteMode()
+	for i := range 120 {
+		bigApp.setNoteRevealed(fmt.Sprintf("bn-%03d", i), true)
+	}
+	bigApp.notify()
+
+	const narrowW = 360
+	narrowTester := ui.NewTester(bigApp.view, narrowW, 844)
+	narrowTester.Frame()
+	if !narrowTester.HasText("120 / 340") {
+		t.Fatalf("expected compact 3-digit progress 120 / 340 on 360px viewport; texts=%v", narrowTester.Texts())
+	}
+	progRect, okProg := narrowTester.Find("120 / 340")
+	resetRect, okReset := narrowTester.Find("重遮盖")
+	revealRect, okReveal := narrowTester.Find("全揭晓")
+	exitRect, okExit := narrowTester.Find("退出")
+	if !okProg || !okReset || !okReveal || !okExit {
+		t.Fatalf("expected all study bar controls visible on 360x844: prog=%v reset=%v reveal=%v exit=%v texts=%v",
+			okProg, okReset, okReveal, okExit, narrowTester.Texts())
+	}
+	for name, r := range map[string]ui.Rect{
+		"progress": progRect,
+		"reset":    resetRect,
+		"reveal":   revealRect,
+		"exit":     exitRect,
+	} {
+		if r.W <= 0 || r.H <= 0 || r.X < 0 || r.X+r.W > narrowW {
+			t.Fatalf("360px study bar %s rect out of viewport bounds: %+v", name, r)
+		}
+	}
+	if progRect.X+progRect.W > resetRect.X || resetRect.X+resetRect.W > revealRect.X || revealRect.X+revealRect.W > exitRect.X {
+		t.Fatalf("360px study bar controls overlap horizontally: prog=%+v reset=%+v reveal=%+v exit=%+v",
+			progRect, resetRect, revealRect, exitRect)
+	}
+
+	// Verify reciteProgress cache hits when key is unchanged and refreshes when revealRev changes.
+	r1, t1 := bigApp.reciteProgress()
+	if r1 != 120 || t1 != 340 || !bigApp.reciteCache.ready {
+		t.Fatalf("expected reciteProgress 120/340 cached, got %d/%d ready=%v", r1, t1, bigApp.reciteCache.ready)
+	}
+	cachedKey := bigApp.reciteCache.key
+	r2, t2 := bigApp.reciteProgress()
+	if r2 != 120 || t2 != 340 || bigApp.reciteCache.key != cachedKey {
+		t.Fatalf("expected cache hit on unchanged key, got %d/%d", r2, t2)
+	}
+	bigApp.setNoteRevealed("bn-120", true)
+	r3, t3 := bigApp.reciteProgress()
+	if r3 != 121 || t3 != 340 || bigApp.reciteCache.key == cachedKey {
+		t.Fatalf("expected cache refresh after revealRev increment, got %d/%d", r3, t3)
+	}
+
+	for name, tt := range map[string]*ui.Tester{"desktop": tester, "narrow": narrowTester} {
+		if u := tt.Untracked(); len(u) > 0 {
+			t.Fatalf("%s untracked reads: %v", name, u)
+		}
+		if ow := tt.OwnedWrites(); len(ow) > 0 {
+			t.Fatalf("%s owned writes: %v", name, ow)
+		}
+		if se := tt.StaticEffects(); len(se) > 0 {
+			t.Fatalf("%s static effects: %v", name, se)
+		}
+	}
+}

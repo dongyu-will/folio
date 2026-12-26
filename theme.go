@@ -222,6 +222,7 @@ var (
 	miPDF      = mustMenuIcon("PDF", icWorkspacePDF)
 	miImport   = mustMenuIcon("import", icSettingImport)
 	miExport   = mustMenuIcon("export", icSettingExport)
+	miRecite   = mustMenuIcon("recite", icBook)
 )
 
 func sectionLabel(p palette, icon *ui.SVG, title string) ui.Element {
