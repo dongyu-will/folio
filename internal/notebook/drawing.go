@@ -204,7 +204,7 @@ func (s *Store) quarantineDrawingFiles(basePath string, files []string) error {
 		return nil
 	}
 	root := filepath.Join(s.dir, "drawings", ".quarantine")
-	if err := os.MkdirAll(root, 0700); err != nil {
+	if err := s.mkdirAllSynced(root); err != nil {
 		return err
 	}
 	stem := strings.TrimSuffix(filepath.Base(basePath), ".json")
@@ -213,8 +213,27 @@ func (s *Store) quarantineDrawingFiles(basePath string, files []string) error {
 	if err != nil {
 		return err
 	}
+	var srcDirs []string
 	for _, src := range files {
-		if err := os.Rename(src, filepath.Join(destDir, filepath.Base(src))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Rename(src, filepath.Join(destDir, filepath.Base(src))); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		srcDir := filepath.Clean(filepath.Dir(src))
+		if !slices.Contains(srcDirs, srcDir) {
+			srcDirs = append(srcDirs, srcDir)
+		}
+	}
+	if err := syncDirFn(destDir); err != nil {
+		return err
+	}
+	if err := syncDirFn(root); err != nil {
+		return err
+	}
+	for _, srcDir := range srcDirs {
+		if err := syncDirFn(srcDir); err != nil {
 			return err
 		}
 	}
@@ -353,7 +372,7 @@ func (s *Store) SaveDrawingChange(bookID string, before, after Drawing) error {
 		state = s.drawingJournals[path]
 	}
 	dir := journalDir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := s.mkdirAllSynced(dir); err != nil {
 		return err
 	}
 	seq := state.sequence + 1
@@ -394,7 +413,7 @@ func (s *Store) writeDrawingCheckpointWithFlag(path string, drawing Drawing, seq
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := s.mkdirAllSynced(filepath.Dir(path)); err != nil {
 		return err
 	}
 	if err := WriteFile(path, data); err != nil {

@@ -473,6 +473,12 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		return Library{}, Settings{}, cause
 	}
 
+	for _, sub := range backupDirs {
+		if err := syncDirFn(filepath.Join(stageDir, sub)); err != nil {
+			return failWithRollback(mapDiskSpaceError(err))
+		}
+	}
+
 	for _, name := range swapTargets {
 		dst := filepath.Join(s.dir, name)
 		oldDst := filepath.Join(backupOldDir, name)
@@ -513,6 +519,9 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return failWithRollback(fmt.Errorf("无法读取备份设置：%w", err))
 	}
+	if err := syncDirFn(s.dir); err != nil {
+		return failWithRollback(mapDiskSpaceError(err))
+	}
 	_ = os.Remove(s.legacyPath())
 	s.rev++
 	_ = os.RemoveAll(backupOldDir)
@@ -531,10 +540,14 @@ func extractBackupZipFile(f *zip.File, dst string, remainingTotal *int64) error 
 	}
 	limit := min(backupMaxEntryBytes, *remainingTotal)
 	n, copyErr := io.Copy(out, io.LimitReader(rc, limit+1))
+	var syncErr error
+	if copyErr == nil && n <= limit {
+		syncErr = syncFileFn(out)
+	}
 	closeErr := errors.Join(out.Close(), rc.Close())
-	if copyErr != nil || closeErr != nil {
+	if copyErr != nil || syncErr != nil || closeErr != nil {
 		_ = os.Remove(dst)
-		return mapDiskSpaceError(errors.Join(copyErr, closeErr))
+		return mapDiskSpaceError(errors.Join(copyErr, syncErr, closeErr))
 	}
 	if n > limit {
 		_ = os.Remove(dst)
