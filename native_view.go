@@ -1053,6 +1053,12 @@ func (a *workspace) updateBanner(p palette) bool {
 }
 
 func (a *workspace) emptyState(p palette) {
+	touch := a.touchUI()
+	subtitle := "导入 MarginNote 笔记包或 PDF 文档，桌面端可直接拖入"
+	if touch {
+		subtitle = "从设备选择 MarginNote 笔记包或 PDF 文档开始阅读"
+	}
+	linkH := settingButtonHeight(touch)
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Padding(24)).Children(func() {
 		ui.Column().Style(
 			s.Width(s.Fill), s.MaxWidth(600), s.Padding(34, 32), s.Radius(16), s.Align(s.Center), s.Justify(s.Center), s.Gap(14),
@@ -1064,14 +1070,27 @@ func (a *workspace) emptyState(p palette) {
 		).Children(func() {
 			brandMark(p, 48)
 			ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
-				ui.Text("开始阅读与整理").Style(s.FontSize(22), s.FontWeight(700), s.LetterSpacing(-0.4), s.TextColor(p.ink))
-				ui.Text("导入 MarginNote 笔记包或 PDF 文档，桌面端可直接拖入").
-					Style(s.FontSize(13), s.LineHeight(1.5), s.TextColor(p.quiet))
+				ui.Text("开始阅读与整理").Style(s.FontSize(22), s.FontWeight(700), s.LetterSpacing(-0.4), s.TextColor(p.ink), s.TextAlign(s.Center))
+				ui.Text(subtitle).
+					Style(s.FontSize(13), s.LineHeight(1.5), s.TextColor(p.secondary), s.TextAlign(s.Center))
+				ui.Text("支持格式：.marginpkg · .marginnotes · .pdf").
+					Style(s.FontSize(11.5), s.LineHeight(1.4), s.TextColor(p.quiet), s.TextAlign(s.Center))
 			})
 			ui.Box().Style(s.Height(4))
 			ui.Dynamic(func() {
 				a.trackUI()
 				primaryButton(p, "导入笔记或 PDF", icImport, a.busy, a.chooseImport).Style(s.Height(40), s.Padding(0, 18))
+			})
+			ui.ButtonBase().Key("empty-settings-link").Style(
+				s.MinHeight(linkH), s.Padding(6, 10), s.Radius(8), s.Gap(4),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.TextColor(p.accent),
+				s.Hover(s.Background(p.hover)),
+				s.Pressed(s.Background(p.pressed)),
+				pressPoseAttr(false),
+			).Label("已有备份或 WebDAV？前往设置恢复与同步").FocusRingColor(p.accent).OnClick(a.openPreferencesAtStorage).Children(func() {
+				ui.Text("已有备份或 WebDAV？前往设置恢复与同步").Style(s.FontSize(12.5), s.FontWeight(550), s.TextAlign(s.Center))
+				ui.Icon(icChevronRight).Style(s.Width(13), s.Height(13), s.NoShrink(true))
 			})
 		})
 	})

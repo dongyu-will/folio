@@ -119,9 +119,11 @@ type workspace struct {
 	cachedQueryReady bool
 	cachedHits       []string
 
-	readerScroll   *ui.ScrollState
-	outlineScroll  *ui.ScrollState
-	settingsScroll *ui.ScrollState
+	readerScroll           *ui.ScrollState
+	outlineScroll          *ui.ScrollState
+	settingsScroll         *ui.ScrollState
+	settingsStorageReq     int
+	settingsStorageHandled int
 
 	uiCtx                                          *ui.Context
 	rev                                            *ui.Signal[uint64]

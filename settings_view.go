@@ -60,6 +60,7 @@ func (a *workspace) openPreferences() {
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
+	a.settingsStorageHandled = a.settingsStorageReq
 	a.preferencesOpen = true
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, 0)
@@ -69,10 +70,22 @@ func (a *workspace) openPreferences() {
 	a.notify()
 }
 
+func (a *workspace) openPreferencesAtStorage() {
+	if !a.lastViewWide && a.page == libraryScreen {
+		a.page = browse
+	}
+	a.preferencesOpen = true
+	a.settingsStorageReq++
+	a.loadWebDAVDraft()
+	a.refreshStorageBytes()
+	a.notify()
+}
+
 func (a *workspace) openPreferencesAtUpdate() {
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
+	a.settingsStorageHandled = a.settingsStorageReq
 	a.preferencesOpen = true
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, math.MaxFloat32)
@@ -254,8 +267,8 @@ func settingSwitch(p palette, label string, active func() bool, change func()) {
 	mobile.Switch(on, label).FocusRingColor(p.accent)
 }
 
-func settingGroup(p palette, title string, content func()) {
-	ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Gap(7)).Children(func() {
+func settingGroup(p palette, title string, content func()) ui.Element {
+	return ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Gap(7)).Children(func() {
 		ui.Text(title).Style(style.Padding(0, 4, 0, 4), style.FontSize(11), style.FontWeight(600), style.TextColor(p.quiet))
 		ui.Column().Style(style.Width(style.Fill), style.Radius(12), style.Overflow(style.Clip), style.Background(p.canvas), style.BorderWidth(1), style.BorderColor(p.rule)).Children(content)
 	})
@@ -614,7 +627,7 @@ func (a *workspace) stylusSettings(p palette, compact bool) {
 }
 
 func (a *workspace) storageSettings(p palette, compact bool) {
-	settingGroup(p, "存储与数据", func() {
+	group := settingGroup(p, "存储与数据", func() {
 		ui.Dynamic(func() {
 			a.trackUI()
 			count := 0
@@ -638,6 +651,15 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 				})
 			})
 		})
+	})
+	ui.Watch(func() int {
+		a.trackUI()
+		return a.settingsStorageReq
+	}, func(req, _ int) {
+		if req > a.settingsStorageHandled && group.Valid() {
+			a.settingsStorageHandled = req
+			group.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start, NearestContainer: true})
+		}
 	})
 }
 
