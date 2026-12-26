@@ -69,7 +69,7 @@ type workspace struct {
 	bookID, scope, selected, query string
 	bookChoice                     string
 	activeTrail                    []string
-	page, prevPage                 screen
+	page                           screen
 	editMode                       editorMode
 	draftTitle, draftBody          string
 	origTitle, origBody            string
@@ -218,7 +218,6 @@ type workspace struct {
 	toastGen         uint64
 
 	camAnim          cameraSpring
-	pageDir          int8
 	previewDir       int8
 	outlineFocusID   string
 	outlineFocusRev  uint64
@@ -230,8 +229,6 @@ type workspace struct {
 	discardShakeRun  uint64
 	pdfPageShakeRun  uint64
 	maskFades        fadeTracker
-	shapeSnapAt      time.Time
-	shapeSnapKey     string
 
 	pdfPageSaveMu    sync.Mutex
 	pdfPageSaveTimer *time.Timer
@@ -1034,9 +1031,6 @@ func (a *workspace) openNoteWithTrail(id string, trail []string) {
 	if a.scope != "" && !slices.Contains(useTrail, a.scope) {
 		a.scope = ""
 	}
-	if a.page != detail {
-		a.prevPage = a.page
-	}
 	a.setNoteWithTrail(id, useTrail)
 	a.focusSelected = true
 	a.page = detail
@@ -1149,9 +1143,6 @@ func (a *workspace) openChildNote(id string) {
 		if !slices.Contains(check, a.scope) {
 			a.scope = ""
 		}
-	}
-	if a.page != detail {
-		a.prevPage = a.page
 	}
 	a.setNoteWithTrail(id, nextTrail)
 	a.focusSelected = true

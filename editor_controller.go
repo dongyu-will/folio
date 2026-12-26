@@ -71,9 +71,6 @@ func (a *workspace) noteDepth(id string) int {
 func (a *workspace) startEditNote() {
 	n := a.tree.notes[a.selected]
 	a.cardMenuOpen = false
-	if a.page != detail {
-		a.prevPage = a.page
-	}
 	a.editMode, a.page = editNote, detail
 	body := n.Body
 	if body == "" && n.Clip == "" {
@@ -101,9 +98,6 @@ func (a *workspace) startEditNote() {
 
 func (a *workspace) startAddChild() {
 	a.cardMenuOpen = false
-	if a.page != detail {
-		a.prevPage = a.page
-	}
 	a.editMode, a.page = editNewChild, detail
 	a.draftTitle, a.draftBody = "", ""
 	a.origTitle, a.origBody = "", ""

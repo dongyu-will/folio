@@ -110,8 +110,6 @@ var dockIcons = [2][7]*ui.SVG{
 
 func (a *workspace) loadDrawing(bookID string) {
 	a.drawing = drawingState{}
-	a.shapeSnapAt = time.Time{}
-	a.shapeSnapKey = ""
 	if a.store == nil || bookID == "" {
 		return
 	}
@@ -245,7 +243,6 @@ func (a *workspace) stepDrawing(undo bool) {
 	d.data = next
 	d.lasso, d.selected = nil, nil
 	d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
-	a.shapeSnapAt = time.Time{}
 	if key := diffDrawingPageKey(prevData.Pages, next.Pages); key != "" {
 		if colon := strings.LastIndex(key, ":"); colon > 0 {
 			docID := key[:colon]
@@ -362,7 +359,6 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 			a.cancelShapeCheck()
 			*gesture = inkGesture{}
 			d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
-			a.shapeSnapAt = time.Time{}
 			return true
 		}
 		points := gesture.stroke.Points
@@ -375,7 +371,6 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 			if dist >= 1.8 {
 				gesture.lastMove, gesture.regularized, gesture.shapeTried = now, nil, false
 				d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
-				a.shapeSnapAt = time.Time{}
 				if !d.shapeOff && gesture.tool == penTool && len(gesture.stroke.Points) >= 4 {
 					a.scheduleShapeCheck(470 * time.Millisecond)
 				} else {
@@ -388,7 +383,6 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 		if distance(point, last)*scale > 4 {
 			gesture.regularized = nil
 			d.shapeSnapAt, d.shapeSnapPoints = time.Time{}, nil
-			a.shapeSnapAt = time.Time{}
 		}
 		if distance(point, last)*scale > 1 {
 			point.Pressure = last.Pressure
@@ -448,8 +442,6 @@ func (a *workspace) checkShape() {
 		g.regularized[i].Y /= g.scale
 	}
 	if len(g.regularized) > 1 && !instant && !reduceMotion {
-		a.shapeSnapAt = now
-		a.shapeSnapKey = g.key
 		d.shapeSnapAt = now
 		d.shapeSnapKey = g.key
 		d.shapeSnapPoints = slices.Clone(g.regularized)
