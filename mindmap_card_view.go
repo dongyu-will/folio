@@ -102,6 +102,7 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 				style.Pressed(style.Background(p.pressed)),
 				pressPoseAttr(false),
 			).Label("重新遮盖").Tooltip("重新遮盖此卡片").FocusRingColor(p.accent).OnClick(func() {
+				a.cardMenuOpen = false
 				a.setNoteRevealed(node.id, false)
 				hapticLight()
 				a.notify()

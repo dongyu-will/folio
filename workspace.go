@@ -87,6 +87,7 @@ type workspace struct {
 	revealRev                      uint64
 	revealedMasks                  map[string]bool
 	revealedNotes                  map[string]bool
+	reciteCache                    reciteProgressCache
 	media                          mediaViewState
 	mediaDims                      map[string]image.Point
 	mediaDimsRev                   uint64
@@ -919,6 +920,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		}
 		a.clearFilters()
 		a.reciteMode, a.revealedMasks, a.revealedNotes = false, nil, nil
+		a.revealRev++
 		a.scope, a.query, a.scale = "", "", 0
 		a.page = browse
 		a.setNote(a.firstNote())
@@ -1035,53 +1037,115 @@ func (a *workspace) reciteScopeNotes() []notebook.Note {
 	return out
 }
 
+type reciteProgressKey struct {
+	treeID    uint64
+	scope     string
+	mode      workspaceMode
+	revealRev uint64
+}
+
+type reciteProgressCache struct {
+	ready    bool
+	key      reciteProgressKey
+	revealed int
+	total    int
+}
+
 func (a *workspace) reciteProgress() (revealed, total int) {
+	key := reciteProgressKey{
+		treeID:    a.tree.id,
+		scope:     a.scope,
+		mode:      a.mode,
+		revealRev: a.revealRev,
+	}
+	if a.reciteCache.ready && a.reciteCache.key == key {
+		return a.reciteCache.revealed, a.reciteCache.total
+	}
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
 	for _, n := range a.reciteScopeNotes() {
-		if isNoteMaskable(n) {
+		if includeNotes && isNoteMaskable(n) {
 			total++
 			if a.revealedNotes[n.ID] {
 				revealed++
 			}
 		}
-		for mi, mr := range n.MaskRects {
-			if mr.Page <= 0 {
-				continue
-			}
-			total++
-			key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
-			if a.revealedMasks[key] {
-				revealed++
+		if includeMasks {
+			for mi, mr := range n.MaskRects {
+				if mr.Page <= 0 {
+					continue
+				}
+				total++
+				if len(a.revealedMasks) > 0 && a.revealedMasks[fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)] {
+					revealed++
+				}
 			}
 		}
+	}
+	a.reciteCache = reciteProgressCache{
+		ready:    true,
+		key:      key,
+		revealed: revealed,
+		total:    total,
 	}
 	return revealed, total
 }
 
 func (a *workspace) resetReciteProgress() {
-	a.revealedNotes = nil
-	a.revealedMasks = nil
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
+	scoped := a.scope != "" && a.mode != pdfMode
+	if scoped {
+		_, scoped = a.tree.notes[a.scope]
+	}
+	if !scoped {
+		if includeNotes {
+			a.revealedNotes = nil
+		}
+		if includeMasks {
+			a.revealedMasks = nil
+		}
+	} else {
+		for _, n := range a.reciteScopeNotes() {
+			if includeNotes && len(a.revealedNotes) > 0 {
+				delete(a.revealedNotes, n.ID)
+			}
+			if includeMasks && len(a.revealedMasks) > 0 {
+				for mi, mr := range n.MaskRects {
+					if mr.Page <= 0 {
+						continue
+					}
+					delete(a.revealedMasks, fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi))
+				}
+			}
+		}
+	}
 	a.revealRev++
 	hapticSelection()
 	a.notifyAll()
 }
 
 func (a *workspace) revealAllRecite() {
-	if a.revealedNotes == nil {
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
+	if includeNotes && a.revealedNotes == nil {
 		a.revealedNotes = make(map[string]bool)
 	}
-	if a.revealedMasks == nil {
+	if includeMasks && a.revealedMasks == nil {
 		a.revealedMasks = make(map[string]bool)
 	}
 	for _, n := range a.reciteScopeNotes() {
-		if isNoteMaskable(n) {
+		if includeNotes && isNoteMaskable(n) {
 			a.revealedNotes[n.ID] = true
 		}
-		for mi, mr := range n.MaskRects {
-			if mr.Page <= 0 {
-				continue
+		if includeMasks {
+			for mi, mr := range n.MaskRects {
+				if mr.Page <= 0 {
+					continue
+				}
+				key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
+				a.revealedMasks[key] = true
 			}
-			key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
-			a.revealedMasks[key] = true
 		}
 	}
 	a.revealRev++
