@@ -1239,7 +1239,7 @@ func makeTestPDFWorkspace(t *testing.T, pageCount int, withTOC, multiDoc bool) (
 }
 
 func TestPDFToolbarOverflowAndNoClippingAcrossWidths(t *testing.T) {
-	widths := []float32{195, 240, 310, 350, 359, 360, 380, 390, 640}
+	widths := []float32{195, 240, 310, 350, 359, 360, 380, 390, 640, 720}
 	cases := []struct {
 		name      string
 		touch     bool
@@ -1253,6 +1253,7 @@ func TestPDFToolbarOverflowAndNoClippingAcrossWidths(t *testing.T) {
 		{name: "desktop-light-multidoc", touch: false, dark: false, pageCount: 148, withTOC: true, multiDoc: true},
 		{name: "touch-light-long", touch: true, dark: false, pageCount: 1200, withTOC: false, multiDoc: false},
 		{name: "touch-dark-toc", touch: true, dark: true, pageCount: 148, withTOC: true, multiDoc: false},
+		{name: "touch-dark-long-toc-multidoc", touch: true, dark: true, pageCount: 1200, withTOC: true, multiDoc: true},
 	}
 
 	for _, tc := range cases {
@@ -1297,10 +1298,16 @@ func TestPDFToolbarOverflowAndNoClippingAcrossWidths(t *testing.T) {
 						t.Fatalf("w=%.0f: control %q escaped single row [%.0f, %.0f]: rect=%+v", w, label, navRect.Y, navRect.Y+navRect.H, rect)
 					}
 				}
-				for _, label := range []string{"上一页", "下一页", "页码", "缩略图", "搜全文", "原色", "反色", "缩小 PDF", "放大 PDF", "适应视图 PDF", "更多 PDF 操作"} {
+				for _, label := range []string{"目录", "切换 PDF", "上一页", "下一页", "页码", "缩略图", "搜全文", "原色", "反色", "缩小 PDF", "放大 PDF", "适应视图 PDF", "更多 PDF 操作"} {
 					if r, found := tester.Find(label); found {
 						checkInside(label, r)
 					}
+				}
+				if pageRect, found := tester.Find("页码"); !found || pageRect.W < 38 {
+					t.Fatalf("w=%.0f: page input missing or shrunk below readable width: found=%v rect=%+v", w, found, pageRect)
+				}
+				if docRect, found := tester.Find("切换 PDF"); found && docRect.W < 56 {
+					t.Fatalf("w=%.0f: document selector shrunk below readable width: rect=%+v", w, docRect)
 				}
 
 				layout := calcPDFNavLayout(w, tc.touch, tc.withTOC, tc.multiDoc, tc.dark, tc.pageCount)
@@ -1317,8 +1324,8 @@ func TestPDFToolbarOverflowAndNoClippingAcrossWidths(t *testing.T) {
 						t.Fatalf("w=%.0f: overflow button must be visible below %.0fpx", w, pdfThumbRailMinW)
 					}
 				}
-				// On wide desktop (640px), all controls fit inline so overflow must be hidden.
-				if w >= 640 && hasOverflow {
+				// On wide desktop (640px) and wide touch (720px), all controls fit inline so overflow must be hidden.
+				if ((!tc.touch && w >= 640) || w >= 720) && hasOverflow {
 					t.Fatalf("w=%.0f: expected overflow hidden when all controls fit inline", w)
 				}
 
@@ -1588,34 +1595,337 @@ func TestPDFNarrowThumbnailOverlayAndBreakpoint(t *testing.T) {
 		t.Fatal("expected pdf-thumb-overlay gone after document switch")
 	}
 
-	// Verify stale thumbnail request for old doc does not pollute current doc's thumbs cache.
-	delete(app.pdf.thumbs, pageRef{"doc1", 4})
-	done := make(chan struct{})
-	app.renderPDFFn = func(_ context.Context, _ string, _ int, _ int, _ bool) (renderedPDFPage, error) {
-		<-done
-		img := image.NewRGBA(image.Rect(0, 0, 40, 50))
-		return renderedPDFPage{light: ui.NewBitmap(img), count: 12, side: 160}, nil
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
 	}
-	// Simulate doc1 file existing so loadPDFPage launches a goroutine, then switch before completion.
-	doc1Path := filepath.Join(t.TempDir(), "doc1.pdf")
-	if err := os.WriteFile(doc1Path, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
-		t.Fatalf("write temp pdf: %v", err)
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
 	}
-	res, err := app.store.Import(doc1Path)
-	if err == nil && len(res.Library.Books) > 0 && len(res.Library.Books[0].Documents) > 0 {
-		realDocID := res.Library.Books[0].Documents[0].ID
-		app.pdf.document = realDocID
-		_ = app.loadPDFPage(pageRef{realDocID, 4}, pdfThumbnail, false, 160)
-		app.setPDFDocument("doc2")
-		close(done)
-		tester.Frame()
-		if _, leaked := app.pdf.thumbs[pageRef{realDocID, 4}]; leaked {
-			t.Fatal("stale thumbnail completion leaked into thumbs cache after document switch")
-		}
-	} else {
-		close(done)
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestPDFNarrowFullViewToolbarAndSearchControls(t *testing.T) {
+	type narrowCase struct {
+		name     string
+		touch    bool
+		dark     bool
+		winW     float32
+		winH     float32
+		splitR   float32
+		wantMinW float32
+		wantMaxW float32
+	}
+	cases := []narrowCase{
+		{name: "touch-light-195px-720x600", touch: true, dark: false, winW: 720, winH: 600, splitR: 0.2, wantMinW: 194, wantMaxW: 196},
+		{name: "touch-dark-195px-800x600", touch: true, dark: true, winW: 800, winH: 600, splitR: 0.2, wantMinW: 194, wantMaxW: 196},
+		{name: "desktop-light-195px-800x600", touch: false, dark: false, winW: 800, winH: 600, splitR: 0.2, wantMinW: 194, wantMaxW: 196},
+		{name: "desktop-dark-195px-720x600", touch: false, dark: true, winW: 720, winH: 600, splitR: 0.2, wantMinW: 194, wantMaxW: 196},
+		{name: "touch-light-240px-800x600", touch: true, dark: false, winW: 800, winH: 600, splitR: 240.0 / (800 - 18 - 16), wantMinW: 238, wantMaxW: 242},
+		{name: "touch-dark-240px-800x600", touch: true, dark: true, winW: 800, winH: 600, splitR: 240.0 / (800 - 18 - 16), wantMinW: 238, wantMaxW: 242},
+		{name: "desktop-light-240px-800x600", touch: false, dark: false, winW: 800, winH: 600, splitR: 240.0 / (800 - 18 - 7), wantMinW: 238, wantMaxW: 242},
+		{name: "desktop-dark-240px-800x600", touch: false, dark: true, winW: 800, winH: 600, splitR: 240.0 / (800 - 18 - 7), wantMinW: 238, wantMaxW: 242},
 	}
 
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app, docID := makeTestPDFWorkspace(t, 1200, true, true)
+			app.forceTouchUI = tc.touch
+			app.settings.SidebarCollapsed = true
+			app.splitRatio = tc.splitR
+			if tc.dark {
+				app.settings.Appearance = "dark"
+			} else {
+				app.settings.Appearance = "light"
+			}
+			app.mode = splitMode
+
+			tester := ui.NewTester(app.view, tc.winW, tc.winH)
+			tester.Frame()
+
+			navRect, ok := tester.Find("PDF 导航栏")
+			if !ok {
+				t.Fatal("pdf-nav-bar not found in full app.view")
+			}
+			if navRect.W < tc.wantMinW || navRect.W > tc.wantMaxW {
+				t.Fatalf("PDF pane width = %.1f, want within [%.1f, %.1f]", navRect.W, tc.wantMinW, tc.wantMaxW)
+			}
+			wantNavH := float32(38)
+			if tc.touch {
+				wantNavH = 46
+			}
+			if navRect.H != wantNavH {
+				t.Fatalf("nav bar height = %.1f, want %.1f (single row)", navRect.H, wantNavH)
+			}
+
+			paneLeft := navRect.X
+			paneRight := navRect.X + navRect.W
+			checkInPane := func(label string, r ui.Rect) {
+				t.Helper()
+				if r.X < paneLeft-0.5 || r.X+r.W > paneRight+0.5 {
+					t.Fatalf("control %q overflows PDF pane [%.1f, %.1f]: rect=%+v", label, paneLeft, paneRight, r)
+				}
+			}
+
+			// Page input must stay readable (never shrunk to ~10px).
+			pageRect, ok := tester.Find("页码")
+			if !ok {
+				t.Fatal("page input 页码 not found")
+			}
+			checkInPane("页码", pageRect)
+			if pageRect.W < 38 {
+				t.Fatalf("page input shrunk to %.1fpx, want >= 38px", pageRect.W)
+			}
+			if docRect, found := tester.Find("切换 PDF"); found {
+				checkInPane("切换 PDF", docRect)
+				if docRect.W < 56 {
+					t.Fatalf("document selector shrunk to %.1fpx, want >= 56px", docRect.W)
+				}
+			}
+			for _, label := range []string{"目录", "上一页", "下一页", "搜全文", "更多 PDF 操作"} {
+				if r, found := tester.Find(label); found {
+					checkInPane(label, r)
+				}
+			}
+
+			// TOC must be reachable (inline or via overflow menu) and open the TOC popover.
+			if _, hasInlineTOC := tester.Find("目录"); hasInlineTOC {
+				if err := tester.Click("目录"); err != nil {
+					t.Fatalf("click inline 目录: %v", err)
+				}
+			} else {
+				if err := tester.Click("更多 PDF 操作"); err != nil {
+					t.Fatalf("open overflow for 目录: %v", err)
+				}
+				if err := tester.Click("目录"); err != nil {
+					t.Fatalf("click overflow 目录: %v", err)
+				}
+			}
+			if !app.pdfTOCOpen || !tester.HasText("文档目录") {
+				t.Fatalf("expected TOC popover open, pdfTOCOpen=%v", app.pdfTOCOpen)
+			}
+			app.setPDFTOC(false)
+			tester.Frame()
+
+			// Document switcher must be reachable (inline or via overflow menu) and switch documents.
+			if _, hasInlineDoc := tester.Find("切换 PDF"); hasInlineDoc {
+				if err := tester.Click("切换 PDF"); err != nil {
+					t.Fatalf("click inline 切换 PDF: %v", err)
+				}
+				if err := tester.Click("Second Document"); err != nil {
+					t.Fatalf("select Second Document from inline menu: %v", err)
+				}
+			} else {
+				if err := tester.Click("更多 PDF 操作"); err != nil {
+					t.Fatalf("open overflow for doc switch: %v", err)
+				}
+				if err := tester.Click("Second Document"); err != nil {
+					t.Fatalf("select Second Document from overflow menu: %v", err)
+				}
+			}
+			if app.pdf.document != "doc2" {
+				t.Fatalf("expected active document doc2, got %q", app.pdf.document)
+			}
+			// Switch back to doc1 for search verification.
+			app.setPDFDocument(docID)
+			tester.Frame()
+
+			// Open search (inline or via overflow menu).
+			if _, hasInlineSearch := tester.Find("搜全文"); hasInlineSearch {
+				if err := tester.Click("搜全文"); err != nil {
+					t.Fatalf("click inline 搜全文: %v", err)
+				}
+			} else {
+				if err := tester.Click("更多 PDF 操作"); err != nil {
+					t.Fatalf("open overflow for 搜全文: %v", err)
+				}
+				if err := tester.Click("搜全文"); err != nil {
+					t.Fatalf("click overflow 搜全文: %v", err)
+				}
+			}
+			if !app.pdf.searchOpen {
+				t.Fatal("expected search panel open")
+			}
+
+			// Populate two search results and verify every control fits inside the pane and responds to real clicks.
+			app.applyPDFSearchResult(app.pdf.searchSeq, docID, []pdfSearchHit{
+				{Page: 0, Snippet: "first match snippet on page 1"},
+				{Page: 11, Snippet: "second match snippet on page 12"},
+			}, false, nil)
+			tester.Frame()
+
+			for _, label := range []string{"搜索 PDF 全文", "上一处", "下一处", "关闭全文搜索"} {
+				r, found := tester.Find(label)
+				if !found {
+					t.Fatalf("search control %q not found after results appeared", label)
+				}
+				checkInPane(label, r)
+			}
+
+			if err := tester.Click("下一处"); err != nil {
+				t.Fatalf("click 下一处: %v", err)
+			}
+			if app.pdf.searchIndex != 1 || app.pdf.page != 11 {
+				t.Fatalf("after 下一处: index=%d page=%d, want index=1 page=11", app.pdf.searchIndex, app.pdf.page)
+			}
+			if err := tester.Click("上一处"); err != nil {
+				t.Fatalf("click 上一处: %v", err)
+			}
+			if app.pdf.searchIndex != 0 || app.pdf.page != 0 {
+				t.Fatalf("after 上一处: index=%d page=%d, want index=0 page=0", app.pdf.searchIndex, app.pdf.page)
+			}
+			if err := tester.Click("关闭全文搜索"); err != nil {
+				t.Fatalf("click 关闭全文搜索: %v", err)
+			}
+			if app.pdf.searchOpen {
+				t.Fatal("expected search panel closed after clicking 关闭全文搜索")
+			}
+
+			if u := tester.Untracked(); len(u) > 0 {
+				t.Fatalf("unexpected untracked reads: %v", u)
+			}
+			if ow := tester.OwnedWrites(); len(ow) > 0 {
+				t.Fatalf("unexpected owned writes: %v", ow)
+			}
+			if se := tester.StaticEffects(); len(se) > 0 {
+				t.Fatalf("unexpected static effects: %v", se)
+			}
+		})
+	}
+}
+
+func TestPDFDocumentSwitchStaleThumbnailReschedulesNewDoc(t *testing.T) {
+	dataDir := t.TempDir()
+	store := notebook.NewStore(dataDir)
+	docA := strings.Repeat("a", 64)
+	docB := strings.Repeat("b", 64)
+	if err := os.MkdirAll(filepath.Join(dataDir, "documents"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{docA, docB} {
+		if err := os.WriteFile(filepath.Join(dataDir, "documents", id+".pdf"), []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:    "b-switch-thumbs",
+		Title: "切换文档缩略图调度",
+		Documents: []notebook.Document{
+			{ID: docA, Title: "Doc A.pdf", LastPage: 1},
+			{ID: docB, Title: "Doc B.pdf", LastPage: 1},
+		},
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "笔记"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.mode = pdfMode
+
+	pageImg := image.NewRGBA(image.Rect(0, 0, 120, 160))
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.counts = map[string]int{docA: 10, docB: 10}
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docA, 0}: {light: bmp, night: bmp, count: 10, side: 600, aspect: 1.333},
+		{docB, 0}: {light: bmp, night: bmp, count: 10, side: 600, aspect: 1.333},
+		{docB, 1}: {light: bmp, night: bmp, count: 10, side: 600, aspect: 1.333},
+	}
+
+	posted := make(chan func(), 32)
+	app.postUI = func(fn func()) { posted <- fn }
+
+	startedA := make(chan int, 8)
+	startedB := make(chan int, 8)
+	releaseA := make(chan struct{})
+	releaseB := make(chan struct{})
+	docAPath := store.DocumentPath(docA)
+	docBPath := store.DocumentPath(docB)
+
+	app.renderPDFFn = func(_ context.Context, path string, page, side int, _ bool) (renderedPDFPage, error) {
+		switch path {
+		case docAPath:
+			startedA <- page
+			<-releaseA
+		case docBPath:
+			startedB <- page
+			<-releaseB
+		}
+		return renderedPDFPage{
+			light:  ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 40, 50))),
+			count:  10,
+			side:   side,
+			aspect: 1.25,
+		}, nil
+	}
+
+	// Fill both ordinary background slots with delayed document A thumbnail requests.
+	slots := max(1, pdfBackgroundPoolSize-1)
+	for i := 0; i < slots; i++ {
+		if err := app.loadPDFPage(pageRef{docA, i + 2}, pdfThumbnail, false, 160); err != nil {
+			t.Fatalf("loadPDFPage docA page %d: %v", i+2, err)
+		}
+	}
+	if len(app.pdf.background) != slots {
+		t.Fatalf("expected %d background slots occupied by docA, got %d", slots, len(app.pdf.background))
+	}
+	for i := 0; i < slots; i++ {
+		select {
+		case <-startedA:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for docA thumbnail worker %d to start", i)
+		}
+	}
+
+	tester := ui.NewTester(func() {
+		app.ensureReactive()
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			app.pdfPane(light, func() float32 { return 420 }, func() float32 { return 700 })
+		})
+	}, 420, 700)
+	tester.Frame()
+
+	// Switch to document B (whose first two pages are cached) and open thumbnails while A still occupies both slots.
+	app.setPDFDocument(docB)
+	app.setPDFThumbsOpen(true)
+	tester.Frame()
+
+	select {
+	case p := <-startedB:
+		t.Fatalf("expected docB thumbnails to wait while docA holds all ordinary slots, but page %d started early", p)
+	default:
+	}
+
+	// Complete document A's delayed thumbnails and drain both postUI completions without any further user interaction.
+	close(releaseA)
+	for i := 0; i < slots; i++ {
+		select {
+		case fn := <-posted:
+			fn()
+			tester.Frame()
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for docA completion callback %d", i)
+		}
+	}
+
+	// Stale docA thumbnails must not pollute the thumbs cache.
+	for i := 0; i < slots; i++ {
+		if _, leaked := app.pdf.thumbs[pageRef{docA, i + 2}]; leaked {
+			t.Fatalf("stale docA thumbnail page %d leaked into thumbs cache", i+2)
+		}
+	}
+
+	// Document B must automatically resume rendering uncached thumbnails (page >= 2).
+	select {
+	case page := <-startedB:
+		if page < 2 {
+			t.Fatalf("expected uncached docB thumbnail page >= 2 to start, got %d", page)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("document B thumbnail rendering remained stranded after docA background slots freed")
+	}
+
+	close(releaseB)
 	if u := tester.Untracked(); len(u) > 0 {
 		t.Fatalf("unexpected untracked reads: %v", u)
 	}

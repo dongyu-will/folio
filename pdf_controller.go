@@ -307,6 +307,7 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 				}
 			}
 			if request == pdfThumbnail && ref.document != p.document {
+				a.notifyPDF()
 				return
 			}
 			cache, recent, limit := &p.cache, &p.recent, 3
