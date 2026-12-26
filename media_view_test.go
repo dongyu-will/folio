@@ -732,8 +732,34 @@ func TestAsyncPendingBrokenRetryAndStaleDiscardInOutlineAndReader(t *testing.T) 
 	gateFresh := make(chan struct{})
 	setGate(gateFresh)
 	app.retryMedia(missingRef) // bumps refGen=2
-	close(gateStale)           // stale probe finishes first
-	drainUIQueue(t, uiCh, func() bool { return probeCount.Load() >= probesAfterSettle+1 })
+	for {
+		select {
+		case fn := <-uiCh:
+			fn()
+		default:
+			goto drainedBeforeStale
+		}
+	}
+drainedBeforeStale:
+	close(gateStale) // stale probe finishes first
+	flushed := 0
+	deadline := time.After(5 * time.Second)
+	for {
+		p := &app.media.dimsProber
+		p.mu.Lock()
+		pending := len(p.results) > 0 || p.flushScheduled
+		p.mu.Unlock()
+		if probeCount.Load() >= probesAfterSettle+1 && flushed > 0 && !pending {
+			break
+		}
+		select {
+		case fn := <-uiCh:
+			fn()
+			flushed++
+		case <-deadline:
+			t.Fatal("timed out draining stale probe UI callback")
+		}
+	}
 	if _, ok := app.mediaDims[missingRef]; ok {
 		t.Fatal("expected stale pre-retry probe result to be discarded")
 	}

@@ -406,8 +406,21 @@ func (a *workspace) runMediaDimsWorker() {
 		if len(p.queue) == 0 {
 			p.queue = nil
 		}
+		flushPending := len(p.queue) == 0 && len(p.results) > 0 && !p.flushScheduled
+		if flushPending {
+			p.flushScheduled = true
+		}
 		p.busy++
 		p.mu.Unlock()
+
+		if flushPending {
+			if !a.postMediaUI(a.flushMediaDimsBatch) {
+				p.mu.Lock()
+				p.flushScheduled = false
+				p.results = nil
+				p.mu.Unlock()
+			}
+		}
 
 		probe := job.probeFn
 		if probe == nil {
