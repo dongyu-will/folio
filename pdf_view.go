@@ -406,7 +406,6 @@ func (a *workspace) layoutSwitcher(p palette, btnSize float32) {
 	}
 	b.PopoverMenuButton(func(m *ui.Menu) {
 		for _, opt := range options {
-			opt := opt
 			m.Item(opt.title).ID("layout-" + opt.value).Radio(opt.value == mode).OnClick(func() {
 				a.setLayoutMode(opt.value)
 			})
@@ -809,7 +808,6 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 					ui.ScrollView().Key("pdf-toc-scroll").Style(s.Width(s.Fill), s.Shrink(1), s.Padding(6), s.Gap(2)).Children(func() {
 						curPage := k.page + 1
 						for idx, entry := range activeDoc.TOC {
-							entry := entry
 							indent := float32(min(max(0, entry.Level), 4)) * 14
 							active := entry.Page > 0 && entry.Page == curPage
 							fg, weight := p.secondary, 500
@@ -857,7 +855,6 @@ func (a *workspace) pdfNavigation(p palette, navH float32, widthFn func() float3
 				})
 				b.PopoverMenuButton(func(m *ui.Menu) {
 					for _, doc := range docs {
-						doc := doc
 						m.Item(doc.Title).ID(doc.ID).Radio(doc.ID == a.pdf.document).OnClick(func() {
 							a.setPDFDocument(doc.ID)
 						})

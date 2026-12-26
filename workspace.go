@@ -410,13 +410,13 @@ func (a *workspace) searchResultSubtitleWords(id string, words []string) string 
 			if w == "" {
 				continue
 			}
-			idx := strings.Index(low, w)
-			if idx < 0 {
+			before, _, ok := strings.Cut(low, w)
+			if !ok {
 				continue
 			}
 			runes := []rune(line)
 			if len(runes) > 42 {
-				runeIdx := min(len([]rune(low[:idx])), len(runes))
+				runeIdx := min(len([]rune(before)), len(runes))
 				start := max(0, runeIdx-10)
 				end := min(len(runes), start+40)
 				snippet := string(runes[start:end])

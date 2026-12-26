@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -89,9 +90,7 @@ func runBounded[T any](ctx context.Context, limit int, items []T, fn func(contex
 		})
 	}
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				i := int(nextIdx.Add(1) - 1)
 				if i >= len(items) || runCtx.Err() != nil {
@@ -102,7 +101,7 @@ func runBounded[T any](ctx context.Context, limit int, items []T, fn func(contex
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -207,9 +206,7 @@ func (s *Store) readWebDAVDrawingBaseline(serverKey string) map[string]string {
 	}
 	src := st.Servers[serverKey]
 	out := make(map[string]string, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
+	maps.Copy(out, src)
 	return out
 }
 
@@ -226,9 +223,7 @@ func (s *Store) writeWebDAVDrawingBaseline(serverKey string, hashes map[string]s
 		st.Servers = make(map[string]map[string]string)
 	}
 	copied := make(map[string]string, len(hashes))
-	for k, v := range hashes {
-		copied[k] = v
-	}
+	maps.Copy(copied, hashes)
 	st.Version = 1
 	st.Servers[serverKey] = copied
 	encoded, err := json.MarshalIndent(st, "", "  ")

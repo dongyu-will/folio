@@ -77,5 +77,5 @@ Before building a custom widget or helper, check MyGo `ui` primitives (`ui.List`
 - **macOS Native Helpers**: Before first `dev` or after editing `scripts/render-*.swift`, run `sh scripts/build-ink.sh` (`go tool mygo build` runs `mygo.json`'s `buildCommand` automatically).
 - **Figra WASM Rebuild (Optional)**: When updating `internal/mathfmt/figra_abi.wasm` from a sibling `figra` checkout (or `FIGRA_DIR=/path/to/figra`), run `sh scripts/build-figra.sh`.
 - **Local Dev & Builds**: `go tool mygo dev` (macOS hot reload), `go tool mygo dev -platform android`, `go tool mygo build` (macOS `.app`/`.dmg`), `go tool mygo build -platform android/arm64` (Android arm64 APK); use `MGNOTE_DATA_DIR` to isolate local data during testing.
-- **Formatting & Static Gate**: Run `gofmt -w .` after Go edits, then run `make check` (`gofmt -l .`, `go vet ./...`, `go tool mygo vet`, `go test -count=1 ./...`) before handoff.
+- **Formatting & Static Gate**: Run `gofmt -w .` after Go edits, then run `make check` (`gofmt -l .`, `go vet ./...`, `go fix -diff ./...`, `go tool mygo vet`, `go test -count=1 ./...`) before handoff.
 - **Hot-Path Perf Gate**: After mindmap, outline, modal, or motion changes, run `go test -bench=. -benchmem -run=^$ .` (`motion_bench_test.go`) to verify pan, selection, modal, and idle allocations.

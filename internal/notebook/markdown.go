@@ -78,8 +78,8 @@ func (book Book) markdown(imageLink func(string) string) []byte {
 			}
 			fmt.Fprintln(&text)
 		}
-		for i := len(note.Children) - 1; i >= 0; i-- {
-			stack = append(stack, note.Children[i])
+		for _, v := range slices.Backward(note.Children) {
+			stack = append(stack, v)
 		}
 	}
 	return []byte(text.String())

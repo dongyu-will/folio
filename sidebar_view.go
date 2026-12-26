@@ -68,7 +68,6 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 					ui.Dynamic(func() {
 						a.trackUI()
 						for _, book := range a.books {
-							book := book
 							b.Item(book.ID).Style(
 								s.MinHeight(38), s.Width(s.Fill), s.Padding(0, 10), s.Gap(8), s.Align(s.Center), s.Radius(7),
 								s.TextColor(p.ink),
@@ -660,7 +659,6 @@ func (a *workspace) filterButton(p palette) {
 								a.notify()
 							})
 							for _, ci := range usedColors {
-								ci := ci
 								ct := mnCardLight[ci]
 								if p.dark {
 									ct = mnCardDark[ci]
@@ -685,7 +683,6 @@ func (a *workspace) filterButton(p palette) {
 						ui.Text("标签").Style(s.FontSize(11), s.FontWeight(600), s.TextColor(p.quiet))
 						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 							for _, tag := range usedTags {
-								tag := tag
 								selectablePill(p, "ftag-"+tag, "#"+tag, "#"+tag, 24, 8, 11, a.filterTag == tag, p.accent, p.secondary, p.shell, p.rule, func() {
 									a.applyTagFilter(tag)
 								})

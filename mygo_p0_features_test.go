@@ -309,7 +309,7 @@ func TestASCIIInputsDisableInputMethod(t *testing.T) {
 	settleFrames(tester, 400*time.Millisecond)
 
 	// Scroll settings modal to reveal WebDAV inputs.
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		if _, ok := tester.Find("WebDAV 服务器地址"); ok {
 			break
 		}

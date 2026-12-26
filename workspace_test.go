@@ -116,16 +116,14 @@ func TestImportQueueThreadSafety(t *testing.T) {
 	app := &workspace{}
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 50 {
 				app.enqueueImport("/tmp/a.marginpkg")
 				app.notifyDownloadsReady()
 				_, _ = app.popImportPath()
 				_ = app.takeDownloadsPending()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

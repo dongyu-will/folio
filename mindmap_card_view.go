@@ -463,7 +463,6 @@ func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height flo
 		trFloatingBar,
 	).Children(func() {
 		for _, opt := range []segment[string]{{"换色", "color"}, {"删除", "delete"}} {
-			opt := opt
 			if opt.value == "delete" {
 				ui.Box().Style(style.Width(1), style.Height(14), style.Background(p.rule), style.Margin(0, 2))
 			}

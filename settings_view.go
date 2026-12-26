@@ -182,10 +182,7 @@ func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix strin
 	if touch {
 		extraText = style.FontWeight(550)
 	}
-	selIdx := slices.IndexFunc(options, func(o segment[T]) bool { return o.value == selected })
-	if selIdx < 0 {
-		selIdx = 0
-	}
+	selIdx := max(slices.IndexFunc(options, func(o segment[T]) bool { return o.value == selected }), 0)
 	selSig := ui.NewSignal(selIdx)
 	ui.Watch(selSig.Get, func(idx, _ int) {
 		if idx >= 0 && idx < len(options) && options[idx].value != selected {

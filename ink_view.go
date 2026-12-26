@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -208,9 +209,7 @@ func (a *workspace) commitStrokes(key string, next []inkStroke) {
 		data.Ink = next
 	} else {
 		pages := make(map[string][]inkStroke, len(data.Pages)+1)
-		for page, ink := range data.Pages {
-			pages[page] = ink
-		}
+		maps.Copy(pages, data.Pages)
 		if len(next) > 0 {
 			pages[key] = next
 		} else {

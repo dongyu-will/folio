@@ -60,10 +60,7 @@ func FuzzRecognizeShape(f *testing.F) {
 	f.Add(encode([]inkPoint{{X: 0, Y: 0, Pressure: 0.5}, {X: 100, Y: 0, Pressure: 0.5}, {X: 100, Y: 100, Pressure: 0.5}, {X: 0, Y: 100, Pressure: 0.5}, {X: 0, Y: 0, Pressure: 0.5}}))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		n := len(data) / 5
-		if n > 256 {
-			n = 256
-		}
+		n := min(len(data)/5, 256)
 		pts := make([]inkPoint, n)
 		for i := range n {
 			off := i * 5

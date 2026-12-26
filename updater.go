@@ -403,7 +403,7 @@ func isNonRetryableUpdateError(err error) bool {
 func doUpdateMetadataRequest(ctx context.Context, client *http.Client, buildReq func() (*http.Request, error)) (*http.Response, error) {
 	httpClient := httpsOnlyClient(client)
 	const maxAttempts = 2
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := range maxAttempts {
 		req, err := buildReq()
 		if err != nil {
 			return nil, err
@@ -488,7 +488,7 @@ func compareCoreVersion(a, b string) int {
 	af := strings.Split(a, ".")
 	bf := strings.Split(b, ".")
 	n := max(len(af), len(bf))
-	for i := 0; i < n; i++ {
+	for i := range n {
 		xs, ys := "0", "0"
 		if i < len(af) && af[i] != "" {
 			xs = af[i]
@@ -1459,7 +1459,7 @@ func parseSHA256Sums(content, filename string) (string, bool) {
 	targetBase := path.Base(target)
 
 	var baseMatch string
-	for _, rawLine := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+	for rawLine := range strings.SplitSeq(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -1599,10 +1599,7 @@ func newStallWatchReader(body io.ReadCloser, cancel context.CancelFunc, timeout 
 		timeout: timeout,
 	}
 	w.lastNano.Store(time.Now().UnixNano())
-	interval := timeout / 4
-	if interval < 5*time.Millisecond {
-		interval = 5 * time.Millisecond
-	}
+	interval := max(timeout/4, 5*time.Millisecond)
 	w.mu.Lock()
 	w.timer = time.AfterFunc(interval, w.check)
 	w.mu.Unlock()
@@ -1622,10 +1619,7 @@ func (w *stallWatchReader) check() {
 		return
 	}
 	next := w.timeout - elapsed
-	quarter := w.timeout / 4
-	if quarter < 5*time.Millisecond {
-		quarter = 5 * time.Millisecond
-	}
+	quarter := max(w.timeout/4, 5*time.Millisecond)
 	if next > quarter {
 		next = quarter
 	}

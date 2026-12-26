@@ -460,8 +460,8 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	var promoted []string
 	rollback := func() error {
 		var errs []error
-		for i := len(promoted) - 1; i >= 0; i-- {
-			name := promoted[i]
+		for _, name := range slices.Backward(promoted) {
+
 			dst := filepath.Join(s.dir, name)
 			if err := backupRenameFn(dst, filepath.Join(stageDir, name)); err != nil {
 				if rmErr := os.RemoveAll(dst); rmErr != nil {
@@ -469,8 +469,8 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 				}
 			}
 		}
-		for i := len(movedToOld) - 1; i >= 0; i-- {
-			name := movedToOld[i]
+		for _, name := range slices.Backward(movedToOld) {
+
 			if err := backupRenameFn(filepath.Join(backupOldDir, name), filepath.Join(s.dir, name)); err != nil {
 				errs = append(errs, err)
 			}

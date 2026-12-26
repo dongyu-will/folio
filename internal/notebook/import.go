@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/url"
 	"os"
@@ -318,9 +319,7 @@ func readMarginNoteWithCtx(ctx context.Context, path, ink string, sink mediaSink
 			if allFiles == nil {
 				allFiles = make(map[string][]byte, len(files))
 			}
-			for k, v := range files {
-				allFiles[k] = v
-			}
+			maps.Copy(allFiles, files)
 		}
 		mergeBookConfigs(mergedConfigs, configs)
 	}
@@ -426,13 +425,7 @@ func importRenderWorkers() int {
 	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		return 2
 	}
-	n := runtime.GOMAXPROCS(0)
-	if n > 4 {
-		n = 4
-	}
-	if n < 1 {
-		n = 1
-	}
+	n := max(min(runtime.GOMAXPROCS(0), 4), 1)
 	return n
 }
 
@@ -554,12 +547,8 @@ func mergeBookConfigs(dst, src *bookConfigIndex) {
 		return
 	}
 	dst.all = append(dst.all, src.all...)
-	for k, v := range src.byKey {
-		dst.byKey[k] = v
-	}
-	for k, v := range src.byTitle {
-		dst.byTitle[k] = v
-	}
+	maps.Copy(dst.byKey, src.byKey)
+	maps.Copy(dst.byTitle, src.byTitle)
 }
 
 const coreDataEpochOffset int64 = 978307200
@@ -749,10 +738,7 @@ func parseBookOptionsTOC(raw string) []TOCEntry {
 		if title == "" || page <= 0 {
 			continue
 		}
-		level := it.Level
-		if level < 0 {
-			level = 0
-		}
+		level := max(it.Level, 0)
 		out = append(out, TOCEntry{Title: title, Page: page, Level: level})
 	}
 	return out
@@ -1025,7 +1011,7 @@ func parseHighlightStyle(raw string) (*int, int) {
 
 func splitLinks(links string) []string {
 	var ids []string
-	for _, link := range strings.Split(links, "|") {
+	for link := range strings.SplitSeq(links, "|") {
 		if id := strings.TrimSpace(link); id != "" {
 			ids = append(ids, id)
 		}
