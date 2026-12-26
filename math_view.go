@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
@@ -180,8 +181,31 @@ func emitStyledInlineTextRuns(p palette, text string, sp notebook.TextSpan, sz f
 	ui.Text(txt).Style(buildAttr(false))
 }
 
-func emitInlineMathBox(key string, latex string, fontSize float32, ink, errInk s.Color, opts richRenderOpts) {
-	layout := mathfmt.RenderMath(latex, false, fontSize)
+type asyncMathState struct {
+	ready  bool
+	layout mathfmt.MathLayout
+}
+
+type asyncFigraState struct {
+	ready bool
+	fig   mathfmt.FigraRender
+}
+
+func emitInlineMathCopyNode(latex string) {
+	// Keep raw LaTeX source in a zero-sized invisible text node so MyGo's
+	// inline text selection/copy preserves "$...$" verbatim.
+	ui.Text("$"+latex+"$").Style(
+		s.Position(s.Absolute),
+		s.Left(0),
+		s.Top(0),
+		s.Width(0),
+		s.Height(0),
+		s.Opacity(0),
+		s.Overflow(s.Clip),
+	)
+}
+
+func emitResolvedInlineMath(key, latex string, layout mathfmt.MathLayout, ink, errInk s.Color, opts richRenderOpts) {
 	if !layout.OK || layout.Width <= 0 {
 		ui.Text("$" + latex + "$").Style(s.TextColor(errInk))
 		return
@@ -202,17 +226,63 @@ func emitInlineMathBox(key string, latex string, fontSize float32, ink, errInk s
 	).Label(latex).Draw(func(pr *ui.Painter, rect ui.Rect) {
 		paintMathLayout(pr, rect.X, rect.Y+asc, layout, ink, sc)
 	}).Children(func() {
-		// Keep raw LaTeX source in a zero-sized invisible text node so MyGo's
-		// inline text selection/copy preserves "$...$" verbatim.
-		ui.Text("$"+latex+"$").Style(
-			s.Position(s.Absolute),
-			s.Left(0),
-			s.Top(0),
-			s.Width(0),
-			s.Height(0),
-			s.Opacity(0),
-			s.Overflow(s.Clip),
-		)
+		emitInlineMathCopyNode(latex)
+	})
+}
+
+func emitInlineMathBox(key string, latex string, fontSize float32, ink, errInk s.Color, opts richRenderOpts) {
+	if cached, ok := mathfmt.PeekMathCache(latex, false, fontSize); ok {
+		emitResolvedInlineMath(key, latex, cached, ink, errInk, opts)
+		return
+	}
+	c := ui.Current()
+	resSig := ui.NewSignalFunc(asyncMathState{}, nil)
+	var canceled atomic.Bool
+	cached, hit, cancelTask := mathfmt.RenderMathAsync(latex, false, fontSize, func(out mathfmt.MathLayout) {
+		if canceled.Load() || c == nil {
+			return
+		}
+		c.Post(func() {
+			if canceled.Load() {
+				return
+			}
+			resSig.Set(asyncMathState{ready: true, layout: out})
+		})
+	})
+	if hit {
+		emitResolvedInlineMath(key, latex, cached, ink, errInk, opts)
+		return
+	}
+	ui.OnCleanup(func() {
+		canceled.Store(true)
+		if cancelTask != nil {
+			cancelTask()
+		}
+	})
+	ui.Dynamic(func() {
+		st := resSig.Get()
+		if st.ready {
+			emitResolvedInlineMath(key, latex, st.layout, ink, errInk, opts)
+			return
+		}
+		ew, eh := mathfmt.EstimateMathSize(latex, false, fontSize)
+		if opts.maxWidth > 24 && ew > opts.maxWidth-4 {
+			sc := (opts.maxWidth - 4) / ew
+			ew *= sc
+			eh *= sc
+		}
+		w := max(ew, 8)
+		h := max(eh, fontSize*1.1)
+		ui.Box().Key(key+"-ph").Style(
+			s.Width(w),
+			s.Height(h),
+			s.BaselineShift(-h*0.2),
+			s.Margin(0, 1),
+			s.Radius(4),
+			s.Background(ink.Alpha(.08)),
+		).Label(latex).Children(func() {
+			emitInlineMathCopyNode(latex)
+		})
 	})
 }
 
@@ -340,9 +410,20 @@ func renderStyledRichParagraph(
 	}
 }
 
-func renderDisplayMathBlock(p palette, latex string, fontSize float32, selectable bool, opts richRenderOpts) {
-	mathFS := fontSize * 1.12
-	layout := mathfmt.RenderMath(latex, true, mathFS)
+func renderDisplayCopyButton(p palette, latex string, onCopy func(string)) {
+	src := "$$\n" + latex + "\n$$"
+	ui.ButtonBase().Label("复制 LaTeX").Style(
+		s.NoShrink(true), s.Padding(3, 8), s.Radius(6),
+		s.Background(p.badgeBg), s.BorderWidth(1), s.BorderColor(p.rule),
+		s.Hover(s.BorderColor(p.accent.Alpha(.5)), s.Background(p.inputBg)),
+	).OnClick(func() {
+		onCopy(src)
+	}).Children(func() {
+		ui.Text("复制 LaTeX").Style(s.FontSize(11), s.FontWeight(550), s.TextColor(p.secondary), s.SingleLine(true))
+	})
+}
+
+func renderResolvedDisplayMathBlock(p palette, latex string, layout mathfmt.MathLayout, selectable bool, opts richRenderOpts) {
 	if !layout.OK || layout.Width <= 0 {
 		ui.Column().Style(
 			s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 10), s.Radius(8),
@@ -385,17 +466,81 @@ func renderDisplayMathBlock(p palette, latex string, fontSize float32, selectabl
 			})
 		})
 		if showCopy {
-			src := "$$\n" + latex + "\n$$"
-			ui.ButtonBase().Label("复制 LaTeX").Style(
-				s.NoShrink(true), s.Padding(3, 8), s.Radius(6),
-				s.Background(p.badgeBg), s.BorderWidth(1), s.BorderColor(p.rule),
-				s.Hover(s.BorderColor(p.accent.Alpha(.5)), s.Background(p.inputBg)),
-			).OnClick(func() {
-				opts.onCopy(src)
-			}).Children(func() {
-				ui.Text("复制 LaTeX").Style(s.FontSize(11), s.FontWeight(550), s.TextColor(p.secondary), s.SingleLine(true))
-			})
+			renderDisplayCopyButton(p, latex, opts.onCopy)
 		}
+	})
+}
+
+func renderDisplayMathBlock(p palette, latex string, fontSize float32, selectable bool, opts richRenderOpts) {
+	mathFS := fontSize * 1.12
+	if cached, ok := mathfmt.PeekMathCache(latex, true, mathFS); ok {
+		renderResolvedDisplayMathBlock(p, latex, cached, selectable, opts)
+		return
+	}
+	c := ui.Current()
+	resSig := ui.NewSignalFunc(asyncMathState{}, nil)
+	var canceled atomic.Bool
+	cached, hit, cancelTask := mathfmt.RenderMathAsync(latex, true, mathFS, func(out mathfmt.MathLayout) {
+		if canceled.Load() || c == nil {
+			return
+		}
+		c.Post(func() {
+			if canceled.Load() {
+				return
+			}
+			resSig.Set(asyncMathState{ready: true, layout: out})
+		})
+	})
+	if hit {
+		renderResolvedDisplayMathBlock(p, latex, cached, selectable, opts)
+		return
+	}
+	ui.OnCleanup(func() {
+		canceled.Store(true)
+		if cancelTask != nil {
+			cancelTask()
+		}
+	})
+	ui.Dynamic(func() {
+		st := resSig.Get()
+		if st.ready {
+			renderResolvedDisplayMathBlock(p, latex, st.layout, selectable, opts)
+			return
+		}
+		showCopy := selectable && !opts.compact && opts.onCopy != nil
+		ew, eh := mathfmt.EstimateMathSize(latex, true, fontSize)
+		availW := opts.maxWidth
+		if showCopy && availW > 120 {
+			availW -= 76
+		}
+		if availW > 24 && ew > availW-16 {
+			sc := (availW - 16) / ew
+			ew *= sc
+			eh *= sc
+		}
+		padV := float32(4)
+		if opts.compact {
+			padV = 2
+		}
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.NoShrink(true),
+			s.Align(s.Center),
+			s.Gap(8),
+			s.Padding(padV, 0),
+		).Children(func() {
+			ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
+				ui.Box().Style(
+					s.Width(max(ew, 32)),
+					s.Height(max(eh, fontSize*1.6)),
+					s.Radius(6),
+					s.Background(p.ink.Alpha(.06)),
+				).Label(latex)
+			})
+			if showCopy {
+				renderDisplayCopyButton(p, latex, opts.onCopy)
+			}
+		})
 	})
 }
 
@@ -414,8 +559,31 @@ func figraInlineHint(meta mathfmt.FigraMeta) string {
 	}
 }
 
-func renderFigraBlock(p palette, dsl string, opts richRenderOpts) {
-	fig := mathfmt.RenderFigra(dsl, p.dark, figraPalette(p))
+func figraInlineDims(figW, figH float64, opts richRenderOpts) (drawW, drawH float32) {
+	if opts.compact {
+		availW := opts.maxWidth
+		if availW <= 0 {
+			availW = 220
+		}
+		drawW = max(24, availW-12)
+		drawH = clamp(drawW*float32(figH)/max(1, float32(figW)), 48, 140)
+		return drawW, drawH
+	}
+	availW := opts.maxWidth
+	if availW <= 0 {
+		availW = 540
+	}
+	drawW = min(max(80, availW-22), float32(figW))
+	drawH = max(48, drawW*float32(figH)/max(1, float32(figW)))
+	const maxInlineH = float32(380)
+	if drawH > maxInlineH {
+		drawH = maxInlineH
+		drawW = max(48, drawH*float32(figW)/max(1, float32(figH)))
+	}
+	return drawW, drawH
+}
+
+func renderResolvedFigraBlock(p palette, dsl string, fig mathfmt.FigraRender, opts richRenderOpts) {
 	if !fig.OK {
 		isRuntime := fig.RuntimeErr != ""
 		title := "Figra 图表语法有误"
@@ -447,13 +615,12 @@ func renderFigraBlock(p palette, dsl string, opts richRenderOpts) {
 		return
 	}
 
+	drawW, drawH := figraInlineDims(fig.Width, fig.Height, opts)
 	if opts.compact {
 		availW := opts.maxWidth
 		if availW <= 0 {
 			availW = 220
 		}
-		drawW := max(24, availW-12)
-		drawH := clamp(drawW*float32(fig.Height)/max(1, float32(fig.Width)), 48, 140)
 		ui.Box().Style(
 			s.Width(availW), s.NoShrink(true), s.Padding(5), s.Radius(6),
 			s.Align(s.Center), s.Justify(s.Center),
@@ -464,18 +631,6 @@ func renderFigraBlock(p palette, dsl string, opts richRenderOpts) {
 			})
 		})
 		return
-	}
-
-	availW := opts.maxWidth
-	if availW <= 0 {
-		availW = 540
-	}
-	drawW := min(max(80, availW-22), float32(fig.Width))
-	drawH := max(48, drawW*float32(fig.Height)/max(1, float32(fig.Width)))
-	const maxInlineH = float32(380)
-	if drawH > maxInlineH {
-		drawH = maxInlineH
-		drawW = max(48, drawH*float32(fig.Width)/max(1, float32(fig.Height)))
 	}
 
 	hint := figraInlineHint(fig.Meta)
@@ -503,6 +658,82 @@ func renderFigraBlock(p palette, dsl string, opts richRenderOpts) {
 			if hint != "" {
 				ui.Text(hint).Style(s.FontSize(11), s.FontWeight(550), s.TextColor(p.quiet), s.SingleLine(true))
 			}
+		})
+	})
+}
+
+func renderFigraBlock(p palette, dsl string, opts richRenderOpts) {
+	pal := figraPalette(p)
+	if cached, ok := mathfmt.PeekFigraCache(dsl, p.dark, pal); ok {
+		renderResolvedFigraBlock(p, dsl, cached, opts)
+		return
+	}
+	c := ui.Current()
+	resSig := ui.NewSignalFunc(asyncFigraState{}, nil)
+	var canceled atomic.Bool
+	cached, hit, cancelTask := mathfmt.RenderFigraAsync(dsl, p.dark, pal, func(out mathfmt.FigraRender) {
+		if canceled.Load() || c == nil {
+			return
+		}
+		c.Post(func() {
+			if canceled.Load() {
+				return
+			}
+			resSig.Set(asyncFigraState{ready: true, fig: out})
+		})
+	})
+	if hit {
+		renderResolvedFigraBlock(p, dsl, cached, opts)
+		return
+	}
+	ui.OnCleanup(func() {
+		canceled.Store(true)
+		if cancelTask != nil {
+			cancelTask()
+		}
+	})
+	ui.Dynamic(func() {
+		st := resSig.Get()
+		if st.ready {
+			renderResolvedFigraBlock(p, dsl, st.fig, opts)
+			return
+		}
+		estW, estH := mathfmt.EstimateFigraSize(dsl)
+		drawW, drawH := figraInlineDims(estW, estH, opts)
+		if opts.compact {
+			availW := opts.maxWidth
+			if availW <= 0 {
+				availW = 220
+			}
+			ui.Box().Style(
+				s.Width(availW), s.NoShrink(true), s.Padding(5), s.Radius(6),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(p.rule),
+			).Children(func() {
+				ui.Box().Style(s.Width(drawW), s.Height(drawH), s.Radius(4), s.Background(p.ink.Alpha(.04)))
+			})
+			return
+		}
+		frame := ui.ButtonBase().Label("放大 Figra 图表").Style(
+			s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.mediaPaper),
+			s.BorderWidth(1), s.BorderColor(p.rule), s.Padding(10),
+			s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft}),
+			pressPoseAttr(opts.onOpenFigra == nil),
+		).Disabled(opts.onOpenFigra == nil)
+		if opts.onOpenFigra != nil {
+			source := dsl
+			frame.OnClick(func() {
+				opts.onOpenFigra(source)
+			})
+		}
+		frame.Children(func() {
+			ui.Box().Style(
+				s.Width(drawW), s.Height(drawH), s.Radius(6),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Background(p.ink.Alpha(.03)),
+			).Children(func() {
+				ui.Text("图表加载中…").Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true))
+			})
 		})
 	})
 }
@@ -570,43 +801,75 @@ func (a *workspace) figraPreviewView(
 	if initDark {
 		initPal = dark
 	}
-	sess, initResp := mathfmt.OpenSession(dsl, initDark, figraPalette(initPal))
-	ui.OnCleanup(func() {
-		if sess != nil {
-			sess.Close()
-		}
-	})
-
-	renderSig := ui.NewSignalFunc(figraRenderFromSessionResp(initResp), nil)
-	renderRev := ui.NewSignal(0)
-	stateSig := ui.NewSignalFunc(figraStateFromSessionResp(initResp), nil)
-	initState := stateSig.Peek()
-
-	paramSigs := make(map[string]*ui.Signal[float64], len(initState.Params))
-	syncedParams := make(map[string]float64, len(initState.Params))
-	for _, prm := range initState.Params {
-		paramSigs[prm.ID] = ui.NewSignal(prm.Value)
-		syncedParams[prm.ID] = prm.Value
+	initFigPal := figraPalette(initPal)
+	estW, estH := mathfmt.EstimateFigraSize(dsl)
+	initFig := mathfmt.FigraRender{Width: estW, Height: estH}
+	if cached, ok := mathfmt.PeekFigraCache(dsl, initDark, initFigPal); ok {
+		initFig = cached
 	}
+
+	renderSig := ui.NewSignalFunc(initFig, nil)
+	renderRev := ui.NewSignal(0)
+	stateSig := ui.NewSignalFunc(mathfmt.SessionState{}, nil)
+	sessionReadySig := ui.NewSignal(false)
+	sessionActiveSig := ui.NewSignal(false)
+
+	var (
+		paramSigs    map[string]*ui.Signal[float64]
+		syncedParams map[string]float64
+		canvasEl     ui.Element
+		hasCanvas    bool
+		closed       atomic.Bool
+	)
 	syncedDark := initDark
 
-	var canvasEl ui.Element
-	hasCanvas := false
-
-	applyResp := func(resp mathfmt.SessionResp) {
+	applyResp := func(resp mathfmt.SessionResp, fromReset bool) {
+		if !sessionReadySig.Peek() {
+			sessionReadySig.Set(true)
+			if resp.OK {
+				sessionActiveSig.Set(true)
+			}
+		}
 		if resp.OK {
+			if resp.State != nil {
+				stateSig.Set(*resp.State)
+				if fromReset {
+					for _, prm := range resp.State.Params {
+						if syncedParams != nil {
+							syncedParams[prm.ID] = prm.Value
+						}
+						if psig, ok := paramSigs[prm.ID]; ok {
+							psig.Set(prm.Value)
+						}
+					}
+				}
+			}
 			if resp.Render != nil {
 				renderSig.Set(*resp.Render)
 				renderRev.Update(func(v int) int { return v + 1 })
-			}
-			if resp.State != nil {
-				stateSig.Set(*resp.State)
 			}
 		} else {
 			renderSig.Set(figraRenderFromSessionResp(resp))
 			renderRev.Update(func(v int) int { return v + 1 })
 		}
 	}
+
+	c := ui.Current()
+	worker := mathfmt.NewSessionWorker(dsl, initDark, initFigPal, func(resp mathfmt.SessionResp, fromReset bool) {
+		if closed.Load() || c == nil {
+			return
+		}
+		c.Post(func() {
+			if closed.Load() {
+				return
+			}
+			applyResp(resp, fromReset)
+		})
+	})
+	ui.OnCleanup(func() {
+		closed.Store(true)
+		worker.Close()
+	})
 
 	ui.Watch(renderRev.Get, func(_, _ int) {
 		if hasCanvas {
@@ -619,7 +882,7 @@ func (a *workspace) figraPreviewView(
 		return d
 	})
 	ui.Watch(isDarkMemo.Get, func(isDark, _ bool) {
-		if sess == nil || isDark == syncedDark {
+		if isDark == syncedDark {
 			return
 		}
 		syncedDark = isDark
@@ -627,47 +890,26 @@ func (a *workspace) figraPreviewView(
 		if isDark {
 			pal = dark
 		}
-		applyResp(sess.SetTheme(isDark, figraPalette(pal)))
+		worker.SetTheme(isDark, figraPalette(pal))
 	})
 
-	for _, prm := range initState.Params {
-		pid := prm.ID
-		psig := paramSigs[pid]
-		ui.Watch(psig.Get, func(val, _ float64) {
-			if sess == nil || math.Abs(val-syncedParams[pid]) <= 1e-9 {
-				return
-			}
-			syncedParams[pid] = val
-			applyResp(sess.SetParam(pid, val))
-		})
-	}
-
 	doReset := func() {
-		if sess == nil {
+		if !sessionActiveSig.Peek() {
 			return
 		}
-		resp := sess.Reset()
-		if resp.OK && resp.State != nil {
-			for _, prm := range resp.State.Params {
-				syncedParams[prm.ID] = prm.Value
-				if psig, ok := paramSigs[prm.ID]; ok {
-					psig.Set(prm.Value)
-				}
-			}
-		}
-		applyResp(resp)
+		worker.Reset()
 	}
 
 	doZoomCenter := func(factor float64) {
-		if sess == nil {
+		if !sessionActiveSig.Peek() {
 			return
 		}
 		fig := renderSig.Peek()
-		applyResp(sess.Zoom(factor, fig.Width/2, fig.Height/2))
+		worker.Zoom(factor, fig.Width/2, fig.Height/2)
 	}
 
 	stepBack := func() {
-		if sess == nil {
+		if !sessionActiveSig.Peek() {
 			return
 		}
 		st := stateSig.Peek()
@@ -676,15 +918,15 @@ func (a *workspace) figraPreviewView(
 		}
 		cur := *st.ActiveStep
 		if cur <= 1 {
-			applyResp(sess.SetStep(nil))
+			worker.SetStep(nil)
 			return
 		}
 		next := cur - 1
-		applyResp(sess.SetStep(&next))
+		worker.SetStep(&next)
 	}
 
 	stepForward := func() {
-		if sess == nil {
+		if !sessionActiveSig.Peek() {
 			return
 		}
 		st := stateSig.Peek()
@@ -693,20 +935,20 @@ func (a *workspace) figraPreviewView(
 		}
 		if st.ActiveStep == nil {
 			s1 := uint32(1)
-			applyResp(sess.SetStep(&s1))
+			worker.SetStep(&s1)
 			return
 		}
 		if *st.ActiveStep < st.MaxStep {
 			next := *st.ActiveStep + 1
-			applyResp(sess.SetStep(&next))
+			worker.SetStep(&next)
 		}
 	}
 
 	showAllSteps := func() {
-		if sess == nil {
+		if !sessionActiveSig.Peek() {
 			return
 		}
-		applyResp(sess.SetStep(nil))
+		worker.SetStep(nil)
 	}
 
 	paletteNow := func() palette {
@@ -716,33 +958,40 @@ func (a *workspace) figraPreviewView(
 		return light
 	}
 
-	hasControlsBar := len(initState.Params) > 0 || initState.MaxStep > 0
+	controlsReadyMemo := ui.NewMemo(func() bool {
+		if !sessionActiveSig.Get() {
+			return false
+		}
+		st := stateSig.Peek()
+		return len(st.Params) > 0 || st.MaxStep > 0
+	})
 
 	// Interactive stage
 	type stageBoxKey struct {
-		w, h   float32
-		figW   float64
-		figH   float64
-		figOK  bool
-		hasErr bool
-		dark   bool
+		w, h    float32
+		figW    float64
+		figH    float64
+		figOK   bool
+		ready   bool
+		hasCtrl bool
+		dark    bool
 	}
 	stageKeyMemo := ui.NewMemo(func() stageBoxKey {
 		w, h, d := getDims()
 		fig := renderSig.Get()
 		return stageBoxKey{
-			w:      w,
-			h:      h,
-			figW:   fig.Width,
-			figH:   fig.Height,
-			figOK:  fig.OK,
-			hasErr: !fig.OK,
-			dark:   d,
+			w:       w,
+			h:       h,
+			figW:    fig.Width,
+			figH:    fig.Height,
+			figOK:   fig.OK,
+			ready:   sessionReadySig.Get(),
+			hasCtrl: controlsReadyMemo.Get(),
+			dark:    d,
 		}
 	})
 
-	var dragMode uint8 // 0=none, 1=pan, 2=orbit, 3=point
-	var dragPointID string
+	var pointerDown bool
 	var lastLocalX, lastLocalY float32
 
 	// Backdrop scrim (non-clickable background; blank stage margins handle click-to-dismiss so clicks on toolbar/controls never fall through)
@@ -765,6 +1014,7 @@ func (a *workspace) figraPreviewView(
 				has3D    bool
 				hasPts   bool
 				canReset bool
+				ready    bool
 				touch    bool
 			}
 			bkMemo := ui.NewMemo(func() barKey {
@@ -774,6 +1024,7 @@ func (a *workspace) figraPreviewView(
 					has3D:    st.Has3D,
 					hasPts:   st.HasInteractivePoints,
 					canReset: st.CanReset,
+					ready:    sessionActiveSig.Get(),
 					touch:    a.touchUI(),
 				}
 			})
@@ -793,13 +1044,13 @@ func (a *workspace) figraPreviewView(
 					ui.Text("Figra 图表").Style(s.FontSize(13.5), s.FontWeight(650), s.TextColor(p.ink), s.SingleLine(true))
 					ui.Text("· "+figraStageHint(st)).Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true))
 					ui.Box().Style(s.Grow(1), s.MinWidth(0))
-					designToolbarButton(p, icMinus, "缩小图表", btnSz, false, sess == nil, func() {
+					designToolbarButton(p, icMinus, "缩小图表", btnSz, false, !bk.ready, func() {
 						doZoomCenter(1 / 1.2)
 					})
-					designToolbarButton(p, icPlus, "放大图表", btnSz, false, sess == nil, func() {
+					designToolbarButton(p, icPlus, "放大图表", btnSz, false, !bk.ready, func() {
 						doZoomCenter(1.2)
 					})
-					pillButton(p, "重置视角", icUpdateRefresh, false, !bk.canReset || sess == nil, doReset)
+					pillButton(p, "重置视角", icUpdateRefresh, false, !bk.canReset || !bk.ready, doReset)
 					iconButton(p, icClose, "关闭图表预览", false, false, onClose)
 				})
 				horizontalRule(p)
@@ -825,16 +1076,20 @@ func (a *workspace) figraPreviewView(
 				stageBox := ui.Box().Key("figra-interactive-canvas").Style(s.Dynamic(func() s.Attr {
 					sk := stageKeyMemo.Get()
 					ctrlReserve := float32(0)
-					if hasControlsBar {
+					if sk.hasCtrl {
 						ctrlReserve = clamp(sk.h*0.32, 72, 160)
 					}
 					availW := max(160, sk.w-64)
 					availH := max(120, sk.h-53-ctrlReserve-64)
 					cardW, cardH := availW, availH
-					if sk.figOK && sk.figW > 0 && sk.figH > 0 {
-						sc := min(availW/float32(sk.figW), availH/float32(sk.figH))
-						cardW = max(120, float32(sk.figW)*sc)
-						cardH = max(90, float32(sk.figH)*sc)
+					figW, figH := sk.figW, sk.figH
+					if !sk.figOK && !sk.ready {
+						figW, figH = estW, estH
+					}
+					if (sk.figOK || !sk.ready) && figW > 0 && figH > 0 {
+						sc := min(availW/float32(figW), availH/float32(figH))
+						cardW = max(120, float32(figW)*sc)
+						cardH = max(90, float32(figH)*sc)
 					}
 					return s.Of(s.Width(cardW), s.Height(cardH))
 				})).Draw(func(pr *ui.Painter, rect ui.Rect) {
@@ -848,7 +1103,7 @@ func (a *workspace) figraPreviewView(
 					}
 					paintFigraDiagram(pr, rect, fig, pal.ink)
 				}).OnScroll(func(ev ui.ScrollEvent) bool {
-					if sess == nil || ev.DY == 0 {
+					if !sessionActiveSig.Peek() || ev.DY == 0 {
 						return false
 					}
 					fig := renderSig.Peek()
@@ -863,10 +1118,10 @@ func (a *workspace) figraPreviewView(
 					if !ok {
 						dx, dy = fig.Width/2, fig.Height/2
 					}
-					applyResp(sess.Zoom(factor, dx, dy))
+					worker.Zoom(factor, dx, dy)
 					return true
 				}).OnPointer(func(ev ui.PointerEvent) {
-					if sess == nil {
+					if !sessionActiveSig.Peek() {
 						return
 					}
 					fig := renderSig.Peek()
@@ -878,24 +1133,16 @@ func (a *workspace) figraPreviewView(
 						if ev.Button != 0 {
 							return
 						}
+						pointerDown = true
 						lastLocalX, lastLocalY = ev.X, ev.Y
 						st := stateSig.Peek()
-						if !st.Has3D && st.HasInteractivePoints {
-							if dx, dy, _, ok := screenToFigraCoords(ev.X, ev.Y, canvasEl.Bounds(), fig); ok {
-								if hit, found := sess.HitTest(dx, dy, 16); found && hit.Interactive {
-									dragMode = 3
-									dragPointID = hit.NodeID
-									return
-								}
-							}
+						dx, dy, _, ok := screenToFigraCoords(ev.X, ev.Y, canvasEl.Bounds(), fig)
+						if !ok {
+							dx, dy = 0, 0
 						}
-						if st.Has3D {
-							dragMode = 2
-						} else {
-							dragMode = 1
-						}
+						worker.PointerDown(st.Has3D, st.HasInteractivePoints, dx, dy, 16)
 					case ui.PointerMove:
-						if dragMode == 0 {
+						if !pointerDown {
 							return
 						}
 						deltaX := ev.X - lastLocalX
@@ -904,30 +1151,35 @@ func (a *workspace) figraPreviewView(
 							return
 						}
 						lastLocalX, lastLocalY = ev.X, ev.Y
-						switch dragMode {
-						case 1:
-							_, _, sc, ok := screenToFigraCoords(ev.X, ev.Y, canvasEl.Bounds(), fig)
-							if ok && sc > 0 {
-								applyResp(sess.Pan(float64(deltaX)/float64(sc), float64(deltaY)/float64(sc)))
-							}
-						case 2:
-							applyResp(sess.Orbit(float64(deltaX), float64(deltaY)))
-						case 3:
-							if dx, dy, _, ok := screenToFigraCoords(ev.X, ev.Y, canvasEl.Bounds(), fig); ok {
-								applyResp(sess.DragPoint(dragPointID, dx, dy))
-							}
+						dx, dy, sc, ok := screenToFigraCoords(ev.X, ev.Y, canvasEl.Bounds(), fig)
+						var panDX, panDY float64
+						if ok && sc > 0 {
+							panDX = float64(deltaX) / float64(sc)
+							panDY = float64(deltaY) / float64(sc)
 						}
+						worker.PointerMove(panDX, panDY, float64(deltaX), float64(deltaY), dx, dy, ok)
 					case ui.PointerRelease, ui.PointerCancel:
-						dragMode = 0
-						dragPointID = ""
+						if pointerDown {
+							pointerDown = false
+							worker.PointerUp()
+						}
 					}
 				})
 				canvasEl = stageBox
 				hasCanvas = true
 
-				// Render error state overlay when compile/runtime fails
+				loadingMemo := ui.NewMemo(func() bool {
+					return !sessionReadySig.Get() && !renderSig.Get().OK
+				})
+				ui.Show(loadingMemo, func() {
+					ui.Column().Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Text("图表加载中…").Style(s.FontSize(13), s.TextColor(func() s.Color { return paletteNow().quiet }), s.SingleLine(true))
+					})
+				})
+
+				// Render error state overlay only after async session open finishes with an error
 				errOpenMemo := ui.NewMemo(func() bool {
-					return !renderSig.Get().OK
+					return sessionReadySig.Get() && !renderSig.Get().OK
 				})
 				ui.Show(errOpenMemo, func() {
 					ui.Dynamic(func() {
@@ -953,8 +1205,25 @@ func (a *workspace) figraPreviewView(
 			})
 		})
 
-		// Bottom interactive bar for steps & parameters (bounded & scrollable outside ui.Dynamic so slider drags never drop)
-		if hasControlsBar {
+		// Bottom interactive bar mounts once session reports params or steps (never rebuilding sliders during drags)
+		ui.Show(controlsReadyMemo, func() {
+			readyState := stateSig.Peek()
+			paramSigs = make(map[string]*ui.Signal[float64], len(readyState.Params))
+			syncedParams = make(map[string]float64, len(readyState.Params))
+			for _, prm := range readyState.Params {
+				pid := prm.ID
+				psig := ui.NewSignal(prm.Value)
+				paramSigs[pid] = psig
+				syncedParams[pid] = prm.Value
+				ui.Watch(psig.Get, func(val, _ float64) {
+					if math.Abs(val-syncedParams[pid]) <= 1e-9 {
+						return
+					}
+					syncedParams[pid] = val
+					worker.SetParam(pid, val)
+				})
+			}
+
 			ui.Column().Key("figra-controls-bar").Style(
 				s.Width(s.Fill), s.NoShrink(true),
 				s.Background(func() s.Color { return paletteNow().surface }),
@@ -975,7 +1244,7 @@ func (a *workspace) figraPreviewView(
 						s.MinHeight(64), s.Width(s.Fill), s.Padding(8, 16), s.Gap(16),
 						s.Align(s.Center), s.Wrap(true),
 					).Children(func() {
-						if initState.MaxStep > 0 {
+						if readyState.MaxStep > 0 {
 							type stepUIKey struct {
 								dark   bool
 								active int
@@ -1038,7 +1307,7 @@ func (a *workspace) figraPreviewView(
 							})
 						}
 
-						for _, prm := range initState.Params {
+						for _, prm := range readyState.Params {
 							pSpec := prm
 							psig := paramSigs[pSpec.ID]
 							ui.Row().Key("param-ctrl-"+pSpec.ID).Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
@@ -1066,7 +1335,7 @@ func (a *workspace) figraPreviewView(
 					})
 				})
 			})
-		}
+		})
 	})
 
 	return stepBack, stepForward

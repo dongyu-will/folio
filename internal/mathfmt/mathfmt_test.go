@@ -1,8 +1,12 @@
 package mathfmt
 
 import (
+	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseCurrencyAndInlineMath(t *testing.T) {
@@ -419,5 +423,221 @@ func TestParserFixesTildeFenceTightCurrencySizeAndLinearUnclosed(t *testing.T) {
 	}
 	if _, ok := PeekMathCache(`\alpha + \beta`, false, 16); ok {
 		t.Fatalf("expected PeekMathCache miss for unrendered latex")
+	}
+}
+
+func TestWarmupPeekFigraAndAsyncDeduplication(t *testing.T) {
+	Warmup()
+	Warmup()
+	ClearCaches()
+
+	dsl := "size 400 280\nrange x -2..2 y -2..2\nf(x) = x^2"
+	pal := map[string]string{"primary_curve": "#0a66ff"}
+	if _, ok := PeekFigraCache(dsl, false, pal); ok {
+		t.Fatal("expected PeekFigraCache miss before render")
+	}
+
+	// 10 concurrent RenderMathAsync requests for the same uncached latex share 1 WASM call.
+	const uncachedLatex = `\sum_{k=1}^{10} \frac{1}{k^2}`
+	calls0 := WASMCallCount()
+	var (
+		wg        sync.WaitGroup
+		delivered atomic.Int32
+		widths    [10]float64
+	)
+	wg.Add(10)
+	for i := range 10 {
+		idx := i
+		_, hit, _ := RenderMathAsync(uncachedLatex, true, 16, func(out MathLayout) {
+			defer wg.Done()
+			if !out.OK || out.Width <= 0 {
+				t.Errorf("waiter %d received invalid layout: %+v", idx, out)
+			}
+			widths[idx] = out.Width
+			delivered.Add(1)
+		})
+		if hit {
+			t.Fatalf("expected cache miss for waiter %d", idx)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := WaitRenderQueueIdle(ctx); err != nil {
+		t.Fatalf("WaitRenderQueueIdle: %v", err)
+	}
+	wg.Wait()
+	if delivered.Load() != 10 {
+		t.Fatalf("delivered = %d, want 10", delivered.Load())
+	}
+	if delta := WASMCallCount() - calls0; delta != 1 {
+		t.Fatalf("expected 1 deduplicated WASM call for 10 identical math requests, got %d", delta)
+	}
+	for i := 1; i < 10; i++ {
+		if widths[i] != widths[0] {
+			t.Fatalf("waiter %d width %v != waiter 0 width %v", i, widths[i], widths[0])
+		}
+	}
+
+	// Verify canceled waiter before worker pops task skips WASM execution.
+	ClearCaches()
+	calls1 := WASMCallCount()
+	var canceledFired atomic.Bool
+	_, _, _ = RenderFigraAsync(dsl, false, pal, func(out FigraRender) {
+		if !out.OK {
+			t.Errorf("expected OK figra render, got %+v", out)
+		}
+	})
+	_, _, cancelMath := RenderMathAsync(`\int_0^5 u^3\,du`, true, 16, func(MathLayout) {
+		canceledFired.Store(true)
+	})
+	if cancelMath != nil {
+		cancelMath()
+		cancelMath() // idempotent
+	}
+	if err := WaitRenderQueueIdle(ctx); err != nil {
+		t.Fatalf("WaitRenderQueueIdle after cancel: %v", err)
+	}
+	if canceledFired.Load() {
+		t.Fatal("canceled waiter callback must not execute")
+	}
+	if delta := WASMCallCount() - calls1; delta != 1 {
+		t.Fatalf("expected only 1 WASM call (figra) after canceling queued math task, got %d", delta)
+	}
+	if _, ok := PeekFigraCache(dsl, false, pal); !ok {
+		t.Fatal("expected PeekFigraCache hit after RenderFigraAsync")
+	}
+
+	// Concurrent RenderFigraAsync dedup + ClearCaches safety under -race.
+	ClearCaches()
+	doneClear := make(chan struct{})
+	go func() {
+		defer close(doneClear)
+		for range 20 {
+			ClearCaches()
+		}
+	}()
+	var fwg sync.WaitGroup
+	for range 6 {
+		_, hit, _ := RenderFigraAsync(dsl, true, pal, func(FigraRender) {
+			fwg.Done()
+		})
+		if !hit {
+			fwg.Add(1)
+		}
+	}
+	<-doneClear
+	if err := WaitRenderQueueIdle(ctx); err != nil {
+		t.Fatalf("WaitRenderQueueIdle under ClearCaches: %v", err)
+	}
+	fwg.Wait()
+	ClearCaches()
+	if _, ok := PeekFigraCache(dsl, false, pal); ok {
+		t.Fatal("expected PeekFigraCache miss after ClearCaches")
+	}
+}
+
+func TestSessionWorkerCoalescingAndClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. 2D Pan coalescing: 50 rapid Pan(2,-1) calls collapse well below 50 WASM calls and match single Pan(100,-50).
+	dsl2D := "size 520 360\nrange x -4..4 y -3..3\naxes grid=true\nparam k = 1.0 in 0.5..3.0 step 0.5\nf(x) = k * x^2"
+	var last2D SessionResp
+	var mu sync.Mutex
+	w2 := NewSessionWorker(dsl2D, false, nil, func(resp SessionResp, _ bool) {
+		mu.Lock()
+		last2D = resp
+		mu.Unlock()
+	})
+	if err := w2.WaitIdle(ctx); err != nil {
+		t.Fatalf("w2 initial WaitIdle: %v", err)
+	}
+	calls0 := WASMCallCount()
+	for range 50 {
+		w2.Pan(2, -1)
+	}
+	if err := w2.WaitIdle(ctx); err != nil {
+		t.Fatalf("w2 pan burst WaitIdle: %v", err)
+	}
+	panCalls := WASMCallCount() - calls0
+	if panCalls >= 15 {
+		t.Fatalf("expected 50 rapid Pan calls coalesced well below 15 WASM calls, got %d", panCalls)
+	}
+	ref2, refResp := OpenSession(dsl2D, false, nil)
+	if !refResp.OK || ref2 == nil {
+		t.Fatalf("ref OpenSession 2D failed: %+v", refResp)
+	}
+	defer ref2.Close()
+	want2D := ref2.Pan(100, -50)
+	mu.Lock()
+	got2D := last2D
+	mu.Unlock()
+	if !got2D.OK || got2D.Render == nil || want2D.Render == nil || len(got2D.Render.Items) != len(want2D.Render.Items) {
+		t.Fatalf("coalesced 2D pan mismatch: gotOK=%v wantOK=%v", got2D.OK, want2D.OK)
+	}
+	// Reset after SetParam burst must drop stale param ops and deliver fromReset=true.
+	var sawReset atomic.Bool
+	wReset := NewSessionWorker(dsl2D, false, nil, func(resp SessionResp, fromReset bool) {
+		if fromReset && resp.OK && resp.State != nil && !resp.State.CanReset && resp.State.Params[0].Value == 1.0 {
+			sawReset.Store(true)
+		}
+	})
+	if err := wReset.WaitIdle(ctx); err != nil {
+		t.Fatalf("wReset initial WaitIdle: %v", err)
+	}
+	for i := range 20 {
+		wReset.SetParam("k", 1.0+float64(i%4)*0.5)
+	}
+	wReset.Reset()
+	if err := wReset.WaitIdle(ctx); err != nil {
+		t.Fatalf("wReset burst WaitIdle: %v", err)
+	}
+	if !sawReset.Load() {
+		t.Fatal("expected fromReset=true with restored param value")
+	}
+	wReset.Close()
+	<-wReset.Done()
+	w2.Close()
+	<-w2.Done()
+
+	// 2. 3D Orbit coalescing: 50 rapid Orbit(2,1) calls collapse cleanly.
+	dsl3D := "size 480 340\ncamera auto yaw=-52 pitch=25 proj=persp(10) axes=true\nsurface3d par: z = x^2 + y^2 on -1.2..1.2, grid=6x6"
+	var last3D SessionResp
+	w3 := NewSessionWorker(dsl3D, false, nil, func(resp SessionResp, _ bool) {
+		mu.Lock()
+		last3D = resp
+		mu.Unlock()
+	})
+	if err := w3.WaitIdle(ctx); err != nil {
+		t.Fatalf("w3 initial WaitIdle: %v", err)
+	}
+	calls3 := WASMCallCount()
+	for range 50 {
+		w3.Orbit(2, 1)
+	}
+	if err := w3.WaitIdle(ctx); err != nil {
+		t.Fatalf("w3 orbit burst WaitIdle: %v", err)
+	}
+	orbitCalls := WASMCallCount() - calls3
+	if orbitCalls >= 15 {
+		t.Fatalf("expected 50 rapid Orbit calls coalesced well below 15 WASM calls, got %d", orbitCalls)
+	}
+	mu.Lock()
+	got3D := last3D
+	mu.Unlock()
+	if !got3D.OK || got3D.State == nil || !got3D.State.CanReset {
+		t.Fatalf("expected valid 3D orbit result with CanReset=true, got %+v", got3D)
+	}
+
+	// Closing mid-burst finishes cleanly with zero hangs.
+	for range 20 {
+		w3.Zoom(1.05, 240, 170)
+	}
+	w3.Close()
+	w3.Close() // idempotent
+	select {
+	case <-w3.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SessionWorker shutdown after Close")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -104,10 +105,23 @@ type wasmEngine struct {
 }
 
 var (
-	engineInst wasmEngine
-	mathCache  = newLRU[mathCacheKey, MathLayout](mathCacheCap)
-	figraCache = newLRU[figraCacheKey, FigraRender](figraCacheCap)
+	engineInst    wasmEngine
+	warmupOnce    sync.Once
+	cacheEpoch    atomic.Uint64
+	wasmCallCount atomic.Int64
+	mathCache     = newLRU[mathCacheKey, MathLayout](mathCacheCap)
+	figraCache    = newLRU[figraCacheKey, FigraRender](figraCacheCap)
 )
+
+// WASMCallCount returns the cumulative number of WASM ABI calls executed.
+func WASMCallCount() int64 { return wasmCallCount.Load() }
+
+// Warmup compiles and instantiates the embedded WASM module on a background goroutine.
+func Warmup() {
+	warmupOnce.Do(func() {
+		go func() { _ = engineInst.init() }()
+	})
+}
 
 func (e *wasmEngine) init() error {
 	e.once.Do(func() {
@@ -223,6 +237,7 @@ func (e *wasmEngine) call(fn api.Function, payload []byte) ([]byte, error) {
 	}
 
 	outRes, err := fn.Call(ctx, uint64(inPtr), uint64(inLen))
+	wasmCallCount.Add(1)
 	if err != nil {
 		return nil, fmt.Errorf("wasm call failed: %w", err)
 	}
@@ -269,6 +284,7 @@ func RenderMath(latex string, displayMode bool, fontSize float32) MathLayout {
 		return cached
 	}
 
+	ep := cacheEpoch.Load()
 	reqBytes, err := json.Marshal(struct {
 		Latex       string  `json:"latex"`
 		DisplayMode bool    `json:"display_mode"`
@@ -289,7 +305,9 @@ func RenderMath(latex string, displayMode bool, fontSize float32) MathLayout {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return MathLayout{OK: false, Error: fmt.Errorf("decode math layout: %w", err).Error()}
 	}
-	mathCache.put(key, out)
+	if cacheEpoch.Load() == ep {
+		mathCache.put(key, out)
+	}
 	return out
 }
 
@@ -312,8 +330,19 @@ func canonicalPaletteKey(palette map[string]string) string {
 	return sb.String()
 }
 
-// ClearCaches drops cached math and Figra render outputs.
+// PeekFigraCache checks whether the Figra render for (dsl, dark, palette)
+// is already cached without invoking the WASM engine.
+func PeekFigraCache(dsl string, dark bool, palette map[string]string) (FigraRender, bool) {
+	theme := "light"
+	if dark {
+		theme = "dark"
+	}
+	return figraCache.get(figraCacheKey{dsl: dsl, theme: theme, paletteKey: canonicalPaletteKey(palette)})
+}
+
+// ClearCaches drops cached math and Figra render outputs without blocking on WASM.
 func ClearCaches() {
+	cacheEpoch.Add(1)
 	mathCache.clear()
 	figraCache.clear()
 }
@@ -330,6 +359,7 @@ func RenderFigra(dsl string, dark bool, palette map[string]string) FigraRender {
 		return cached
 	}
 
+	ep := cacheEpoch.Load()
 	reqBytes, err := json.Marshal(struct {
 		DSL     string            `json:"dsl"`
 		Theme   string            `json:"theme"`
@@ -350,7 +380,9 @@ func RenderFigra(dsl string, dark bool, palette map[string]string) FigraRender {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return FigraRender{OK: false, RuntimeErr: fmt.Sprintf("figra_abi decode: %v", err)}
 	}
-	figraCache.put(key, out)
+	if cacheEpoch.Load() == ep {
+		figraCache.put(key, out)
+	}
 	return out
 }
 

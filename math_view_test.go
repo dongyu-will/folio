@@ -1,13 +1,38 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/ui"
 )
+
+func waitTester(t *testing.T, tester *ui.Tester, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s; texts=%v", desc, tester.Texts())
+}
+
+func accessEnabled(tester *ui.Tester, label string) bool {
+	info, ok := tester.AccessNamed(label)
+	return ok && !info.Disabled
+}
+
+func accessDisabled(tester *ui.Tester, label string) bool {
+	info, ok := tester.AccessNamed(label)
+	return ok && info.Disabled
+}
 
 func TestMathGlyphShapingWithKaTeXFonts(t *testing.T) {
 	ensureMathFontsRegistered()
@@ -79,6 +104,9 @@ func TestMathAndFigraRenderInLightAndDarkModes(t *testing.T) {
 
 	tester := ui.NewTester(app.view, 1280, 800)
 	tester.Frame()
+	waitTester(t, tester, "initial math and Figra render", func() bool {
+		return !tester.HasText("图表加载中…")
+	})
 
 	if !tester.HasText("欧拉公式与衰减正弦") {
 		t.Fatalf("expected note title visible; texts=%v", tester.Texts())
@@ -91,6 +119,9 @@ func TestMathAndFigraRenderInLightAndDarkModes(t *testing.T) {
 	if err := tester.Click("放大 Figra 图表"); err != nil {
 		t.Fatalf("click 放大 Figra 图表: %v", err)
 	}
+	waitTester(t, tester, "Figra preview session ready", func() bool {
+		return accessEnabled(tester, "放大图表")
+	})
 	if app.figraPreview == "" || !tester.HasText("Figra 图表") {
 		t.Fatalf("expected figra preview overlay open; figraPreview=%q texts=%v", app.figraPreview, tester.Texts())
 	}
@@ -98,10 +129,9 @@ func TestMathAndFigraRenderInLightAndDarkModes(t *testing.T) {
 	// Switch to dark mode while preview is open and ensure clean render.
 	app.settings.Appearance = "dark"
 	app.notify()
-	tester.Frame()
-	if !tester.HasText("Figra 图表") {
-		t.Fatalf("expected figra preview overlay visible in dark mode; texts=%v", tester.Texts())
-	}
+	waitTester(t, tester, "Figra dark mode overlay visible", func() bool {
+		return tester.HasText("Figra 图表") && accessEnabled(tester, "放大图表")
+	})
 
 	// Escape closes figra preview overlay cleanly.
 	tester.Key(0, ui.KeyEscape)
@@ -118,6 +148,9 @@ func TestMathAndFigraRenderInLightAndDarkModes(t *testing.T) {
 	app.settings.GraphLayout = notebook.LayoutCards
 	app.notify()
 	tester.Frame()
+	waitTester(t, tester, "outline and card async renders settled", func() bool {
+		return mathfmt.WaitRenderQueueIdle(context.Background()) == nil
+	})
 
 	if u := tester.Untracked(); len(u) > 0 {
 		t.Fatalf("unexpected untracked reads: %v", u)
@@ -154,11 +187,9 @@ func TestInvalidFigraDSLRendersErrorCardSafely(t *testing.T) {
 	app.page = detail
 
 	tester := ui.NewTester(app.view, 1280, 800)
-	tester.Frame()
-
-	if !tester.HasText("Figra 图表语法有误") {
-		t.Fatalf("expected Figra syntax error card; texts=%v", tester.Texts())
-	}
+	waitTester(t, tester, "Figra syntax error card", func() bool {
+		return tester.HasText("Figra 图表语法有误")
+	})
 }
 
 func TestBookMarkdownPreservesMathAndFigra(t *testing.T) {
@@ -257,16 +288,16 @@ func TestInteractiveFigraSessionOverlayControls(t *testing.T) {
 	app.page = detail
 
 	tester := ui.NewTester(app.view, 1280, 800)
-	tester.Frame()
-
-	if !tester.HasText("参数与分步 · 点击交互") {
-		t.Fatalf("expected interactive inline hint on Figra card; texts=%v", tester.Texts())
-	}
+	waitTester(t, tester, "interactive inline hint", func() bool {
+		return tester.HasText("参数与分步 · 点击交互")
+	})
 
 	if err := tester.Click("放大 Figra 图表"); err != nil {
 		t.Fatalf("click 放大 Figra 图表: %v", err)
 	}
-	tester.Frame()
+	waitTester(t, tester, "interactive Figra controls ready", func() bool {
+		return tester.HasText("参数 k") && accessEnabled(tester, "放大图表")
+	})
 
 	for _, want := range []string{
 		"Figra 图表",
@@ -284,37 +315,38 @@ func TestInteractiveFigraSessionOverlayControls(t *testing.T) {
 	if err := tester.Click("下一步"); err != nil {
 		t.Fatalf("click 下一步 (1): %v", err)
 	}
-	tester.Frame()
-	if !tester.HasText("步骤 1 / 2 · 作图") {
-		t.Fatalf("expected step 1 active; texts=%v", tester.Texts())
-	}
+	waitTester(t, tester, "step 1 active", func() bool {
+		return tester.HasText("步骤 1 / 2 · 作图")
+	})
 
 	if err := tester.Click("下一步"); err != nil {
 		t.Fatalf("click 下一步 (2): %v", err)
 	}
-	tester.Frame()
-	if !tester.HasText("步骤 2 / 2 · 点") {
-		t.Fatalf("expected step 2 active; texts=%v", tester.Texts())
-	}
+	waitTester(t, tester, "step 2 active", func() bool {
+		return tester.HasText("步骤 2 / 2 · 点")
+	})
 
 	// Return to showing all steps.
 	if err := tester.Click("全部显示"); err != nil {
 		t.Fatalf("click 全部显示: %v", err)
 	}
-	tester.Frame()
-	if !tester.HasText("全部") {
-		t.Fatalf("expected step filter cleared back to 全部; texts=%v", tester.Texts())
-	}
+	waitTester(t, tester, "step filter cleared", func() bool {
+		return tester.HasText("全部")
+	})
 
 	// Zoom in and reset viewport.
 	if err := tester.Click("放大图表"); err != nil {
 		t.Fatalf("click 放大图表: %v", err)
 	}
-	tester.Frame()
+	waitTester(t, tester, "reset enabled after zoom", func() bool {
+		return accessEnabled(tester, "重置视角")
+	})
 	if err := tester.Click("重置视角"); err != nil {
 		t.Fatalf("click 重置视角: %v", err)
 	}
-	tester.Frame()
+	waitTester(t, tester, "reset disabled after reset", func() bool {
+		return accessDisabled(tester, "重置视角")
+	})
 
 	// Toggle Dark theme while overlay stays open (session preserves state).
 	app.settings.Appearance = "dark"
@@ -368,29 +400,29 @@ func TestInteractiveFigra3DOverlayZoomAndReset(t *testing.T) {
 	app.page = detail
 
 	tester := ui.NewTester(app.view, 1280, 800)
-	tester.Frame()
-
-	if !tester.HasText("3D · 点击交互") {
-		t.Fatalf("expected 3D inline hint on Figra card; texts=%v", tester.Texts())
-	}
+	waitTester(t, tester, "3D inline hint", func() bool {
+		return tester.HasText("3D · 点击交互")
+	})
 
 	if err := tester.Click("放大 Figra 图表"); err != nil {
 		t.Fatalf("click 放大 Figra 图表: %v", err)
 	}
-	tester.Frame()
-
-	if !tester.HasText("拖拽旋转 · 滚轮缩放") {
-		t.Fatalf("expected 3D orbit hint in overlay; texts=%v", tester.Texts())
-	}
+	waitTester(t, tester, "3D orbit overlay ready", func() bool {
+		return tester.HasText("拖拽旋转 · 滚轮缩放") && accessEnabled(tester, "放大图表")
+	})
 
 	if err := tester.Click("放大图表"); err != nil {
 		t.Fatalf("click 放大图表: %v", err)
 	}
-	tester.Frame()
+	waitTester(t, tester, "3D reset enabled after zoom", func() bool {
+		return accessEnabled(tester, "重置视角")
+	})
 	if err := tester.Click("重置视角"); err != nil {
 		t.Fatalf("click 重置视角: %v", err)
 	}
-	tester.Frame()
+	waitTester(t, tester, "3D reset disabled after reset", func() bool {
+		return accessDisabled(tester, "重置视角")
+	})
 
 	tester.Key(0, ui.KeyEscape)
 	tester.Frame()
@@ -469,7 +501,11 @@ func TestStyledSpansWithMathAndDisplayCopyAndOffscreenCache(t *testing.T) {
 	if err := tester.Click("复制 LaTeX"); err != nil {
 		t.Fatalf("click 复制 LaTeX: %v", err)
 	}
-	tester.Frame()
+	waitTester(t, tester, "styled math background renders settled", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		return mathfmt.WaitRenderQueueIdle(ctx) == nil
+	})
 	if !strings.Contains(copied, `\int_0^1 x^2\,dx = \frac{1}{3}`) || !strings.HasPrefix(copied, "$$") {
 		t.Fatalf("unexpected copied display LaTeX: %q", copied)
 	}
@@ -521,7 +557,10 @@ func TestFigraOverlayInitialResetDisabledAndNarrowMobileLayout(t *testing.T) {
 	if err := tester.Click("放大 Figra 图表"); err != nil {
 		t.Fatalf("click 放大 Figra 图表: %v", err)
 	}
-	tester.Frame()
+	waitTester(t, tester, "mobile overlay controls ready", func() bool {
+		_, ok := tester.AccessByRole(ui.RoleSlider, "参数 a")
+		return ok && accessEnabled(tester, "放大图表")
+	})
 
 	// On initial open (with non-zero initial param values), Reset must stay disabled
 	// (no spurious ui.Watch writeback marking session dirty).
@@ -539,18 +578,16 @@ func TestFigraOverlayInitialResetDisabledAndNarrowMobileLayout(t *testing.T) {
 		ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.5, Y: slInfo.Bounds.Y + slInfo.Bounds.H*0.5},
 		ui.Point{X: slInfo.Bounds.X + slInfo.Bounds.W*0.9, Y: slInfo.Bounds.Y + slInfo.Bounds.H*0.5},
 	)
-	tester.Frame()
-	if info, ok = tester.AccessNamed("重置视角"); !ok || info.Disabled {
-		t.Fatalf("expected 重置视角 enabled after slider drag; ok=%v preview=%q info=%+v", ok, app.figraPreview, info)
-	}
+	waitTester(t, tester, "重置视角 enabled after slider drag", func() bool {
+		return accessEnabled(tester, "重置视角")
+	})
 
 	if err := tester.Click("重置视角"); err != nil {
 		t.Fatalf("click 重置视角 after slider drag: %v", err)
 	}
-	tester.Frame()
-	if info, ok = tester.AccessNamed("重置视角"); !ok || !info.Disabled {
-		t.Fatalf("expected 重置视角 disabled again after reset settled (no watcher writeback); ok=%v info=%+v", ok, info)
-	}
+	waitTester(t, tester, "重置视角 disabled again after reset", func() bool {
+		return accessDisabled(tester, "重置视角")
+	})
 
 	for _, want := range []string{"参数 a", "参数 b", "参数 c", "参数 d"} {
 		if !tester.HasText(want) {
@@ -572,5 +609,169 @@ func TestFigraOverlayInitialResetDisabledAndNarrowMobileLayout(t *testing.T) {
 	}
 	if se := tester.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestColdCacheRichBlockAsyncPlaceholderAndSettle(t *testing.T) {
+	mathfmt.ClearCaches()
+	const (
+		inlineExpr  = `\sum_{m=1}^{7} m^2`
+		displayExpr = `\int_0^2 t^3\,dt = 4`
+		figraDSL    = "size 520 340\nrange x -2..2 y -1..4\nparam k = 1 in 0.5..3 step 0.5\nf(x) = k * x^2"
+	)
+	body := "推导 $" + inlineExpr + "$：\n\n$$\n" + displayExpr + "\n$$\n\n```figra\n" + figraDSL + "\n```"
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "cold-math-book",
+		Title: "冷缓存公式笔记",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "冷启动异步渲染", Body: body}},
+	}
+	app := &workspace{store: store}
+	app.settings.Appearance = "light"
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	start := time.Now()
+	tester.Frame()
+	elapsed := time.Since(start)
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("initial cold-cache UI build stalled on WASM: %v", elapsed)
+	}
+	if !tester.HasText("复制 LaTeX") || !tester.HasText("图表加载中…") {
+		t.Fatalf("expected immediate placeholder + 复制 LaTeX on cold cache; texts=%v", tester.Texts())
+	}
+
+	waitTester(t, tester, "cold-cache math and Figra settled", func() bool {
+		_, okI := mathfmt.PeekMathCache(inlineExpr, false, 14.5)
+		_, okD := mathfmt.PeekMathCache(displayExpr, true, 14.5*1.12)
+		_, okF := mathfmt.PeekFigraCache(figraDSL, false, figraPalette(light))
+		return okI && okD && okF && tester.HasText("可调参数 · 点击交互") && !tester.HasText("图表加载中…")
+	})
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestFigraOverlayAsyncPointerBurstAndUnmountCleanup(t *testing.T) {
+	const dsl = "size 560 360\nrange x -4..4 y -3..3\naxes grid=true\nparam k = 1 in 0.5..3 step 0.5\nf(x) = k * x^2"
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "burst-figra-book",
+		Title: "突发拖拽测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "拖拽", Body: "```figra\n" + dsl + "\n```"}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+	app.openFigraPreview(dsl)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	waitTester(t, tester, "Figra overlay session ready for drag burst", func() bool {
+		return accessEnabled(tester, "放大图表")
+	})
+
+	calls0 := mathfmt.WASMCallCount()
+	pt := ui.Point{X: 640, Y: 380}
+	start := time.Now()
+	tester.PressButton(pt, 0, 1)
+	for i := range 50 {
+		tester.MoveTo(ui.Point{X: pt.X + float32(i+1)*2, Y: pt.Y + float32(i%3)})
+	}
+	tester.ReleaseButton(ui.Point{X: pt.X + 100, Y: pt.Y}, 0)
+	burstElapsed := time.Since(start)
+	if burstElapsed >= 250*time.Millisecond {
+		t.Fatalf("50 rapid PointerMove events stalled UI thread: %v", burstElapsed)
+	}
+
+	waitTester(t, tester, "reset enabled after coalesced pointer burst", func() bool {
+		return accessEnabled(tester, "重置视角")
+	})
+	if delta := mathfmt.WASMCallCount() - calls0; delta >= 25 {
+		t.Fatalf("expected 50 rapid drags coalesced (<25 WASM calls), got %d", delta)
+	}
+
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if app.figraPreview != "" {
+		t.Fatalf("expected Escape to close overlay, got %q", app.figraPreview)
+	}
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func BenchmarkColdMathFigraInitialBuild(b *testing.B) {
+	const dsl = "size 520 340\nrange x -2..2 y -1..4\nf(x) = x^2"
+	body := `公式 $\int_0^\pi \sin x\,dx$ 和 $$\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}$$` + "\n\n```figra\n" + dsl + "\n```"
+	book := notebook.Book{
+		ID:    "bench-math-book",
+		Title: "公式基准",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "冷启动", Body: body}},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		mathfmt.ClearCaches()
+		app := &workspace{store: notebook.NewStore(b.TempDir())}
+		app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+		app.selected = "n1"
+		app.page = detail
+		tester := ui.NewTester(app.view, 1280, 800)
+		b.StartTimer()
+		tester.Frame()
+	}
+}
+
+func BenchmarkFigraOverlayPointerBurst(b *testing.B) {
+	const dsl = "size 560 360\nrange x -4..4 y -3..3\naxes grid=true\nf(x) = x^2"
+	book := notebook.Book{
+		ID:    "bench-figra-book",
+		Title: "拖拽基准",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "交互", Body: "```figra\n" + dsl + "\n```"}},
+	}
+	app := &workspace{store: notebook.NewStore(b.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+	app.openFigraPreview(dsl)
+	tester := ui.NewTester(app.view, 1280, 800)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if accessEnabled(tester, "放大图表") {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	pt := ui.Point{X: 640, Y: 380}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		tester.PressButton(pt, 0, 1)
+		for j := range 20 {
+			tester.MoveTo(ui.Point{X: pt.X + float32(j+1), Y: pt.Y + float32((i+j)%3)})
+		}
+		tester.ReleaseButton(ui.Point{X: pt.X + 20, Y: pt.Y}, 0)
 	}
 }

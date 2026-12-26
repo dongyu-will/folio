@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dongyu-will/folio/internal/androidopen"
+	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -103,6 +104,7 @@ func main() {
 		}
 	}
 	if os.Getenv("MYGO_GENERATE") == "" {
+		mathfmt.Warmup()
 		go func() {
 			store.CleanupStaleTempFiles(time.Hour)
 			if runtime.GOOS == "android" {
