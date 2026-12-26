@@ -1191,12 +1191,27 @@ func boolMapSignature(m map[string]bool) uint64 {
 	return h ^ (count * 0xbf58476d1ce4e5b9)
 }
 
+func (a *workspace) invalidateMeasureCacheForRef(ref string) {
+	if ref == "" || len(a.measureCacheByRef) == 0 {
+		return
+	}
+	keys := a.measureCacheByRef[ref]
+	if len(keys) == 0 {
+		return
+	}
+	for _, key := range keys {
+		delete(a.measureCache, key)
+	}
+	delete(a.measureCacheByRef, ref)
+}
+
 func (a *workspace) measureCardCached(n notebook.Note, fixedWidth float32, depth int, hasKids, noHeader bool) cardMeasure {
 	hasDocs := len(a.tree.book.Documents) > 0
-	if a.measureCache == nil || a.measureCacheTreeID != a.tree.id || a.measureCacheMediaRev != a.mediaDimsRev || a.measureCacheHasDocs != hasDocs {
+	if a.measureCache == nil || a.measureCacheTreeID != a.tree.id || a.measureCacheResetRev != a.media.dimsResetRev || a.measureCacheHasDocs != hasDocs {
 		a.measureCache = make(map[cardMeasureKey]cardMeasure, len(a.tree.notes))
+		a.measureCacheByRef = nil
 		a.measureCacheTreeID = a.tree.id
-		a.measureCacheMediaRev = a.mediaDimsRev
+		a.measureCacheResetRev = a.media.dimsResetRev
 		a.measureCacheHasDocs = hasDocs
 	}
 	key := cardMeasureKey{
@@ -1211,6 +1226,20 @@ func (a *workspace) measureCardCached(n notebook.Note, fixedWidth float32, depth
 	}
 	m := a.measureCard(n, fixedWidth, depth, hasKids, noHeader)
 	a.measureCache[key] = m
+	if imgs := noteCardImages(n); len(imgs) > 0 {
+		if a.measureCacheByRef == nil {
+			a.measureCacheByRef = make(map[string][]cardMeasureKey)
+		}
+		for _, ref := range imgs {
+			if ref == "" {
+				continue
+			}
+			keys := a.measureCacheByRef[ref]
+			if !slices.Contains(keys, key) {
+				a.measureCacheByRef[ref] = append(keys, key)
+			}
+		}
+	}
 	return m
 }
 

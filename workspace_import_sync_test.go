@@ -752,11 +752,15 @@ func TestMyGoUpgradeLifecycleMemorySessionAndBars(t *testing.T) {
 	app.setLibrary(lib, b2.ID)
 	app.pdf.cache = map[pageRef]renderedPDFPage{{"doc-2", 3}: {count: 10}}
 	app.pdf.thumbs = map[pageRef]renderedPDFPage{{"doc-2", 3}: {count: 10}}
+	app.media.thumbnails.put(mediaThumbnailKey{"x.png", 256}, ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 10, 10))), thumbnailBudget)
 	app.mediaDims = map[string]image.Point{"x.png": {X: 10, Y: 10}}
 	app.drawing.canvas.hadLiveMarker = true
 	app.releaseMemoryCaches()
-	if app.pdf.cache != nil || app.pdf.thumbs != nil || app.mediaDims != nil || app.drawing.canvas.hadLiveMarker {
-		t.Fatal("expected releaseMemoryCaches to clear cached PDF, media, and drawing buffers")
+	if app.pdf.cache != nil || app.pdf.thumbs != nil || app.media.thumbnails.bytes != 0 || len(app.media.thumbnails.entries) != 0 || app.drawing.canvas.hadLiveMarker {
+		t.Fatal("expected releaseMemoryCaches to clear cached PDF, thumbnail, and drawing buffers")
+	}
+	if got := app.mediaDims["x.png"]; got != image.Pt(10, 10) {
+		t.Fatalf("expected releaseMemoryCaches to retain lightweight mediaDims, got %+v", got)
 	}
 	if app.message != "" {
 		t.Fatalf("expected silent memory eviction, got toast %q", app.message)
