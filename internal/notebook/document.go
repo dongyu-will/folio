@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -81,7 +80,15 @@ func openPDFReader(ctx context.Context, r io.Reader) (*bufio.Reader, error) {
 		}
 	}
 	input := bufio.NewReaderSize(withContextReader(ctx, r), 64<<10)
-	header, _ := input.Peek(1024)
+	header, peekErr := input.Peek(1024)
+	if peekErr != nil && !errors.Is(peekErr, io.EOF) {
+		if errors.Is(peekErr, context.Canceled) || errors.Is(peekErr, context.DeadlineExceeded) ||
+			errors.Is(peekErr, errNoDiskSpace) || errors.Is(peekErr, errArchiveEntryTooLarge) ||
+			errors.Is(peekErr, errArchiveTotalTooLarge) || errors.Is(peekErr, errArchiveSizeMismatch) ||
+			errors.Is(peekErr, zip.ErrFormat) {
+			return nil, peekErr
+		}
+	}
 	if !bytes.Contains(header, []byte("%PDF-")) {
 		return nil, errors.New("文件不包含可读取的 PDF")
 	}
@@ -227,21 +234,25 @@ func (s *Store) importPackagePDFs(ctx context.Context, path string, configs *boo
 			strings.HasPrefix(entry.Name, "__MACOSX/") || strings.HasPrefix(name, "._") {
 			continue
 		}
-		pdfEntries = append(pdfEntries, entry)
-		if entry.UncompressedSize64 > math.MaxUint64-totalExpected {
-			totalExpected = math.MaxUint64
-		} else {
-			totalExpected += entry.UncompressedSize64
+		if entry.UncompressedSize64 > uint64(importMaxEntryBytes) {
+			return nil, errArchiveEntryTooLarge
 		}
+		if entry.UncompressedSize64 > uint64(importMaxArchiveBytes)-totalExpected {
+			return nil, errArchiveTotalTooLarge
+		}
+		pdfEntries = append(pdfEntries, entry)
+		totalExpected += entry.UncompressedSize64
 	}
 	if len(pdfEntries) == 0 {
 		return nil, nil
 	}
+	docsDir := filepath.Join(s.dir, "documents")
 	neededBytes := clampInt64Size(totalExpected)
-	if err := checkAvailableSpace(filepath.Join(s.dir, "documents"), neededBytes); err != nil {
+	if err := checkAvailableSpace(docsDir, neededBytes); err != nil {
 		return nil, err
 	}
 
+	remainingArchive := importMaxArchiveBytes
 	var documents []Document
 	seen := make(map[string]bool)
 	for i, entry := range pdfEntries {
@@ -256,6 +267,11 @@ func (s *Store) importPackagePDFs(ctx context.Context, path string, configs *boo
 		if err != nil {
 			return nil, err
 		}
+		bounded, err := newBoundedZipEntryReader(ctx, entry, file, docsDir, &remainingArchive)
+		if err != nil {
+			_ = file.Close()
+			return nil, fmt.Errorf("无法导入 PDF %s：%w", name, err)
+		}
 		stem := strings.TrimSuffix(name, filepath.Ext(name))
 		title := stem
 		hashNamed := pdfID.MatchString(title)
@@ -263,10 +279,11 @@ func (s *Store) importPackagePDFs(ctx context.Context, path string, configs *boo
 			title = fmt.Sprintf("文档 %d", len(documents)+1)
 		}
 		progressFn := stageProgressFn(onProgress, ImportStageImportPDF, i+1, len(pdfEntries))
-		doc, docMD5, err := s.saveDocument(ctx, file, title, entrySize, progressFn)
+		doc, docMD5, err := s.saveDocument(ctx, bounded, title, entrySize, progressFn)
 		if err := errors.Join(err, file.Close()); err != nil {
 			return nil, fmt.Errorf("无法导入 PDF %s：%w", name, err)
 		}
+		remainingArchive -= bounded.bytesRead()
 		if cfg, ok := configs.matchDocument(stem, docMD5, doc.ID, len(pdfEntries) == 1); ok {
 			if cfg.title != "" && (hashNamed || doc.Title == "") {
 				doc.Title = cfg.title

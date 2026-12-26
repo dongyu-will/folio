@@ -33,14 +33,27 @@ const (
 	importingAttachmentsMessage = "正在加载笔记附件…"
 )
 
+func cleanupQueuedImports(items []queuedImport) {
+	for _, item := range items {
+		if item.cleanup {
+			_ = os.Remove(item.path)
+			_ = os.Remove(filepath.Dir(item.path))
+		} else {
+			cleanupAndroidPickedFiles(item.path)
+		}
+	}
+}
+
 func (a *workspace) cancelImport() {
 	a.importMu.Lock()
 	cancel := a.importCancel
 	a.importCanceled = true
+	dropped := a.importPaths
 	a.importPaths = nil
 	a.importBatchActive = false
 	a.importBatchTotal = 0
 	a.importMu.Unlock()
+	cleanupQueuedImports(dropped)
 	if cancel != nil {
 		cancel()
 	}
@@ -308,8 +321,10 @@ func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
 	previewed := false
 	previewCb := func(preview notebook.ImportResult) {
 		a.updateUI(func() {
-			before, beforeBook = notebook.Library{Books: a.books}, a.bookID
-			previewed = true
+			if !previewed {
+				before, beforeBook = notebook.Library{Books: slices.Clone(a.books)}, a.bookID
+				previewed = true
+			}
 			a.setLibrary(preview.Library, preview.BookID)
 			a.showProgressAction(importingAttachmentsMessage, "取消", a.cancelImport)
 		})
@@ -357,12 +372,14 @@ func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
 		})
 	}
 	cancel()
+	var dropped []queuedImport
 	a.importMu.Lock()
 	a.importCancel = nil
 	wasCanceled := a.importCanceled || errors.Is(err, context.Canceled)
 	batchActive := a.importBatchActive
 	moreQueued := len(a.importPaths) > 0
 	if wasCanceled {
+		dropped = a.importPaths
 		a.importPaths = nil
 		a.importBatchActive = false
 		a.importBatchTotal = 0
@@ -391,6 +408,7 @@ func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
 		a.importBatchFirstErr = nil
 	}
 	a.importMu.Unlock()
+	cleanupQueuedImports(dropped)
 
 	return func() {
 		if wasCanceled {
@@ -709,12 +727,7 @@ func (a *workspace) flushImports() {
 					a.importingPath = ""
 				}
 				a.importMu.Unlock()
-				if item.cleanup {
-					_ = os.Remove(item.path)
-					_ = os.Remove(filepath.Dir(item.path))
-				} else {
-					cleanupAndroidPickedFiles(item.path)
-				}
+				cleanupQueuedImports([]queuedImport{item})
 			}()
 			return a.importPathWithOptions(item.path, item.cleanup || isAndroidPickedCacheFile(runtime.GOOS, item.path, androidCacheDirs()))
 		})

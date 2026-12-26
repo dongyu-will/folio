@@ -339,19 +339,27 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			opts.Preview(ImportResult{Library: library, BookID: books[0].ID})
 		}
 	}
-	books, files, configs, err := readMarginNoteWithCtx(opts.Ctx, path, s.inkRenderer, sink, showText, opts.OnProgress)
+	books, files, configs, err := readMarginNoteWithCtx(opts.Ctx, path, s.dir, s.inkRenderer, sink, showText, opts.OnProgress)
 	if err != nil {
 		return ImportResult{}, err
 	}
 
+	var preImportBooks []Book
+	var hasPreImportSnapshot bool
 	needPDFs := false
 	if format == ".marginpkg" {
-		if !existingOnly {
+		if snapshot, snapErr := s.Read(); snapErr == nil {
+			preImportBooks = snapshot.Books
+			hasPreImportSnapshot = true
+			if !existingOnly {
+				needPDFs = true
+			} else {
+				needPDFs = slices.ContainsFunc(books, func(b Book) bool {
+					return indexBook(&snapshot, b.ID) >= 0
+				})
+			}
+		} else if !existingOnly {
 			needPDFs = true
-		} else if snapshot, snapErr := s.Read(); snapErr == nil {
-			needPDFs = slices.ContainsFunc(books, func(b Book) bool {
-				return indexBook(&snapshot, b.ID) >= 0
-			})
 		}
 	}
 	if needPDFs {
@@ -360,6 +368,8 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			s.mu.Lock()
 			if lib, readErr := s.read(); readErr == nil {
 				s.gcDocuments(lib.Books)
+			} else if hasPreImportSnapshot {
+				s.gcDocuments(preImportBooks)
 			}
 			s.mu.Unlock()
 			return ImportResult{}, err
@@ -375,8 +385,12 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 
 	library, err := s.read()
 	if err != nil {
+		if needPDFs && hasPreImportSnapshot {
+			s.gcDocuments(preImportBooks)
+		}
 		return ImportResult{}, err
 	}
+	persistedBooks := slices.Clone(library.Books)
 	result := ImportResult{BookID: books[0].ID}
 	dirty := make(map[string]bool)
 	var staleBookFiles []string
@@ -431,15 +445,24 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	if changed {
 		if len(files) > 0 {
 			if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
+				if needPDFs {
+					s.gcDocuments(persistedBooks)
+				}
 				return ImportResult{}, err
 			}
 			for name, data := range files {
 				if _, err := writeImmutableFile(s.MediaPath(name), data); err != nil {
+					if needPDFs {
+						s.gcDocuments(persistedBooks)
+					}
 					return ImportResult{}, err
 				}
 			}
 		}
 		if err := s.writeAllShards(library, dirty); err != nil {
+			if needPDFs {
+				s.gcDocuments(persistedBooks)
+			}
 			return ImportResult{}, err
 		}
 		for _, oldFile := range staleBookFiles {
@@ -1404,6 +1427,8 @@ func writeAtomicFile(path, pattern string, data []byte, sync bool) error {
 	return os.Rename(tmpName, path)
 }
 
+var osTempDirFn = os.TempDir
+
 // CleanupStaleTempFiles removes leftover temporary files created by aborted
 // imports or atomic writes older than maxAge.
 func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
@@ -1447,6 +1472,27 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 			}
 			if !info.ModTime().After(cutoff) {
 				_ = os.Remove(filepath.Join(dir, name))
+			}
+		}
+	}
+	// Sweep legacy .marginnotes temp databases created in os.TempDir() by earlier versions.
+	if tmpDir := osTempDirFn(); tmpDir != "" {
+		if entries, err := os.ReadDir(tmpDir); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				name := entry.Name()
+				if !strings.HasPrefix(name, "mgnote-import-") || !strings.HasSuffix(name, ".sqlite") {
+					continue
+				}
+				info, err := entry.Info()
+				if err != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				if !info.ModTime().After(cutoff) {
+					_ = os.Remove(filepath.Join(tmpDir, name))
+				}
 			}
 		}
 	}

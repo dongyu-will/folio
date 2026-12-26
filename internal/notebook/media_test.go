@@ -1295,7 +1295,7 @@ func TestSourceRefCountingAndDynamicTimeout(t *testing.T) {
 	if media.sources["shared-img"].rem.Load() != 2 || media.sources["unique-img"].rem.Load() != 1 {
 		t.Fatalf("unexpected refcounts: shared=%d unique=%d", media.sources["shared-img"].rem.Load(), media.sources["unique-img"].rem.Load())
 	}
-	attachNotesParallel(notes, media)
+	attachNotesParallel(context.Background(), notes, media)
 	if media.err() != nil {
 		t.Fatal(media.err())
 	}

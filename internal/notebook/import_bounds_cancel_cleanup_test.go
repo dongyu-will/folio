@@ -1,0 +1,459 @@
+package notebook
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCheckAvailableSpaceEnforcesReserveOnNonPositiveNeeded(t *testing.T) {
+	origSpace := availableSpaceFn
+	t.Cleanup(func() { availableSpaceFn = origSpace })
+
+	dir := t.TempDir()
+	availableSpaceFn = func(string) (int64, error) { return minFreeSpaceReserve - 1, nil }
+	if err := CheckAvailableSpace(dir, 0); !errors.Is(err, errNoDiskSpace) {
+		t.Fatalf("expected errNoDiskSpace for needed=0 below reserve, got: %v", err)
+	}
+	if err := CheckAvailableSpace(dir, -1); !errors.Is(err, errNoDiskSpace) {
+		t.Fatalf("expected errNoDiskSpace for needed=-1 below reserve, got: %v", err)
+	}
+
+	availableSpaceFn = func(string) (int64, error) { return minFreeSpaceReserve, nil }
+	if err := CheckAvailableSpace(dir, 0); err != nil {
+		t.Fatalf("expected nil for needed=0 at reserve, got: %v", err)
+	}
+	if err := CheckAvailableSpace(dir, -1); err != nil {
+		t.Fatalf("expected nil for needed=-1 at reserve, got: %v", err)
+	}
+}
+
+func buildTestMarginPkg(t *testing.T, dbBytes []byte, pdfName string, pdfBytes []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	if len(dbBytes) > 0 {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "notes.marginnotes", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(dbBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pdfName != "" && len(pdfBytes) > 0 {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: pdfName, Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(pdfBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// patchZipUncompressedSize rewrites the uncompressed size field in the central
+// directory header so archive/zip observes the forged UncompressedSize64 while
+// still streaming the full compressed payload.
+func patchZipUncompressedSize(t *testing.T, data []byte, targetName string, forgedSize uint32) []byte {
+	t.Helper()
+	out := append([]byte(nil), data...)
+	patchedCD := 0
+
+	// Patch central directory headers (PK\x01\x02)
+	for i := 0; i+46 <= len(out); i++ {
+		if out[i] == 'P' && out[i+1] == 'K' && out[i+2] == 1 && out[i+3] == 2 {
+			nameLen := int(binary.LittleEndian.Uint16(out[i+28 : i+30]))
+			if i+46+nameLen <= len(out) && string(out[i+46:i+46+nameLen]) == targetName {
+				binary.LittleEndian.PutUint32(out[i+24:i+28], forgedSize)
+				patchedCD++
+			}
+		}
+	}
+	if patchedCD == 0 {
+		t.Fatalf("failed to patch zip entry %q", targetName)
+	}
+	return out
+}
+
+func TestBoundedZipExtractionRejectsZeroSizeAndSpoofedHeaders(t *testing.T) {
+	if importMaxEntryBytes <= 512<<20 || importMaxArchiveBytes <= 512<<20 {
+		t.Fatalf("expected hard archive caps > 512 MiB, got entry=%d archive=%d", importMaxEntryBytes, importMaxArchiveBytes)
+	}
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "sample.marginnotes")
+	createTestMarginDB(t, dbPath, "topic-1", "测试笔记本", []struct{ id, title, body, parent, links string }{
+		{id: "n1", title: "节点一", body: strings.Repeat("内容测试", 256)},
+	}, nil)
+	dbBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdfBytes := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("A"), 16<<10)...)
+	pdfBytes = append(pdfBytes, []byte("\n%%EOF\n")...)
+
+	t.Run("bounded reader enforces zero-size dynamic disk cap and spoofed size mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		origSpace := availableSpaceFn
+		availableSpaceFn = func(string) (int64, error) { return minFreeSpaceReserve + 1024, nil }
+		t.Cleanup(func() { availableSpaceFn = origSpace })
+
+		rem := importMaxArchiveBytes
+		zeroEntry := &zip.File{FileHeader: zip.FileHeader{Name: "notes.marginnotes", UncompressedSize64: 0}}
+		br, err := newBoundedZipEntryReader(context.Background(), zeroEntry, bytes.NewReader(bytes.Repeat([]byte("A"), 4096)), dir, &rem)
+		if err != nil {
+			t.Fatalf("unexpected setup error: %v", err)
+		}
+		var out bytes.Buffer
+		_, copyErr := out.ReadFrom(br)
+		if !errors.Is(copyErr, errNoDiskSpace) {
+			t.Fatalf("expected errNoDiskSpace when zero-size stream exceeds dynamic disk cap, got: %v", copyErr)
+		}
+		if out.Len() > 1024 {
+			t.Fatalf("expected bounded reader to stop at dynamic cap 1024, wrote %d bytes", out.Len())
+		}
+
+		availableSpaceFn = func(string) (int64, error) { return 1 << 30, nil }
+		spoofEntry := &zip.File{FileHeader: zip.FileHeader{Name: "book.pdf", UncompressedSize64: 64}}
+		br2, err := newBoundedZipEntryReader(context.Background(), spoofEntry, bytes.NewReader(bytes.Repeat([]byte("B"), 4096)), dir, &rem)
+		if err != nil {
+			t.Fatalf("unexpected setup error: %v", err)
+		}
+		out.Reset()
+		_, copyErr = out.ReadFrom(br2)
+		if !errors.Is(copyErr, errArchiveSizeMismatch) {
+			t.Fatalf("expected errArchiveSizeMismatch when stream exceeds declared size, got: %v", copyErr)
+		}
+		if out.Len() > 64 {
+			t.Fatalf("expected bounded reader to stop at declared size 64, wrote %d bytes", out.Len())
+		}
+	})
+
+	t.Run("zero-size marginnotes below reserve fails disk space check", func(t *testing.T) {
+		origSpace := availableSpaceFn
+		availableSpaceFn = func(string) (int64, error) { return minFreeSpaceReserve - 1, nil }
+		t.Cleanup(func() { availableSpaceFn = origSpace })
+
+		pkg := patchZipUncompressedSize(t, buildTestMarginPkg(t, dbBytes, "", nil), "notes.marginnotes", 0)
+		pkgPath := filepath.Join(t.TempDir(), "zero-db.marginpkg")
+		if err := os.WriteFile(pkgPath, pkg, 0600); err != nil {
+			t.Fatal(err)
+		}
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(pkgPath); !errors.Is(err, errNoDiskSpace) {
+			t.Fatalf("expected errNoDiskSpace for zero-size .marginnotes below reserve, got: %v", err)
+		}
+		entries, _ := os.ReadDir(store.dir)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".mgnote-import-") {
+				t.Fatalf("expected partial temp db cleaned up, found %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("spoofed small marginnotes fails cleanly without leaving temp db", func(t *testing.T) {
+		origSpace := availableSpaceFn
+		availableSpaceFn = func(string) (int64, error) { return 1 << 30, nil }
+		t.Cleanup(func() { availableSpaceFn = origSpace })
+
+		pkg := patchZipUncompressedSize(t, buildTestMarginPkg(t, dbBytes, "", nil), "notes.marginnotes", 64)
+		pkgPath := filepath.Join(t.TempDir(), "spoof-db.marginpkg")
+		if err := os.WriteFile(pkgPath, pkg, 0600); err != nil {
+			t.Fatal(err)
+		}
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(pkgPath); !errors.Is(err, errArchiveSizeMismatch) && !errors.Is(err, zip.ErrFormat) {
+			t.Fatalf("expected errArchiveSizeMismatch or zip.ErrFormat for spoofed .marginnotes, got: %v", err)
+		}
+		entries, _ := os.ReadDir(store.dir)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".mgnote-import-") {
+				t.Fatalf("expected partial temp db cleaned up, found %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("zero-size PDF below reserve fails disk space check and leaves no orphans", func(t *testing.T) {
+		origSpace := availableSpaceFn
+		availableSpaceFn = func(dir string) (int64, error) {
+			if strings.HasSuffix(dir, "documents") {
+				return minFreeSpaceReserve - 1, nil
+			}
+			return 1 << 30, nil
+		}
+		t.Cleanup(func() { availableSpaceFn = origSpace })
+
+		pkg := patchZipUncompressedSize(t, buildTestMarginPkg(t, dbBytes, "book.pdf", pdfBytes), "book.pdf", 0)
+		pkgPath := filepath.Join(t.TempDir(), "zero-pdf.marginpkg")
+		if err := os.WriteFile(pkgPath, pkg, 0600); err != nil {
+			t.Fatal(err)
+		}
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(pkgPath); !errors.Is(err, errNoDiskSpace) {
+			t.Fatalf("expected errNoDiskSpace for zero-size PDF below reserve, got: %v", err)
+		}
+		docs, _ := os.ReadDir(filepath.Join(store.dir, "documents"))
+		if len(docs) != 0 {
+			t.Fatalf("expected no leaked PDF or temp files in documents/, found %d", len(docs))
+		}
+	})
+
+	t.Run("spoofed small PDF fails cleanly and leaves no orphans", func(t *testing.T) {
+		origSpace := availableSpaceFn
+		availableSpaceFn = func(string) (int64, error) { return 1 << 30, nil }
+		t.Cleanup(func() { availableSpaceFn = origSpace })
+
+		pkg := patchZipUncompressedSize(t, buildTestMarginPkg(t, dbBytes, "book.pdf", pdfBytes), "book.pdf", 32)
+		pkgPath := filepath.Join(t.TempDir(), "spoof-pdf.marginpkg")
+		if err := os.WriteFile(pkgPath, pkg, 0600); err != nil {
+			t.Fatal(err)
+		}
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(pkgPath); !errors.Is(err, errArchiveSizeMismatch) && !errors.Is(err, zip.ErrFormat) {
+			t.Fatalf("expected errArchiveSizeMismatch or zip.ErrFormat for spoofed PDF, got: %v", err)
+		}
+		docs, _ := os.ReadDir(filepath.Join(store.dir, "documents"))
+		if len(docs) != 0 {
+			t.Fatalf("expected no leaked PDF in documents/, found %d", len(docs))
+		}
+	})
+
+	t.Run("entry exceeding importMaxEntryBytes fails cleanly", func(t *testing.T) {
+		origEntryCap := importMaxEntryBytes
+		importMaxEntryBytes = int64(len(pdfBytes) - 1)
+		t.Cleanup(func() { importMaxEntryBytes = origEntryCap })
+		origSpace := availableSpaceFn
+		availableSpaceFn = func(string) (int64, error) { return 1 << 30, nil }
+		t.Cleanup(func() { availableSpaceFn = origSpace })
+
+		pkg := buildTestMarginPkg(t, dbBytes, "book.pdf", pdfBytes)
+		pkgPath := filepath.Join(t.TempDir(), "huge-pdf.marginpkg")
+		if err := os.WriteFile(pkgPath, pkg, 0600); err != nil {
+			t.Fatal(err)
+		}
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(pkgPath); !errors.Is(err, errArchiveEntryTooLarge) {
+			t.Fatalf("expected errArchiveEntryTooLarge, got: %v", err)
+		}
+	})
+}
+
+func TestCancelStopsAttachNotesAndInkSubprocessPromptly(t *testing.T) {
+	t.Run("attachNotesParallel stops when ctx is canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		media := newMediaImportWithCtx(ctx, "", nil)
+		media.sources["img"] = &sourceBlob{data: makePNG(t, 8, 8, 1)}
+		notes := make([]rawSourceNote, 20)
+		for i := range notes {
+			notes[i] = rawSourceNote{
+				note: sourceNote{Note: Note{ID: fmt.Sprintf("n%d", i)}},
+				clip: map[string]any{"paint": "img"},
+			}
+		}
+		attachNotesParallel(ctx, notes, media)
+		for i, n := range notes {
+			if n.note.Clip != "" {
+				t.Fatalf("expected note %d not to be attached after cancel, got clip=%q", i, n.note.Clip)
+			}
+		}
+	})
+
+	t.Run("renderInkCandidate cancels running m.ink subprocess", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell script test")
+		}
+		script := filepath.Join(t.TempDir(), "slow-ink.sh")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 10\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		media := newMediaImportWithCtx(ctx, script, nil)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		pngBytes, rgba := media.renderInkCandidate([]byte("not-a-pkdrawing"), 100, 100, 100, true)
+		elapsed := time.Since(start)
+		if pngBytes != nil || rgba != nil {
+			t.Fatalf("expected nil output on canceled ink subprocess, got png=%d rgba=%v", len(pngBytes), rgba != nil)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("expected canceled m.ink subprocess to exit promptly, took %v", elapsed)
+		}
+	})
+
+	t.Run("renderInkMemoized unblocks waiter on ctx cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		media := newMediaImportWithCtx(ctx, "", nil)
+		key := inkCacheKey{width: 10, height: 10, pixels: 10}
+		media.inkCache = map[inkCacheKey]*inkCacheEntry{
+			key: {ready: make(chan struct{})},
+		}
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		res := media.renderInkMemoized(key, []byte("x"), 10, 10, 10)
+		if res != nil {
+			t.Fatalf("expected nil result on canceled memoized wait, got %d bytes", len(res))
+		}
+		if time.Since(start) > time.Second {
+			t.Fatalf("expected memoized waiter to unblock promptly")
+		}
+	})
+
+	t.Run("acquireLargeCanvas unblocks on ctx cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		media := newMediaImportWithCtx(ctx, "", nil)
+		media.largeCanvasSem = make(chan struct{}, 1)
+		media.largeCanvasSem <- struct{}{}
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		_, ok := media.acquireLargeCanvas(largeCanvasPixels + 1)
+		if ok {
+			t.Fatal("expected acquireLargeCanvas to return false when canceled")
+		}
+		if time.Since(start) > time.Second {
+			t.Fatalf("expected acquireLargeCanvas to unblock promptly")
+		}
+	})
+}
+
+func TestCleanupStaleTempFilesSweepsStoreImportAndLegacyTempDir(t *testing.T) {
+	storeDir := t.TempDir()
+	fakeTmpDir := t.TempDir()
+	origTempDir := osTempDirFn
+	osTempDirFn = func() string { return fakeTmpDir }
+	t.Cleanup(func() { osTempDirFn = origTempDir })
+
+	store := NewStore(storeDir)
+	staleStoreDB := filepath.Join(storeDir, ".mgnote-import-stale.sqlite")
+	freshStoreDB := filepath.Join(storeDir, ".mgnote-import-fresh.sqlite")
+	staleLegacyDB := filepath.Join(fakeTmpDir, "mgnote-import-legacy-stale.sqlite")
+	freshLegacyDB := filepath.Join(fakeTmpDir, "mgnote-import-legacy-fresh.sqlite")
+	unrelatedTmp := filepath.Join(fakeTmpDir, "other-app.sqlite")
+
+	for _, p := range []string{staleStoreDB, freshStoreDB, staleLegacyDB, freshLegacyDB, unrelatedTmp} {
+		if err := os.WriteFile(p, []byte("tmp"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staleTime := time.Now().Add(-2 * time.Hour)
+	for _, p := range []string{staleStoreDB, staleLegacyDB, unrelatedTmp} {
+		if err := os.Chtimes(p, staleTime, staleTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store.CleanupStaleTempFiles(time.Hour)
+
+	for _, removed := range []string{staleStoreDB, staleLegacyDB} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected stale temp %s removed, err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{freshStoreDB, freshLegacyDB, unrelatedTmp} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved, err=%v", kept, err)
+		}
+	}
+}
+
+func TestImportFileOrphanPDFCleanupOnReadOrWriteShardFailure(t *testing.T) {
+	origSpace := availableSpaceFn
+	availableSpaceFn = func(string) (int64, error) { return 1 << 30, nil }
+	t.Cleanup(func() { availableSpaceFn = origSpace })
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "book.marginnotes")
+	createTestMarginDB(t, dbPath, "topic-orphan", "孤儿测试", []struct{ id, title, body, parent, links string }{
+		{id: "n1", title: "标题", body: "正文"},
+	}, nil)
+	dbBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPDF := []byte("%PDF-1.7\n% new package pdf\n%%EOF\n")
+	newPDFID := fmt.Sprintf("%x", sha256.Sum256(newPDF))
+	pkgPath := filepath.Join(tmp, "pkg.marginpkg")
+	if err := os.WriteFile(pkgPath, buildTestMarginPkg(t, dbBytes, "attached.pdf", newPDF), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	existingPDF := []byte("%PDF-1.7\n% existing library pdf\n%%EOF\n")
+	existingPDFPath := filepath.Join(tmp, "existing.pdf")
+	if err := os.WriteFile(existingPDFPath, existingPDF, 0600); err != nil {
+		t.Fatal(err)
+	}
+	existingPDFID := fmt.Sprintf("%x", sha256.Sum256(existingPDF))
+
+	t.Run("writeAllShards failure removes newly written PDF", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX directory permission test")
+		}
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(existingPDFPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(store.booksDir(), 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(store.booksDir(), 0700) })
+
+		if _, err := store.Import(pkgPath); err == nil {
+			t.Fatal("expected writeAllShards to fail on read-only books dir")
+		}
+		if _, err := os.Stat(store.DocumentPath(newPDFID)); !os.IsNotExist(err) {
+			t.Fatalf("expected newly extracted unreferenced PDF %s removed after writeAllShards failure, stat err=%v", newPDFID, err)
+		}
+		if _, err := os.Stat(store.DocumentPath(existingPDFID)); err != nil {
+			t.Fatalf("expected existing referenced PDF %s preserved, err=%v", existingPDFID, err)
+		}
+	})
+
+	t.Run("read failure after importPackagePDFs removes newly written PDF", func(t *testing.T) {
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(existingPDFPath); err != nil {
+			t.Fatal(err)
+		}
+		corrupted := false
+		_, err := store.ImportWithOptions(pkgPath, ImportOptions{
+			OnProgress: func(p ImportProgress) {
+				if !corrupted && p.Stage == ImportStageImportPDF && p.Done > 0 {
+					corrupted = true
+					_ = os.WriteFile(store.indexPath(), []byte("{corrupt json"), 0600)
+				}
+			},
+		})
+		if err == nil {
+			t.Fatal("expected import to fail when s.read() encounters corrupt index.json")
+		}
+		if _, err := os.Stat(store.DocumentPath(newPDFID)); !os.IsNotExist(err) {
+			t.Fatalf("expected newly extracted unreferenced PDF %s removed after s.read() failure, stat err=%v", newPDFID, err)
+		}
+		if _, err := os.Stat(store.DocumentPath(existingPDFID)); err != nil {
+			t.Fatalf("expected existing referenced PDF %s preserved, err=%v", existingPDFID, err)
+		}
+	})
+}

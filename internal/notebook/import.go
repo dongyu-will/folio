@@ -90,6 +90,100 @@ func (c *contextReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+var (
+	importMaxEntryBytes   int64 = 4 << 30
+	importMaxArchiveBytes int64 = 8 << 30
+
+	errArchiveEntryTooLarge = errors.New("压缩包内的单个文件体积超出安全上限，已取消导入")
+	errArchiveTotalTooLarge = errors.New("压缩包解压后的总大小超出安全上限，已取消导入")
+	errArchiveSizeMismatch  = errors.New("压缩包文件大小声明异常或已损坏，已取消导入")
+)
+
+type boundedReader struct {
+	r        io.Reader
+	limit    int64
+	read     int64
+	limitErr error
+	exceeded bool
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.exceeded {
+		return 0, b.limitErr
+	}
+	n, err := b.r.Read(p)
+	if n > 0 {
+		b.read += int64(n)
+		if b.read > b.limit {
+			excess := b.read - b.limit
+			n -= int(excess)
+			b.read = b.limit
+			b.exceeded = true
+			return n, b.limitErr
+		}
+	}
+	return n, err
+}
+
+func (b *boundedReader) bytesRead() int64 {
+	return b.read
+}
+
+// newBoundedZipEntryReader wraps src with context cancellation and a hard read cap.
+// When entry.UncompressedSize64 > 0, it rejects streams exceeding the declared size
+// or entry/archive limits. When UncompressedSize64 == 0, it derives a dynamic cap
+// from available disk space minus minFreeSpaceReserve, bounded by entry/archive caps.
+func newBoundedZipEntryReader(ctx context.Context, entry *zip.File, src io.Reader, targetDir string, remainingArchive *int64) (*boundedReader, error) {
+	archiveRem := importMaxArchiveBytes
+	if remainingArchive != nil {
+		archiveRem = *remainingArchive
+	}
+	if archiveRem < 0 {
+		return nil, errArchiveTotalTooLarge
+	}
+
+	var limit int64
+	var limitErr error
+	if entry != nil && entry.UncompressedSize64 > 0 {
+		if entry.UncompressedSize64 > uint64(importMaxEntryBytes) {
+			return nil, errArchiveEntryTooLarge
+		}
+		declared := int64(entry.UncompressedSize64)
+		if declared > archiveRem {
+			return nil, errArchiveTotalTooLarge
+		}
+		limit = declared
+		limitErr = errArchiveSizeMismatch
+	} else {
+		limit = importMaxEntryBytes
+		limitErr = errArchiveEntryTooLarge
+		if archiveRem < limit {
+			limit = archiveRem
+			limitErr = errArchiveTotalTooLarge
+		}
+		if avail, err := availableSpaceFn(targetDir); err == nil {
+			if avail < minFreeSpaceReserve {
+				return nil, fmt.Errorf("%w（至少需要 %s，当前剩余 %s）", errNoDiskSpace, formatSpaceBytes(minFreeSpaceReserve), formatSpaceBytes(avail))
+			}
+			diskCap := avail - minFreeSpaceReserve
+			if diskCap < limit {
+				limit = diskCap
+				limitErr = errNoDiskSpace
+			}
+		}
+	}
+
+	readLimit := limit + 1
+	if limit == math.MaxInt64 {
+		readLimit = math.MaxInt64
+	}
+	return &boundedReader{
+		r:        io.LimitReader(withContextReader(ctx, src), readLimit),
+		limit:    limit,
+		limitErr: limitErr,
+	}, nil
+}
+
 var backupSuffix = regexp.MustCompile(`\s*\(\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d\)$`)
 
 type Book struct {
@@ -169,7 +263,7 @@ func stageProgressFn(onProgress func(ImportProgress), stage ImportStage, index, 
 	}
 }
 
-func readMarginNoteWithCtx(ctx context.Context, path, ink string, sink mediaSink, preview func([]Book), onProgress func(ImportProgress)) ([]Book, map[string][]byte, *bookConfigIndex, error) {
+func readMarginNoteWithCtx(ctx context.Context, path, tempDir, ink string, sink mediaSink, preview func([]Book), onProgress func(ImportProgress)) ([]Book, map[string][]byte, *bookConfigIndex, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -195,7 +289,7 @@ func readMarginNoteWithCtx(ctx context.Context, path, ink string, sink mediaSink
 				preview(combined)
 			}
 		}
-		media := newMediaImport(ink, sink)
+		media := newMediaImportWithCtx(ctx, ink, sink)
 		topics, rawNotes, configs, err := loadMarginSQLite(ctx, dbPath, dbSize, media, showText)
 		if format != ".marginnotes" {
 			_ = os.Remove(dbPath)
@@ -213,14 +307,14 @@ func readMarginNoteWithCtx(ctx context.Context, path, ink string, sink mediaSink
 		}
 		media.countInkRefs(rawNotes)
 		media.countSourceRefs(rawNotes)
-		attachNotesParallel(rawNotes, media)
+		attachNotesParallel(ctx, rawNotes, media)
 		attachErr := media.err()
 		media.releaseTransient()
-		if attachErr != nil {
-			return nil, nil, nil, fmt.Errorf("无法保存笔记附件：%w", attachErr)
-		}
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
+		}
+		if attachErr != nil {
+			return nil, nil, nil, fmt.Errorf("无法保存笔记附件：%w", attachErr)
 		}
 		books := assembleBooks(topics, rawNotes, digest, source, mediaVersion(media.ink))
 		if len(books) == 0 {
@@ -280,19 +374,32 @@ func readMarginNoteWithCtx(ctx context.Context, path, ink string, sink mediaSink
 		byTitle: make(map[string]bookConfig),
 	}
 
+	extractDir := tempDir
+	if extractDir == "" {
+		extractDir = os.TempDir()
+	} else if err := os.MkdirAll(extractDir, 0700); err != nil {
+		return nil, nil, nil, mapDiskSpaceError(err)
+	}
+	remainingArchive := importMaxArchiveBytes
+
 	for _, entry := range dbEntries {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
 		uncompressedSize := entryUncompressedSize(entry)
-		if err := checkAvailableSpace(os.TempDir(), uncompressedSize); err != nil {
+		if err := checkAvailableSpace(extractDir, uncompressedSize); err != nil {
 			return nil, nil, nil, err
 		}
 		read, err := entry.Open()
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		temp, err := os.CreateTemp("", "mgnote-import-*.sqlite")
+		bounded, err := newBoundedZipEntryReader(ctx, entry, read, extractDir, &remainingArchive)
+		if err != nil {
+			_ = read.Close()
+			return nil, nil, nil, err
+		}
+		temp, err := os.CreateTemp(extractDir, ".mgnote-import-*.sqlite")
 		if err != nil {
 			_ = read.Close()
 			return nil, nil, nil, mapDiskSpaceError(err)
@@ -301,12 +408,13 @@ func readMarginNoteWithCtx(ctx context.Context, path, ink string, sink mediaSink
 		hash := sha256.New()
 		progressFn := stageProgressFn(onProgress, ImportStageExtractDB, 0, 0)
 		buf := make([]byte, copyBufferSize)
-		n, copyErr := io.CopyBuffer(io.MultiWriter(temp, hash), newProgressReader(withContextReader(ctx, read), uncompressedSize, progressFn), buf)
+		n, copyErr := io.CopyBuffer(io.MultiWriter(temp, hash), newProgressReader(bounded, uncompressedSize, progressFn), buf)
 		closeErr := errors.Join(temp.Close(), read.Close())
 		if err := mapDiskSpaceError(errors.Join(copyErr, closeErr)); err != nil {
 			_ = os.Remove(tempPath)
 			return nil, nil, nil, err
 		}
+		remainingArchive -= bounded.bytesRead()
 		digest := hex.EncodeToString(hash.Sum(nil))
 		books, files, configs, err := loadSingleDB(tempPath, n, digest, allBooks)
 		_ = os.Remove(tempPath)
@@ -436,14 +544,17 @@ func importRenderWorkers() int {
 	return n
 }
 
-func attachNotesParallel(rawNotes []rawSourceNote, media *mediaImport) {
+func attachNotesParallel(ctx context.Context, rawNotes []rawSourceNote, media *mediaImport) {
 	if len(rawNotes) == 0 {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	workers := min(importRenderWorkers(), len(rawNotes))
 	if workers <= 1 {
 		for i := range rawNotes {
-			if media.err() != nil {
+			if ctx.Err() != nil || media.err() != nil {
 				break
 			}
 			rawNotes[i].note.sketchOrDummyOnly = media.attachParsed(&rawNotes[i].note.Note, rawNotes[i].clip, rawNotes[i].blocks)
@@ -461,7 +572,7 @@ func attachNotesParallel(rawNotes []rawSourceNote, media *mediaImport) {
 		go func() {
 			defer wg.Done()
 			for {
-				if media.err() != nil {
+				if ctx.Err() != nil || media.err() != nil {
 					return
 				}
 				idx := int(next.Add(1) - 1)
