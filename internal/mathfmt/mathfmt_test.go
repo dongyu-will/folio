@@ -382,7 +382,7 @@ func TestParserFixesTildeFenceTightCurrencySizeAndLinearUnclosed(t *testing.T) {
 
 	// 4. Thousands of unclosed $$ blocks remain strictly linear without panicking or stalling.
 	var sb strings.Builder
-	for i := 0; i < 2000; i++ {
+	for range 2000 {
 		sb.WriteString("$$\nunclosed formula\n")
 	}
 	unclosedBlocks := ParseBlocks(sb.String())

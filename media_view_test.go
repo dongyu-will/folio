@@ -365,7 +365,7 @@ func makeImageHeavyBook(t testing.TB, store *notebook.Store, count int) (noteboo
 	notes := make([]notebook.Note, 0, count+1)
 	kids := make([]string, 0, count)
 	refs := make([]string, 0, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		hex := strings.Repeat("0", 60) + string([]byte{
 			"0123456789abcdef"[(i>>12)&0xf],
 			"0123456789abcdef"[(i>>8)&0xf],
@@ -838,7 +838,7 @@ drainedBeforeStale:
 func TestMediaDimsCacheBounded(t *testing.T) {
 	app := &workspace{}
 	total := mediaDimsMaxEntries + 128
-	for i := 0; i < total; i++ {
+	for i := range total {
 		app.setMediaDim(fmt.Sprintf("ref-%05d.png", i), image.Pt(100+i, 80))
 	}
 	if len(app.mediaDims) != mediaDimsMaxEntries {
@@ -857,7 +857,7 @@ func makeDistinctMediaRefBook(count int) (notebook.Book, []string) {
 	refs := make([]string, count)
 	kids := make([]string, count)
 	notes := make([]notebook.Note, 0, count+1)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		ref := fmt.Sprintf("%064x.png", i+1)
 		refs[i] = ref
 		id := fmt.Sprintf("img-%05d", i)
@@ -970,7 +970,7 @@ func TestAsyncImageDimsConvergesAboveMediaDimsCacheLimit(t *testing.T) {
 			stableProbes := probes.Load()
 			stableDimsRev := app.mediaDimsRev
 			stableLayoutGen := app.layoutCache.gen
-			for cycle := 0; cycle < 5; cycle++ {
+			for cycle := range 5 {
 				app.mapLayout()
 				flushed := drainAllMediaDimsCallbacks(t, app, uiCh)
 				if flushed != 0 {
@@ -1046,7 +1046,7 @@ func TestAsyncImageDimsConvergesAboveMediaDimsCacheLimit(t *testing.T) {
 			stableProbes := probes.Load()
 			stableDimsRev := app.mediaDimsRev
 			stableLayoutGen := app.layoutCache.gen
-			for cycle := 0; cycle < 5; cycle++ {
+			for cycle := range 5 {
 				tester.Advance(16 * time.Millisecond)
 				tester.Frame()
 				drainAllMediaDimsCallbacks(t, app, uiCh)

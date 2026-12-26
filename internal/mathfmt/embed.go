@@ -1,10 +1,11 @@
 package mathfmt
 
 import (
+	"cmp"
 	"embed"
 	"io/fs"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -47,8 +48,8 @@ func init() {
 			Data:   data,
 		})
 	}
-	sort.Slice(embeddedFonts, func(i, j int) bool {
-		return embeddedFonts[i].Family < embeddedFonts[j].Family
+	slices.SortFunc(embeddedFonts, func(a, b FontAsset) int {
+		return cmp.Compare(a.Family, b.Family)
 	})
 }
 

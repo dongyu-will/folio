@@ -426,7 +426,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 			w.Header().Set("Content-Type", "application/octet-stream")
 			flusher, _ := w.(http.Flusher)
 			chunk := bytes.Repeat([]byte("x"), 512)
-			for i := 0; i < 4; i++ {
+			for range 4 {
 				_, _ = w.Write(chunk)
 				if flusher != nil {
 					flusher.Flush()
@@ -718,7 +718,7 @@ func TestAndroidProxyFunc(t *testing.T) {
 			calls.Add(1)
 			return parseProxyURL("http://127.0.0.1:1080")
 		})
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			u, err := lookup(context.Background())
 			if err != nil || u == nil || u.String() != "http://127.0.0.1:1080" {
 				t.Fatalf("call %d: (%v, %v)", i, u, err)
@@ -1497,7 +1497,7 @@ func TestAndroidAPKStoragePreflight(t *testing.T) {
 			_, _ = w.Write(apkBytes)
 		case "/chunked.apk":
 			flusher, _ := w.(http.Flusher)
-			for i := 0; i < 4; i++ {
+			for range 4 {
 				_, _ = w.Write(bytes.Repeat([]byte("C"), 1024))
 				if flusher != nil {
 					flusher.Flush()

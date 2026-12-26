@@ -109,6 +109,46 @@ func copyAndHashPDF(dst io.Writer, input io.Reader, expectedSize int64, onProgre
 	return fmt.Sprintf("%x", hash.Sum(nil)), fmt.Sprintf("%x", md5Hash.Sum(nil)), nil
 }
 
+func (s *Store) addInFlightDocument(id string) {
+	if id == "" {
+		return
+	}
+	s.inFlightMu.Lock()
+	if s.inFlightDocuments == nil {
+		s.inFlightDocuments = make(map[string]int)
+	}
+	s.inFlightDocuments[id]++
+	s.inFlightMu.Unlock()
+}
+
+func (s *Store) releaseInFlightDocument(id string) int {
+	if id == "" {
+		return 0
+	}
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if s.inFlightDocuments == nil {
+		return 0
+	}
+	n := s.inFlightDocuments[id] - 1
+	if n <= 0 {
+		delete(s.inFlightDocuments, id)
+		return 0
+	}
+	s.inFlightDocuments[id] = n
+	return n
+}
+
+func (s *Store) isInFlightDocument(id string) bool {
+	if id == "" {
+		return false
+	}
+	s.inFlightMu.Lock()
+	n := s.inFlightDocuments[id]
+	s.inFlightMu.Unlock()
+	return n > 0
+}
+
 func (s *Store) saveDocument(ctx context.Context, source io.Reader, title string, expectedSize int64, onProgress func(done, total int64)) (Document, string, bool, error) {
 	input, err := openPDFReader(ctx, source)
 	if err != nil {
@@ -132,10 +172,12 @@ func (s *Store) saveDocument(ctx context.Context, source io.Reader, title string
 	}
 	doc := Document{ID: docID, Title: title}
 	dst := s.DocumentPath(doc.ID)
+	s.addInFlightDocument(doc.ID)
 	if _, err := os.Stat(dst); err == nil {
 		return doc, docMD5, false, nil
 	}
 	if err := os.Rename(temp.Name(), dst); err != nil {
+		s.releaseInFlightDocument(doc.ID)
 		return Document{}, "", false, mapDiskSpaceError(err)
 	}
 	return doc, docMD5, true, nil
@@ -171,15 +213,18 @@ func (s *Store) saveDocumentFromPath(ctx context.Context, path, title string, ca
 	}
 	doc := Document{ID: docID, Title: title}
 	dst := s.DocumentPath(doc.ID)
+	s.addInFlightDocument(doc.ID)
 	if _, err := os.Stat(dst); err == nil {
 		return doc, docMD5, false, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		s.releaseInFlightDocument(doc.ID)
 		return Document{}, "", false, err
 	}
 	if err := os.Rename(path, dst); err == nil {
 		return doc, docMD5, true, nil
 	}
+	s.releaseInFlightDocument(doc.ID)
 
 	// Cross-device rename failed; fall back to streaming copy.
 	f2, err := os.Open(path)
@@ -201,11 +246,20 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 	if err != nil {
 		return ImportResult{}, err
 	}
+	docReleased := false
+	releaseDoc := func() {
+		if !docReleased {
+			docReleased = true
+			s.releaseInFlightDocument(doc.ID)
+		}
+	}
+	defer releaseDoc()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
+		releaseDoc()
 		if created {
 			s.cleanupCreatedDocuments([]string{doc.ID}, nil)
 		}
@@ -213,15 +267,18 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 	}
 	book := Book{ID: "pdf-" + doc.ID, Title: doc.Title, Source: source, Documents: []Document{doc}}
 	if indexBook(&library, book.ID) >= 0 {
+		releaseDoc()
 		return ImportResult{Library: library, BookID: book.ID}, nil
 	}
 	library.Books = append(library.Books, book)
 	if err := s.writeAllShards(library, map[string]bool{book.ID: true}); err != nil {
+		releaseDoc()
 		if created {
 			s.cleanupCreatedDocuments([]string{doc.ID}, library.Books[:len(library.Books)-1])
 		}
 		return ImportResult{}, mapDiskSpaceError(err)
 	}
+	releaseDoc()
 	return ImportResult{Library: library, BookID: book.ID, Added: 1}, nil
 }
 
@@ -262,9 +319,15 @@ func (s *Store) importPackagePDFs(ctx context.Context, path string, configs *boo
 	var createdDocIDs []string
 	seen := make(map[string]bool)
 	createdSeen := make(map[string]bool)
+	releaseAll := func() {
+		for _, d := range documents {
+			s.releaseInFlightDocument(d.ID)
+		}
+	}
 	for i, entry := range pdfEntries {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
+				releaseAll()
 				return nil, createdDocIDs, err
 			}
 		}
@@ -272,11 +335,13 @@ func (s *Store) importPackagePDFs(ctx context.Context, path string, configs *boo
 		entrySize := entryUncompressedSize(entry)
 		file, err := entry.Open()
 		if err != nil {
+			releaseAll()
 			return nil, createdDocIDs, err
 		}
 		bounded, err := newBoundedZipEntryReader(ctx, entry, file, docsDir, &remainingArchive)
 		if err != nil {
 			_ = file.Close()
+			releaseAll()
 			return nil, createdDocIDs, fmt.Errorf("无法导入 PDF %s：%w", name, err)
 		}
 		stem := strings.TrimSuffix(name, filepath.Ext(name))
@@ -286,13 +351,20 @@ func (s *Store) importPackagePDFs(ctx context.Context, path string, configs *boo
 			title = fmt.Sprintf("文档 %d", len(documents)+1)
 		}
 		progressFn := stageProgressFn(onProgress, ImportStageImportPDF, i+1, len(pdfEntries))
-		doc, docMD5, created, err := s.saveDocument(ctx, bounded, title, entrySize, progressFn)
-		if err == nil && created && !createdSeen[doc.ID] {
+		doc, docMD5, created, saveErr := s.saveDocument(ctx, bounded, title, entrySize, progressFn)
+		if saveErr == nil && created && !createdSeen[doc.ID] {
 			createdSeen[doc.ID] = true
 			createdDocIDs = append(createdDocIDs, doc.ID)
 		}
-		if err := errors.Join(err, file.Close()); err != nil {
-			return nil, createdDocIDs, fmt.Errorf("无法导入 PDF %s：%w", name, err)
+		closeErr := file.Close()
+		if saveErr != nil {
+			releaseAll()
+			return nil, createdDocIDs, fmt.Errorf("无法导入 PDF %s：%w", name, errors.Join(saveErr, closeErr))
+		}
+		if closeErr != nil {
+			s.releaseInFlightDocument(doc.ID)
+			releaseAll()
+			return nil, createdDocIDs, fmt.Errorf("无法导入 PDF %s：%w", name, closeErr)
 		}
 		remainingArchive -= bounded.bytesRead()
 		if cfg, ok := configs.matchDocument(stem, docMD5, doc.ID, len(pdfEntries) == 1); ok {
@@ -309,6 +381,8 @@ func (s *Store) importPackagePDFs(ctx context.Context, path string, configs *boo
 		if !seen[doc.ID] {
 			seen[doc.ID] = true
 			documents = append(documents, doc)
+		} else {
+			s.releaseInFlightDocument(doc.ID)
 		}
 	}
 	return documents, createdDocIDs, nil
@@ -333,7 +407,7 @@ func (s *Store) cleanupCreatedDocuments(createdDocIDs []string, books []Book) {
 	}
 	referenced := referencedDocuments(books)
 	for _, id := range createdDocIDs {
-		if referenced[id] {
+		if referenced[id] || s.isInFlightDocument(id) {
 			continue
 		}
 		if path := s.DocumentPath(id); path != "" {
@@ -348,7 +422,7 @@ func (s *Store) gcDocuments(books []Book) {
 	entries, _ := os.ReadDir(dir)
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".pdf")
-		if ok && !entry.IsDir() && pdfID.MatchString(id) && !referenced[id] {
+		if ok && !entry.IsDir() && pdfID.MatchString(id) && !referenced[id] && !s.isInFlightDocument(id) {
 			_ = os.Remove(filepath.Join(dir, entry.Name()))
 		}
 	}

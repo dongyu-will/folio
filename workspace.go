@@ -87,6 +87,7 @@ type workspace struct {
 	revealRev                      uint64
 	revealedMasks                  map[string]bool
 	revealedNotes                  map[string]bool
+	reciteCache                    reciteProgressCache
 	media                          mediaViewState
 	mediaDims                      map[string]image.Point
 	mediaDimsRev                   uint64
@@ -395,13 +396,13 @@ func (a *workspace) searchResultSubtitleWords(id string, words []string) string 
 			if w == "" {
 				continue
 			}
-			idx := strings.Index(low, w)
-			if idx < 0 {
+			before, _, ok := strings.Cut(low, w)
+			if !ok {
 				continue
 			}
 			runes := []rune(line)
 			if len(runes) > 42 {
-				runeIdx := min(len([]rune(low[:idx])), len(runes))
+				runeIdx := min(len([]rune(before)), len(runes))
 				start := max(0, runeIdx-10)
 				end := min(len(runes), start+40)
 				snippet := string(runes[start:end])
@@ -919,6 +920,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		}
 		a.clearFilters()
 		a.reciteMode, a.revealedMasks, a.revealedNotes = false, nil, nil
+		a.revealRev++
 		a.scope, a.query, a.scale = "", "", 0
 		a.page = browse
 		a.setNote(a.firstNote())
@@ -975,10 +977,16 @@ func (a *workspace) setMaskRevealed(key string, revealed bool) {
 	if a.revealedMasks == nil {
 		a.revealedMasks = make(map[string]bool)
 	}
+	changed := false
 	if revealed {
+		changed = !a.revealedMasks[key]
 		a.revealedMasks[key] = true
 	} else {
+		changed = a.revealedMasks[key]
 		delete(a.revealedMasks, key)
+	}
+	if changed {
+		a.revealRev++
 	}
 }
 
@@ -997,6 +1005,152 @@ func (a *workspace) setNoteRevealed(id string, revealed bool) {
 	if changed {
 		a.revealRev++
 	}
+}
+
+func isNoteMaskable(n notebook.Note) bool {
+	return n.ID != "" && (noteCardText(n) != "" || noteHasImage(n))
+}
+
+func (a *workspace) reciteScopeNotes() []notebook.Note {
+	if a.scope == "" || a.mode == pdfMode {
+		return a.tree.book.Notes
+	}
+	if _, ok := a.tree.notes[a.scope]; !ok {
+		return a.tree.book.Notes
+	}
+	seen := make(map[string]bool, 32)
+	out := make([]notebook.Note, 0, 32)
+	var walk func(id string)
+	walk = func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		if n, ok := a.tree.notes[id]; ok {
+			out = append(out, n)
+		}
+		for _, cid := range a.tree.kids[id] {
+			walk(cid)
+		}
+	}
+	walk(a.scope)
+	return out
+}
+
+type reciteProgressKey struct {
+	treeID    uint64
+	scope     string
+	mode      workspaceMode
+	revealRev uint64
+}
+
+type reciteProgressCache struct {
+	ready    bool
+	key      reciteProgressKey
+	revealed int
+	total    int
+}
+
+func (a *workspace) reciteProgress() (revealed, total int) {
+	key := reciteProgressKey{
+		treeID:    a.tree.id,
+		scope:     a.scope,
+		mode:      a.mode,
+		revealRev: a.revealRev,
+	}
+	if a.reciteCache.ready && a.reciteCache.key == key {
+		return a.reciteCache.revealed, a.reciteCache.total
+	}
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
+	for _, n := range a.reciteScopeNotes() {
+		if includeNotes && isNoteMaskable(n) {
+			total++
+			if a.revealedNotes[n.ID] {
+				revealed++
+			}
+		}
+		if includeMasks {
+			for mi, mr := range n.MaskRects {
+				if mr.Page <= 0 {
+					continue
+				}
+				total++
+				if len(a.revealedMasks) > 0 && a.revealedMasks[fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)] {
+					revealed++
+				}
+			}
+		}
+	}
+	a.reciteCache = reciteProgressCache{
+		ready:    true,
+		key:      key,
+		revealed: revealed,
+		total:    total,
+	}
+	return revealed, total
+}
+
+func (a *workspace) resetReciteProgress() {
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
+	scoped := a.scope != "" && a.mode != pdfMode
+	if scoped {
+		_, scoped = a.tree.notes[a.scope]
+	}
+	if !scoped {
+		if includeNotes {
+			a.revealedNotes = nil
+		}
+		if includeMasks {
+			a.revealedMasks = nil
+		}
+	} else {
+		for _, n := range a.reciteScopeNotes() {
+			if includeNotes && len(a.revealedNotes) > 0 {
+				delete(a.revealedNotes, n.ID)
+			}
+			if includeMasks && len(a.revealedMasks) > 0 {
+				for mi, mr := range n.MaskRects {
+					if mr.Page <= 0 {
+						continue
+					}
+					delete(a.revealedMasks, fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi))
+				}
+			}
+		}
+	}
+	a.revealRev++
+	hapticSelection()
+	a.notifyAll()
+}
+
+func (a *workspace) revealAllRecite() {
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
+	if includeNotes && a.revealedNotes == nil {
+		a.revealedNotes = make(map[string]bool)
+	}
+	if includeMasks && a.revealedMasks == nil {
+		a.revealedMasks = make(map[string]bool)
+	}
+	for _, n := range a.reciteScopeNotes() {
+		if includeNotes && isNoteMaskable(n) {
+			a.revealedNotes[n.ID] = true
+		}
+		if includeMasks {
+			for mi, mr := range n.MaskRects {
+				if mr.Page <= 0 {
+					continue
+				}
+				key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
+				a.revealedMasks[key] = true
+			}
+		}
+	}
+	a.revealRev++
+	hapticSelection()
+	a.notifyAll()
 }
 
 func (a *workspace) setNote(id string) {

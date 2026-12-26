@@ -1084,7 +1084,7 @@ func normalizeCSSColor(raw string, isBg bool) (string, bool) {
 
 func parseCSSDecls(decls string) cssProps {
 	var p cssProps
-	for _, part := range strings.Split(decls, ";") {
+	for part := range strings.SplitSeq(decls, ";") {
 		k, v, ok := strings.Cut(part, ":")
 		if !ok {
 			continue
@@ -1149,7 +1149,7 @@ func parseStylesheet(css string) map[string]cssProps {
 	rules := make(map[string]cssProps)
 	for _, m := range cssRuleRE.FindAllStringSubmatch(css, -1) {
 		props := parseCSSDecls(m[2])
-		for _, sel := range strings.Split(m[1], ",") {
+		for sel := range strings.SplitSeq(m[1], ",") {
 			s := strings.TrimSpace(strings.ToLower(sel))
 			if s == "" {
 				continue
@@ -1287,7 +1287,7 @@ func parseHTMLRich(raw string) (string, []TextSpan) {
 			if r, ok := rules[tag]; ok {
 				delta.merge(r)
 			}
-			for _, cls := range strings.Fields(strings.ToLower(classAttr)) {
+			for cls := range strings.FieldsSeq(strings.ToLower(classAttr)) {
 				if r, ok := rules["."+cls]; ok {
 					delta.merge(r)
 				}

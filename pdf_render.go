@@ -203,7 +203,7 @@ func (s *pdfDaemonSlot) request(ctx context.Context, renderer string, args []str
 		s.timer = nil
 	}
 
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		if err := ctx.Err(); err != nil {
 			return pdfRenderResult{}, err
 		}
@@ -296,7 +296,6 @@ func (p *pdfDaemonPool) close() {
 	var wg sync.WaitGroup
 	wg.Add(len(p.slots))
 	for _, slot := range p.slots {
-		slot := slot
 		go func() {
 			defer wg.Done()
 			slot.close()
@@ -494,7 +493,7 @@ func parseMutoolInfoOutput(raw string) (count int, width, height float32) {
 	}
 	if count == 0 {
 		// Fall back to counting <page lines or Page lines when Pages: header is absent.
-		for _, line := range strings.Split(raw, "\n") {
+		for line := range strings.SplitSeq(raw, "\n") {
 			if strings.Contains(line, "<page ") || strings.HasPrefix(strings.TrimSpace(line), "Page ") {
 				count++
 			}

@@ -40,7 +40,7 @@ func TestCameraSpringSettleAndInterrupt(t *testing.T) {
 
 	// Step forward in 16ms frames until settled.
 	now := t1
-	for i := 0; i < 120; i++ {
+	for range 120 {
 		now = now.Add(16 * time.Millisecond)
 		s1, x1, y1, moving = cs.step(now, false)
 		if !moving {
@@ -128,7 +128,7 @@ func TestFadeTrackerExpiryAndAutoPrune(t *testing.T) {
 	}
 
 	// Bulk stale keys get pruned when another key is queried.
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		ft.start(fmt.Sprintf("stale-%d", i), t0)
 	}
 	ft.start("fresh", t0.Add(300*time.Millisecond))
