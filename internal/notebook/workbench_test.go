@@ -198,7 +198,7 @@ func TestLargePDFOver512MBImportAndProgress(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "library"))
 	var lastDone, lastTotal int64
 	var calls int
-	doc, _, err := store.saveDocument(context.Background(), &zeroPadPDFReader{header: header, total: size}, "LargeBook", size, func(done, total int64) {
+	doc, _, _, err := store.saveDocument(context.Background(), &zeroPadPDFReader{header: header, total: size}, "LargeBook", size, func(done, total int64) {
 		calls++
 		lastDone, lastTotal = done, total
 	})
@@ -220,7 +220,7 @@ func TestImportRejectsInsufficientDiskSpace(t *testing.T) {
 	t.Cleanup(func() { availableSpaceFn = origSpace })
 
 	store := NewStore(filepath.Join(t.TempDir(), "library"))
-	_, _, err := store.saveDocument(context.Background(), bytes.NewReader([]byte("%PDF-1.7\n%%EOF\n")), "TightSpace", 50<<20, nil)
+	_, _, _, err := store.saveDocument(context.Background(), bytes.NewReader([]byte("%PDF-1.7\n%%EOF\n")), "TightSpace", 50<<20, nil)
 	if !errors.Is(err, errNoDiskSpace) {
 		t.Fatalf("expected errNoDiskSpace, got: %v", err)
 	}

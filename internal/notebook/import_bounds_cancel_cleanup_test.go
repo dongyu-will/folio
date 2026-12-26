@@ -408,13 +408,26 @@ func TestImportFileOrphanPDFCleanupOnReadOrWriteShardFailure(t *testing.T) {
 	}
 	existingPDFID := fmt.Sprintf("%x", sha256.Sum256(existingPDF))
 
-	t.Run("writeAllShards failure removes newly written PDF", func(t *testing.T) {
+	concurrentCommittedPDF := []byte("%PDF-1.7\n% concurrent committed pdf\n%%EOF\n")
+	concurrentCommittedPDFPath := filepath.Join(tmp, "concurrent-committed.pdf")
+	if err := os.WriteFile(concurrentCommittedPDFPath, concurrentCommittedPDF, 0600); err != nil {
+		t.Fatal(err)
+	}
+	concurrentCommittedPDFID := fmt.Sprintf("%x", sha256.Sum256(concurrentCommittedPDF))
+
+	concurrentInFlightPDF := []byte("%PDF-1.7\n% concurrent in-flight pdf\n%%EOF\n")
+	concurrentInFlightPDFID := fmt.Sprintf("%x", sha256.Sum256(concurrentInFlightPDF))
+
+	t.Run("writeAllShards failure removes newly written PDF and preserves concurrent PDF", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("POSIX directory permission test")
 		}
 		store := NewStore(filepath.Join(t.TempDir(), "store"))
 		if _, err := store.Import(existingPDFPath); err != nil {
 			t.Fatal(err)
+		}
+		if _, _, created, err := store.saveDocument(context.Background(), bytes.NewReader(concurrentInFlightPDF), "Concurrent", int64(len(concurrentInFlightPDF)), nil); err != nil || !created {
+			t.Fatalf("expected concurrent in-flight PDF saved, created=%v err=%v", created, err)
 		}
 		if err := os.Chmod(store.booksDir(), 0500); err != nil {
 			t.Fatal(err)
@@ -430,30 +443,101 @@ func TestImportFileOrphanPDFCleanupOnReadOrWriteShardFailure(t *testing.T) {
 		if _, err := os.Stat(store.DocumentPath(existingPDFID)); err != nil {
 			t.Fatalf("expected existing referenced PDF %s preserved, err=%v", existingPDFID, err)
 		}
+		if _, err := os.Stat(store.DocumentPath(concurrentInFlightPDFID)); err != nil {
+			t.Fatalf("expected concurrent in-flight PDF %s preserved, err=%v", concurrentInFlightPDFID, err)
+		}
 	})
 
-	t.Run("read failure after importPackagePDFs removes newly written PDF", func(t *testing.T) {
+	t.Run("read failure after importPackagePDFs removes newly written PDF and preserves concurrent PDFs", func(t *testing.T) {
 		store := NewStore(filepath.Join(t.TempDir(), "store"))
 		if _, err := store.Import(existingPDFPath); err != nil {
 			t.Fatal(err)
 		}
-		corrupted := false
+		injected := false
 		_, err := store.ImportWithOptions(pkgPath, ImportOptions{
 			OnProgress: func(p ImportProgress) {
-				if !corrupted && p.Stage == ImportStageImportPDF && p.Done > 0 {
-					corrupted = true
+				if !injected && p.Stage == ImportStageImportPDF && p.Done > 0 {
+					injected = true
+					// Simulate another import committing a new PDF and another writing an
+					// in-flight PDF before index.json becomes corrupted mid-import.
+					if _, impErr := store.Import(concurrentCommittedPDFPath); impErr != nil {
+						t.Errorf("concurrent import failed: %v", impErr)
+					}
+					if _, _, _, saveErr := store.saveDocument(context.Background(), bytes.NewReader(concurrentInFlightPDF), "ConcurrentInFlight", int64(len(concurrentInFlightPDF)), nil); saveErr != nil {
+						t.Errorf("concurrent in-flight saveDocument failed: %v", saveErr)
+					}
 					_ = os.WriteFile(store.indexPath(), []byte("{corrupt json"), 0600)
 				}
 			},
 		})
 		if err == nil {
-			t.Fatal("expected import to fail when s.read() encounters corrupt index.json")
+			t.Fatal("expected import to fail when readIndexAndLibraryLocked encounters corrupt index.json")
 		}
 		if _, err := os.Stat(store.DocumentPath(newPDFID)); !os.IsNotExist(err) {
-			t.Fatalf("expected newly extracted unreferenced PDF %s removed after s.read() failure, stat err=%v", newPDFID, err)
+			t.Fatalf("expected newly extracted unreferenced PDF %s removed after read failure, stat err=%v", newPDFID, err)
 		}
 		if _, err := os.Stat(store.DocumentPath(existingPDFID)); err != nil {
 			t.Fatalf("expected existing referenced PDF %s preserved, err=%v", existingPDFID, err)
+		}
+		if _, err := os.Stat(store.DocumentPath(concurrentCommittedPDFID)); err != nil {
+			t.Fatalf("expected concurrently committed PDF %s preserved, err=%v", concurrentCommittedPDFID, err)
+		}
+		if _, err := os.Stat(store.DocumentPath(concurrentInFlightPDFID)); err != nil {
+			t.Fatalf("expected concurrent in-flight PDF %s preserved, err=%v", concurrentInFlightPDFID, err)
+		}
+	})
+
+	t.Run("partial importPackagePDFs failure cleans up only newly created PDF and preserves concurrent PDF", func(t *testing.T) {
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(existingPDFPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, created, err := store.saveDocument(context.Background(), bytes.NewReader(concurrentInFlightPDF), "Concurrent", int64(len(concurrentInFlightPDF)), nil); err != nil || !created {
+			t.Fatalf("expected concurrent in-flight PDF saved, created=%v err=%v", created, err)
+		}
+
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "notes.marginnotes", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(dbBytes); err != nil {
+			t.Fatal(err)
+		}
+		w1, err := zw.CreateHeader(&zip.FileHeader{Name: "01-valid.pdf", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w1.Write(newPDF); err != nil {
+			t.Fatal(err)
+		}
+		w2, err := zw.CreateHeader(&zip.FileHeader{Name: "02-corrupt.pdf", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w2.Write([]byte("not a valid pdf payload")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		partialPkgPath := filepath.Join(tmp, "partial.marginpkg")
+		if err := os.WriteFile(partialPkgPath, buf.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := store.Import(partialPkgPath); err == nil {
+			t.Fatal("expected importPackagePDFs to fail on corrupt second PDF")
+		}
+		if _, err := os.Stat(store.DocumentPath(newPDFID)); !os.IsNotExist(err) {
+			t.Fatalf("expected first newly created PDF %s cleaned up after second PDF failed, stat err=%v", newPDFID, err)
+		}
+		if _, err := os.Stat(store.DocumentPath(existingPDFID)); err != nil {
+			t.Fatalf("expected existing referenced PDF %s preserved, err=%v", existingPDFID, err)
+		}
+		if _, err := os.Stat(store.DocumentPath(concurrentInFlightPDFID)); err != nil {
+			t.Fatalf("expected concurrent in-flight PDF %s preserved, err=%v", concurrentInFlightPDFID, err)
 		}
 	})
 }

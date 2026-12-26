@@ -356,40 +356,36 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 		return ImportResult{}, err
 	}
 
-	var preImportBooks []Book
-	var hasPreImportSnapshot bool
 	needPDFs := false
 	if format == ".marginpkg" {
-		if snapshot, snapErr := s.Read(); snapErr == nil {
-			preImportBooks = snapshot.Books
-			hasPreImportSnapshot = true
-			if !existingOnly {
-				needPDFs = true
-			} else {
-				needPDFs = slices.ContainsFunc(books, func(b Book) bool {
-					if indexBook(&snapshot, b.ID) >= 0 {
-						return true
-					}
-					if i := indexBookByTopic(&snapshot, b.ID); i >= 0 {
-						return b.SourceDigest != "" && bookSourceDigest(snapshot.Books[i]) == b.SourceDigest
-					}
-					return false
-				})
-			}
-		} else if !existingOnly {
+		if !existingOnly {
 			needPDFs = true
+		} else if snapshot, snapErr := s.Read(); snapErr == nil {
+			needPDFs = slices.ContainsFunc(books, func(b Book) bool {
+				if indexBook(&snapshot, b.ID) >= 0 {
+					return true
+				}
+				if i := indexBookByTopic(&snapshot, b.ID); i >= 0 {
+					return b.SourceDigest != "" && bookSourceDigest(snapshot.Books[i]) == b.SourceDigest
+				}
+				return false
+			})
 		}
 	}
+	var createdDocIDs []string
 	if needPDFs {
-		documents, err := s.importPackagePDFs(opts.Ctx, path, configs, opts.OnProgress)
+		var documents []Document
+		documents, createdDocIDs, err = s.importPackagePDFs(opts.Ctx, path, configs, opts.OnProgress)
 		if err != nil {
-			s.mu.Lock()
-			if lib, readErr := s.read(); readErr == nil {
-				s.gcDocuments(lib.Books)
-			} else if hasPreImportSnapshot {
-				s.gcDocuments(preImportBooks)
+			if len(createdDocIDs) > 0 {
+				s.mu.Lock()
+				var liveBooks []Book
+				if lib, readErr := s.read(); readErr == nil {
+					liveBooks = lib.Books
+				}
+				s.cleanupCreatedDocuments(createdDocIDs, liveBooks)
+				s.mu.Unlock()
 			}
-			s.mu.Unlock()
 			return ImportResult{}, err
 		}
 		for i := range books {
@@ -403,9 +399,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 
 	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
-		if needPDFs && hasPreImportSnapshot {
-			s.gcDocuments(preImportBooks)
-		}
+		s.cleanupCreatedDocuments(createdDocIDs, nil)
 		return ImportResult{}, err
 	}
 	persistedBooks := slices.Clone(library.Books)
@@ -493,24 +487,18 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	if changed {
 		if len(files) > 0 {
 			if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
-				if needPDFs {
-					s.gcDocuments(persistedBooks)
-				}
+				s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 				return ImportResult{}, err
 			}
 			for name, data := range files {
 				if _, err := writeImmutableFile(s.MediaPath(name), data); err != nil {
-					if needPDFs {
-						s.gcDocuments(persistedBooks)
-					}
+					s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 					return ImportResult{}, err
 				}
 			}
 		}
 		if err := s.writeAllShards(library, dirty); err != nil {
-			if needPDFs {
-				s.gcDocuments(persistedBooks)
-			}
+			s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 			return ImportResult{}, err
 		}
 		for _, oldFile := range staleBookFiles {
@@ -522,9 +510,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 		}
 	} else {
 		sink.finalize(nil)
-		if needPDFs {
-			s.gcDocuments(library.Books)
-		}
+		s.cleanupCreatedDocuments(createdDocIDs, library.Books)
 	}
 	result.Library = library
 	return result, nil
