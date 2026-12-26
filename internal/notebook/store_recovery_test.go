@@ -315,7 +315,7 @@ func TestAddExcerptNoteConcurrentWithGCMediaAndErrorCleanup(t *testing.T) {
 		defer wg.Done()
 		for !stop.Load() {
 			store.mu.Lock()
-			if state, err := store.readWithState(); err == nil {
+			if state, err := store.readWithState(false); err == nil {
 				store.gcMedia(state.library.Books)
 			}
 			store.mu.Unlock()
@@ -387,7 +387,7 @@ func TestImportPDFAndPackagePDFsConcurrentWithGCDocuments(t *testing.T) {
 		defer wg.Done()
 		for !stop.Load() {
 			store.mu.Lock()
-			if state, err := store.readWithState(); err == nil {
+			if state, err := store.readWithState(false); err == nil {
 				store.gcDocuments(state.library.Books)
 			}
 			store.mu.Unlock()
@@ -454,7 +454,7 @@ func TestImportPDFAndPackagePDFsConcurrentWithGCDocuments(t *testing.T) {
 		}
 		// Persist a book referencing these docs, then release in-flight tracking.
 		store.mu.Lock()
-		state, readErr := store.readWithState()
+		state, readErr := store.readWithState(false)
 		if readErr == nil {
 			b := Book{
 				ID:        fmt.Sprintf("pkg-book-%d", i),

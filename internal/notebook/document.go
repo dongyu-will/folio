@@ -250,7 +250,7 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state, err := s.readWithState()
+	state, err := s.readWithState(false)
 	if err != nil {
 		return ImportResult{}, err
 	}

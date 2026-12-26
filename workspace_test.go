@@ -296,7 +296,7 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 	// No customizable Folio menu items should hardcode accelerators (let ShortcutRecorder stay conflict-free).
 	for _, it := range []*mygo.MenuItem{
 		refs.checkUpdate, refs.prefs, refs.commandPalette, refs.importItem, refs.exportMD, refs.exportBackup,
-		refs.syncWebDAV, refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
+		refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
 	} {
 		if it.Accelerator != "" {
 			t.Fatalf("customizable menu item %q must not hardcode accelerator %q", it.Label, it.Accelerator)
@@ -306,12 +306,9 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		}
 	}
 
-	// Initial state: bookNoDocs has notes, no docs, no WebDAV, sidebar visible, canvas mode.
+	// Initial state: bookNoDocs has notes, no docs, sidebar visible, canvas mode.
 	if !refs.importItem.IsEnabled() || !refs.exportMD.IsEnabled() || !refs.exportBackup.IsEnabled() {
 		t.Fatal("expected import/export menu items enabled")
-	}
-	if refs.syncWebDAV.IsEnabled() {
-		t.Fatal("expected syncWebDAV disabled without WebDAVURL")
 	}
 	if !refs.modeCanvas.IsEnabled() || !refs.modeCanvas.IsChecked() || refs.modeSplit.IsEnabled() || refs.modePDF.IsEnabled() {
 		t.Fatalf("unexpected initial mode menu states: canvas=(%v,%v) split=(%v,%v) pdf=(%v,%v)",
@@ -323,12 +320,11 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		t.Fatalf("unexpected sidebar/recite checks: sidebar=%v recite=%v", refs.sidebar.IsChecked(), refs.recite.IsChecked())
 	}
 
-	// Switch to bookWithDocs + enable WebDAV + switch modes + toggle sidebar & recite.
-	app.settings.WebDAVURL = "https://dav.example.com/folio"
+	// Switch to bookWithDocs + switch modes + toggle sidebar & recite.
 	app.setLibrary(notebook.Library{Books: []notebook.Book{bookNoDocs, bookWithDocs}}, bookWithDocs.ID)
 	app.notify()
-	if !refs.syncWebDAV.IsEnabled() || !refs.modeSplit.IsEnabled() || !refs.modePDF.IsEnabled() {
-		t.Fatal("expected WebDAV sync and split/PDF modes enabled")
+	if !refs.modeSplit.IsEnabled() || !refs.modePDF.IsEnabled() {
+		t.Fatal("expected split/PDF modes enabled")
 	}
 
 	app.setMode(splitMode)
