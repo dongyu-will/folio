@@ -54,10 +54,7 @@ func shapeMathGlyph(family, text string, size float32) []ui.Glyph {
 	if text == "" || size <= 0 {
 		return nil
 	}
-	q := int32(math.Round(float64(size) * 10))
-	if q < 10 {
-		q = 10
-	}
+	q := max(int32(math.Round(float64(size)*10)), 10)
 	key := mathGlyphKey{family: family, text: text, sizeQ: q}
 
 	mathGlyphCache.mu.Lock()

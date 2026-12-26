@@ -318,7 +318,6 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 					ui.Column().Style(s.Width(s.Fill), s.Gap(5), s.NoShrink(true)).Children(func() {
 						sectionLabel(p, icCardTree, fmt.Sprintf("下级笔记 · %d", len(visibleChildren))).Style(s.Padding(4, 2, 4))
 						for _, id := range visibleChildren {
-							id := id
 							a.childRow(p, "child-"+id, noteTitle(a.tree.notes[id]), func() {
 								a.openChildNote(id)
 								a.notify()
@@ -850,7 +849,6 @@ func (a *workspace) editor(p palette, width, availH float32) {
 							a.notify()
 						})
 						for _, ci := range swatches {
-							ci := ci
 							ct := mnCardLight[ci]
 							if p.dark {
 								ct = mnCardDark[ci]

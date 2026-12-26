@@ -1938,7 +1938,7 @@ func TestSidebarSearchLazySubtitlesAndVirtualization(t *testing.T) {
 	const total = 1000
 	roots := make([]string, 0, total)
 	notes := make([]notebook.Note, 0, total)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		id := fmt.Sprintf("n-%d", i)
 		roots = append(roots, id)
 		notes = append(notes, notebook.Note{

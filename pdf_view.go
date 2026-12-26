@@ -1183,7 +1183,6 @@ func (a *workspace) pdfNavigation(p palette, barMemo *ui.Memo[pdfNavLayout], wid
 					ui.ScrollView().Key("pdf-toc-scroll").Style(s.Width(s.Fill), s.Shrink(1), s.Padding(6), s.Gap(2)).Children(func() {
 						curPage := k.page + 1
 						for idx, entry := range activeDoc.TOC {
-							entry := entry
 							indent := float32(min(max(0, entry.Level), 4)) * 14
 							active := entry.Page > 0 && entry.Page == curPage
 							fg, weight := p.secondary, 500
@@ -1396,7 +1395,6 @@ func (a *workspace) pdfNavigation(p palette, barMemo *ui.Memo[pdfNavLayout], wid
 						docs := a.tree.book.Documents
 						addDocItems := func(target *ui.Menu) {
 							for _, doc := range docs {
-								doc := doc
 								item := target.Item(doc.Title).ID("pdf-overflow-doc-" + doc.ID).Icon(miPDF).Radio(doc.ID == a.pdf.document)
 								if doc.ID == a.pdf.document {
 									item.IconColor(p.accent)

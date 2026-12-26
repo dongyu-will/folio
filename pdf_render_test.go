@@ -58,7 +58,7 @@ printf '{"count":12,"width":595,"height":842}\n'
 	defer cancel()
 
 	// Request 1 & 2 reuse the same daemon PID.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		res, err := slot.render(ctx, script, "/tmp/doc.pdf", i, 1200, "/tmp/out.png")
 		if err != nil || res.Count != 12 {
 			t.Fatalf("request %d failed: res=%+v err=%v", i+1, res, err)
@@ -80,10 +80,10 @@ printf '{"count":12,"width":595,"height":842}\n'
 	if len(lines) != 4 {
 		t.Fatalf("expected 4 daemon invocations (including 1 crash+retry), got %v", lines)
 	}
-	pid1 := strings.Split(lines[0], ":")[0]
-	pid2 := strings.Split(lines[1], ":")[0]
-	pid3 := strings.Split(lines[2], ":")[0]
-	pid4 := strings.Split(lines[3], ":")[0]
+	pid1, _, _ := strings.Cut(lines[0], ":")
+	pid2, _, _ := strings.Cut(lines[1], ":")
+	pid3, _, _ := strings.Cut(lines[2], ":")
+	pid4, _, _ := strings.Cut(lines[3], ":")
 	if pid1 != pid2 || pid1 != pid3 {
 		t.Fatalf("expected requests 1..3 to share daemon PID, got %v", lines)
 	}
@@ -387,8 +387,7 @@ fi
 	start := time.Now()
 	var wg sync.WaitGroup
 	wg.Add(3)
-	for i := 0; i < 3; i++ {
-		i := i
+	for i := range 3 {
 		go func() {
 			defer wg.Done()
 			if _, err := pool.render(context.Background(), script, "/tmp/doc.pdf", i, 160, "/tmp/out.png"); err != nil {
@@ -405,7 +404,7 @@ fi
 		t.Fatal(err)
 	}
 	uniq := make(map[string]bool)
-	for _, pid := range strings.Split(strings.TrimSpace(string(pidBytes)), "\n") {
+	for pid := range strings.SplitSeq(strings.TrimSpace(string(pidBytes)), "\n") {
 		if pid != "" {
 			uniq[pid] = true
 		}
@@ -450,7 +449,7 @@ fi
 		}, nil
 	}
 
-	for page := 0; page < 4; page++ {
+	for page := range 4 {
 		if err := app.loadPDFPage(pageRef{doc.ID, page}, pdfThumbnail, false, 160); err != nil {
 			t.Fatal(err)
 		}
@@ -458,7 +457,7 @@ fi
 	if len(app.pdf.background) != pdfBackgroundPoolSize-1 {
 		t.Fatalf("expected %d non-upgrade background slots claimed, got %d", pdfBackgroundPoolSize-1, len(app.pdf.background))
 	}
-	for i := 0; i < pdfBackgroundPoolSize-1; i++ {
+	for i := range pdfBackgroundPoolSize - 1 {
 		select {
 		case <-startedCh:
 		case <-time.After(time.Second):
@@ -485,7 +484,7 @@ fi
 		t.Fatalf("expected background map capped at %d, got %d", pdfBackgroundPoolSize, len(app.pdf.background))
 	}
 	close(release)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		select {
 		case fn := <-posted:
 			fn()
@@ -556,7 +555,7 @@ func TestPDFForegroundIndependentFromBackground(t *testing.T) {
 	if err := app.loadPDFPage(pageRef{doc.ID, 3}, pdfUpgrade, false, 1600); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case <-bgDone:
 		case <-time.After(time.Second):
@@ -567,7 +566,7 @@ func TestPDFForegroundIndependentFromBackground(t *testing.T) {
 		t.Fatalf("expected both background renders to start while foreground active, got %d", bgStarted.Load())
 	}
 	close(fgRelease)
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		fn := <-posted
 		fn()
 	}
@@ -582,7 +581,7 @@ func TestPDFForegroundIndependentFromBackground(t *testing.T) {
 		}, nil
 	}
 	app.pdf.page = 0
-	for p := 0; p < 5; p++ {
+	for p := range 5 {
 		if err := app.loadPDFPage(pageRef{doc.ID, p}, pdfUpgrade, false, 1024); err != nil {
 			t.Fatal(err)
 		}
@@ -592,7 +591,7 @@ func TestPDFForegroundIndependentFromBackground(t *testing.T) {
 	if len(app.pdf.cache) != 3 {
 		t.Fatalf("expected full-page cache limit 3, got %d", len(app.pdf.cache))
 	}
-	for p := 0; p < 28; p++ {
+	for p := range 28 {
 		if err := app.loadPDFPage(pageRef{doc.ID, p}, pdfThumbnail, false, 160); err != nil {
 			t.Fatal(err)
 		}
@@ -617,8 +616,8 @@ func TestBitmapReleasePixelsWithPNGAndPDFNight(t *testing.T) {
 
 	// 1. PNG thumbnail ReleasePixelsWith draws identical pixels.
 	srcImg := image.NewRGBA(image.Rect(0, 0, 180, 120))
-	for y := 0; y < 120; y++ {
-		for x := 0; x < 180; x++ {
+	for y := range 120 {
+		for x := range 180 {
 			srcImg.SetRGBA(x, y, color.RGBA{R: uint8(x), G: uint8(y * 2), B: 140, A: 255})
 		}
 	}
@@ -704,8 +703,7 @@ func BenchmarkPDFSearchAndThumbsSerialBaseline(b *testing.B) {
 		renderStart := time.Now()
 		var wg sync.WaitGroup
 		wg.Add(8)
-		for p := 0; p < 8; p++ {
-			p := p
+		for p := range 8 {
 			go func() {
 				defer wg.Done()
 				if _, err := shared.render(context.Background(), script, "/tmp/doc.pdf", p, 160, "/tmp/out.png"); err != nil {
@@ -740,8 +738,7 @@ func BenchmarkPDFSearchAndThumbsIsolatedPool(b *testing.B) {
 		renderStart := time.Now()
 		var wg sync.WaitGroup
 		wg.Add(8)
-		for p := 0; p < 8; p++ {
-			p := p
+		for p := range 8 {
 			go func() {
 				defer wg.Done()
 				if _, err := pool.render(context.Background(), script, "/tmp/doc.pdf", p, 160, "/tmp/out.png"); err != nil {
