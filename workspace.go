@@ -974,10 +974,16 @@ func (a *workspace) setMaskRevealed(key string, revealed bool) {
 	if a.revealedMasks == nil {
 		a.revealedMasks = make(map[string]bool)
 	}
+	changed := false
 	if revealed {
+		changed = !a.revealedMasks[key]
 		a.revealedMasks[key] = true
 	} else {
+		changed = a.revealedMasks[key]
 		delete(a.revealedMasks, key)
+	}
+	if changed {
+		a.revealRev++
 	}
 }
 
@@ -996,6 +1002,90 @@ func (a *workspace) setNoteRevealed(id string, revealed bool) {
 	if changed {
 		a.revealRev++
 	}
+}
+
+func isNoteMaskable(n notebook.Note) bool {
+	return n.ID != "" && (noteCardText(n) != "" || noteHasImage(n))
+}
+
+func (a *workspace) reciteScopeNotes() []notebook.Note {
+	if a.scope == "" || a.mode == pdfMode {
+		return a.tree.book.Notes
+	}
+	if _, ok := a.tree.notes[a.scope]; !ok {
+		return a.tree.book.Notes
+	}
+	seen := make(map[string]bool, 32)
+	out := make([]notebook.Note, 0, 32)
+	var walk func(id string)
+	walk = func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		if n, ok := a.tree.notes[id]; ok {
+			out = append(out, n)
+		}
+		for _, cid := range a.tree.kids[id] {
+			walk(cid)
+		}
+	}
+	walk(a.scope)
+	return out
+}
+
+func (a *workspace) reciteProgress() (revealed, total int) {
+	for _, n := range a.reciteScopeNotes() {
+		if isNoteMaskable(n) {
+			total++
+			if a.revealedNotes[n.ID] {
+				revealed++
+			}
+		}
+		for mi, mr := range n.MaskRects {
+			if mr.Page <= 0 {
+				continue
+			}
+			total++
+			key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
+			if a.revealedMasks[key] {
+				revealed++
+			}
+		}
+	}
+	return revealed, total
+}
+
+func (a *workspace) resetReciteProgress() {
+	a.revealedNotes = nil
+	a.revealedMasks = nil
+	a.revealRev++
+	hapticSelection()
+	a.notifyAll()
+}
+
+func (a *workspace) revealAllRecite() {
+	if a.revealedNotes == nil {
+		a.revealedNotes = make(map[string]bool)
+	}
+	if a.revealedMasks == nil {
+		a.revealedMasks = make(map[string]bool)
+	}
+	for _, n := range a.reciteScopeNotes() {
+		if isNoteMaskable(n) {
+			a.revealedNotes[n.ID] = true
+		}
+		for mi, mr := range n.MaskRects {
+			if mr.Page <= 0 {
+				continue
+			}
+			key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
+			a.revealedMasks[key] = true
+		}
+	}
+	a.revealRev++
+	hapticSelection()
+	a.notifyAll()
 }
 
 func (a *workspace) setNote(id string) {

@@ -9,14 +9,57 @@ import (
 	"strings"
 )
 
+func (a *workspace) untitledReciteCue(id string, trail []string, n notebook.Note) string {
+	var parentTitle string
+	parentID := ""
+	if len(trail) >= 2 {
+		parentID = trail[len(trail)-2]
+	} else {
+		parentID = a.tree.parent[id]
+	}
+	if parent, ok := a.tree.notes[parentID]; ok {
+		parentTitle = strings.TrimSpace(parent.Title)
+	}
+	var firstTag string
+	for _, tag := range n.Tags {
+		if t := strings.TrimSpace(tag); t != "" {
+			firstTag = t
+			break
+		}
+	}
+	hasImg := noteHasImage(n)
+	switch {
+	case parentTitle != "" && hasImg:
+		return parentTitle + " · 手写 / 附图笔记"
+	case parentTitle != "":
+		return parentTitle
+	case firstTag != "" && hasImg:
+		return firstTag + " · 手写 / 附图笔记"
+	case firstTag != "":
+		return firstTag
+	case hasImg:
+		return "手写 / 附图笔记"
+	default:
+		return "未命名笔记"
+	}
+}
+
 func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, height float32) {
 	n := a.tree.notes[node.id]
 	touch := a.touchUI()
+	showRehide := a.reciteMode && a.revealedNotes[node.id]
 	barH, btnH, btnPadX, fontSize, icSize := float32(34), float32(26), float32(7), float32(11.5), float32(12.5)
 	estW := float32(256)
 	if touch {
 		barH, btnH, btnPadX, fontSize, icSize = 42, 34, 10, 12.5, 14
 		estW = 304
+	}
+	if showRehide {
+		if touch {
+			estW += 96
+		} else {
+			estW += 78
+		}
 	}
 	barX := clamp(box.X+(box.W-estW)/2, 12, max(12, width-estW-12))
 	barY := box.Y - (barH + 8)
@@ -47,6 +90,23 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 				if textLabel != "" {
 					ui.Text(textLabel).Style(style.FontSize(fontSize), style.FontWeight(550), style.TextColor(fg), style.SingleLine(true))
 				}
+			})
+		}
+
+		if showRehide {
+			ui.ButtonBase().Key("act-rehide").Style(
+				style.Height(btnH), style.Padding(0, btnPadX+2, 0, btnPadX+2), style.Gap(4), style.Radius(99),
+				style.Align(style.Center), style.Justify(style.Center),
+				style.Background(p.tint), style.BorderWidth(1), style.BorderColor(p.tintBorder),
+				style.Hover(style.Background(p.tintBorder.Alpha(.45))),
+				style.Pressed(style.Background(p.pressed)),
+				pressPoseAttr(false),
+			).Label("重新遮盖").Tooltip("重新遮盖此卡片").FocusRingColor(p.accent).OnClick(func() {
+				a.setNoteRevealed(node.id, false)
+				hapticLight()
+				a.notify()
+			}).Children(func() {
+				ui.Text("重新遮盖").Style(style.FontSize(fontSize), style.FontWeight(600), style.TextColor(p.accent), style.SingleLine(true))
 			})
 		}
 
@@ -372,6 +432,23 @@ func (a *workspace) richGraphNode(
 					style.Padding(padY, padX), style.Background(p.tint.Alpha(.7)),
 					trCrossfadePress,
 				).Children(func() {
+					if rawTitle == "" && !hasPage {
+						cue := a.untitledReciteCue(node.id, trail, n)
+						ui.Column().Style(
+							style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Gap(3),
+						).Children(func() {
+							ui.Text(cue).Unselectable().Style(
+								style.FontSize(10.5), style.FontWeight(550),
+								style.TextColor(p.secondary), style.SingleLine(true), style.Ellipsis("…"),
+								style.MaxWidth(max(40, box.W-2*padX)),
+							)
+							ui.Text("点击揭晓内容").Unselectable().Style(
+								style.FontSize(12), style.FontWeight(600),
+								style.TextColor(p.accent), style.SingleLine(true),
+							)
+						})
+						return
+					}
 					ui.Text("点击揭晓内容").Unselectable().Style(
 						style.FontSize(12), style.FontWeight(600),
 						style.TextColor(p.accent), style.SingleLine(true),

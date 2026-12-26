@@ -14,13 +14,20 @@ import (
 
 func (a *workspace) documentWorkspace(p palette, width, height float32) {
 	barH := float32(48)
+	studyBarH := float32(36)
 	if a.touchUI() {
 		barH = 52
+		studyBarH = 44
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		a.workspaceToolbar(p, width, barH)
 		horizontalRule(p)
-		bodyHeight := max(1, height-barH-1)
+		ui.Show(func() bool {
+			a.trackUI()
+			return a.reciteMode
+		}, func() {
+			a.reciteStudyBar(p, width, studyBarH)
+		})
 		showNotesPane := func(w, h float32) {
 			if a.settings.LayoutMode() == notebook.LayoutOutline {
 				a.outlineView(p, w, h)
@@ -37,6 +44,7 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 			mode     workspaceMode
 			layout   string
 			vertical bool
+			recite   bool
 		}
 		bodyKey := ui.NewMemo(func() docBodyKey {
 			a.trackUI()
@@ -44,6 +52,7 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 				mode:     a.mode,
 				layout:   a.settings.LayoutMode(),
 				vertical: a.mode == splitMode && verticalSplit,
+				recite:   a.reciteMode,
 			}
 		})
 		c := ui.Current()
@@ -60,6 +69,10 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		})
 		ui.Dynamic(func() {
 			k := bodyKey.Get()
+			bodyHeight := max(1, height-barH-1)
+			if k.recite {
+				bodyHeight = max(1, height-barH-1-studyBarH-1)
+			}
 			if k.mode == canvasMode {
 				stopSplitSave()
 				a.splitDragging = false
@@ -154,6 +167,112 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 					Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(p.shell))
 			}
 		})
+	})
+}
+
+func (a *workspace) reciteStudyBar(p palette, width, barH float32) {
+	compact := width < 700
+	touch := a.touchUI()
+	padX := float32(14)
+	rowGap := float32(8)
+	btnGap := float32(6)
+	btnH := float32(24)
+	btnPadX := float32(10)
+	fontSize := float32(11.5)
+	progressFontSize := float32(12)
+	if compact {
+		padX = 10
+		rowGap = 6
+		btnGap = 4
+		btnPadX = 7
+		fontSize = 11
+		progressFontSize = 11.5
+	}
+	if touch {
+		btnH = 32
+		if btnPadX < 9 {
+			btnPadX = 9
+		}
+	}
+	type studyBarState struct {
+		revealed int
+		total    int
+		editing  bool
+	}
+	stateMemo := ui.NewMemo(func() studyBarState {
+		a.trackUI()
+		a.trackPDF()
+		rev, tot := a.reciteProgress()
+		return studyBarState{
+			revealed: rev,
+			total:    tot,
+			editing:  a.editing(),
+		}
+	})
+	ui.Column().Key("recite-study-bar").Style(s.Width(s.Fill), s.NoShrink(true), trPanelSlideV).Children(func() {
+		ui.Row().Style(
+			s.Height(barH), s.Width(s.Fill), s.NoShrink(true),
+			s.Padding(0, padX, 0, padX), s.Gap(rowGap), s.Align(s.Center),
+			s.Background(p.tint.Alpha(.75)),
+		).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+				ui.Icon(icBook).Style(s.Width(14), s.Height(14), s.TextColor(p.accent), s.NoShrink(true))
+				ui.Text(func() string {
+					st := stateMemo.Get()
+					return fmt.Sprintf("已揭晓 %d / %d", st.revealed, st.total)
+				}).Style(
+					s.FontSize(progressFontSize), s.FontWeight(600), s.FontFeatures("tnum"),
+					s.TextColor(p.accent), s.SingleLine(true),
+				).ContentTransition(ctNumeric(false))
+			})
+			ui.Box().Style(s.Grow(1), s.MinWidth(0))
+			ui.Row().Style(s.Align(s.Center), s.Gap(btnGap), s.NoShrink(true)).Children(func() {
+				editingFn := func() bool { return stateMemo.Get().editing }
+				ui.ButtonBase().Key("recite-reset-all").Style(
+					s.Height(btnH), s.Padding(0, btnPadX, 0, btnPadX), s.Radius(99),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+					s.Hover(s.Background(p.tint)),
+					s.Pressed(s.Background(p.pressed)),
+					s.Disabled(s.Background(p.elevated.Alpha(.6)), s.TextColor(p.quiet.Alpha(.45))),
+					touchHitSlop(touch, 44, btnH),
+					pressPoseAttr(false),
+				).Label("全部重新遮盖").Tooltip("重新遮盖当前范围内的所有笔记与 PDF 遮罩").Disabled(editingFn).FocusRingColor(p.accent).OnClick(func() {
+					a.resetReciteProgress()
+				}).Children(func() {
+					ui.Text("全部重新遮盖").Style(s.FontSize(fontSize), s.FontWeight(550), s.TextColor(p.accent), s.SingleLine(true))
+				})
+
+				ui.ButtonBase().Key("recite-reveal-all").Style(
+					s.Height(btnH), s.Padding(0, btnPadX, 0, btnPadX), s.Radius(99),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					ui.GradientFill(ui.LinearGradient{From: p.accentTop, To: p.accentBot, Angle: 180}),
+					s.BorderWidth(1), s.BorderColor(p.accentBot),
+					s.Pressed(s.Background(p.accentBot), ui.GradientFill(nil)),
+					s.Disabled(s.Background(p.accent.Alpha(.45)), ui.GradientFill(nil), s.BorderWidth(0)),
+					touchHitSlop(touch, 44, btnH),
+					pressPoseAttr(false),
+				).Label("全部揭晓").Tooltip("揭晓当前范围内的所有笔记与 PDF 遮罩").Disabled(editingFn).FocusRingColor(p.accent).OnClick(func() {
+					a.revealAllRecite()
+				}).Children(func() {
+					ui.Text("全部揭晓").Style(s.FontSize(fontSize), s.FontWeight(600), s.TextColor(p.onAccent), s.SingleLine(true))
+				})
+
+				ui.ButtonBase().Key("recite-exit").Style(
+					s.Height(btnH), s.Padding(0, max(6, btnPadX-2), 0, max(6, btnPadX-2)), s.Radius(6),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Hover(s.Background(p.hover)),
+					s.Pressed(s.Background(p.pressed)),
+					touchHitSlop(touch, 44, btnH),
+					pressPoseAttr(false),
+				).Label("退出背诵").Tooltip("退出背诵遮罩模式").Disabled(editingFn).FocusRingColor(p.accent).OnClick(func() {
+					a.toggleReciteMode()
+				}).Children(func() {
+					ui.Text("退出背诵").Style(s.FontSize(fontSize), s.FontWeight(550), s.TextColor(p.secondary), s.SingleLine(true))
+				})
+			})
+		})
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(p.tintBorder.Alpha(.7)))
 	})
 }
 
