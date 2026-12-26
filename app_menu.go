@@ -2,7 +2,6 @@ package main
 
 import (
 	"math"
-	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -15,7 +14,6 @@ type appMenuRefs struct {
 	importItem     *mygo.MenuItem
 	exportMD       *mygo.MenuItem
 	exportBackup   *mygo.MenuItem
-	syncWebDAV     *mygo.MenuItem
 	commandPalette *mygo.MenuItem
 	modeCanvas     *mygo.MenuItem
 	modeSplit      *mygo.MenuItem
@@ -30,8 +28,6 @@ type appMenuState struct {
 	hasBook        bool
 	canExportMD    bool
 	hasStore       bool
-	hasWebDAV      bool
-	webdavBusy     bool
 	hasDocs        bool
 	sidebarVisible bool
 	reciteMode     bool
@@ -104,18 +100,6 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		Click: runUI(func() {
 			if !a.editing() && !a.busy && a.store != nil {
 				a.exportBackup()
-				a.notify()
-			} else {
-				a.forceSyncAppMenu()
-			}
-		}),
-	}
-	refs.syncWebDAV = &mygo.MenuItem{
-		Label: "WebDAV 立即同步",
-		Icon:  mustMenuIcon("sync", icCloud),
-		Click: runUI(func() {
-			if !a.editing() && !a.busy && !a.webdavBusy && a.store != nil && strings.TrimSpace(a.settings.WebDAVURL) != "" {
-				a.syncSavedWebDAV()
 				a.notify()
 			} else {
 				a.forceSyncAppMenu()
@@ -230,8 +214,6 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 				refs.exportMD,
 				refs.exportBackup,
 				mygo.Separator(),
-				refs.syncWebDAV,
-				mygo.Separator(),
 				{Role: mygo.RoleClose},
 			},
 		},
@@ -271,8 +253,6 @@ func (a *workspace) currentAppMenuState() appMenuState {
 		hasBook:        hasBook,
 		canExportMD:    hasBook && len(a.tree.book.Notes) > 0,
 		hasStore:       a.store != nil,
-		hasWebDAV:      strings.TrimSpace(a.settings.WebDAVURL) != "",
-		webdavBusy:     a.webdavBusy,
 		hasDocs:        hasBook && a.pdf.document != "",
 		sidebarVisible: hasBook && !a.settings.SidebarCollapsed && !a.sidebarHiddenForSplit,
 		reciteMode:     hasBook && a.reciteMode,
@@ -308,7 +288,6 @@ func (a *workspace) syncAppMenuInternal(force bool) {
 	refs.importItem.SetEnabled(idle && next.hasStore)
 	refs.exportMD.SetEnabled(idle && next.canExportMD)
 	refs.exportBackup.SetEnabled(idle && next.hasStore)
-	refs.syncWebDAV.SetEnabled(idle && !next.webdavBusy && next.hasStore && next.hasWebDAV)
 
 	refs.modeCanvas.SetEnabled(!next.editing && next.hasBook)
 	refs.modeSplit.SetEnabled(!next.editing && next.hasDocs)

@@ -198,7 +198,7 @@ func TestReadDrawingAutoSalvageAndQuarantine(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Cold SaveDrawing bypasses readDrawing and overwrites directly (WebDAV repair path).
+		// Cold SaveDrawing bypasses readDrawing and overwrites directly (full-snapshot repair path).
 		repaired := Drawing{Ink: []Stroke{stroke(9)}}
 		if err := NewStore(dir).SaveDrawing(id, repaired); err != nil {
 			t.Fatalf("SaveDrawing overwrite on corrupt store failed: %v", err)

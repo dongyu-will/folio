@@ -303,36 +303,10 @@ func TestASCIIInputsDisableInputMethod(t *testing.T) {
 	}
 	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
 	app.selected = "n1"
-	app.preferencesOpen = true
-
 	tester := ui.NewTester(app.view, 1280, 800)
 	settleFrames(tester, 400*time.Millisecond)
 
-	// Scroll settings modal to reveal WebDAV inputs.
-	for range 6 {
-		if _, ok := tester.Find("WebDAV 服务器地址"); ok {
-			break
-		}
-		tester.Scroll(ui.Point{X: 640, Y: 400}, 0, 500)
-		tester.Frame()
-	}
-	if err := tester.Click("WebDAV 服务器地址"); err != nil {
-		t.Fatalf("click WebDAV 服务器地址: %v", err)
-	}
-	if active, noIME := tester.TextInputActive(); !active || !noIME {
-		t.Fatalf("WebDAV URL input: active=%v noIME=%v, want true, true", active, noIME)
-	}
-	if err := tester.Click("WebDAV 用户名"); err != nil {
-		t.Fatalf("click WebDAV 用户名: %v", err)
-	}
-	if active, noIME := tester.TextInputActive(); !active || !noIME {
-		t.Fatalf("WebDAV User input: active=%v noIME=%v, want true, true", active, noIME)
-	}
-
 	// Sidebar search input must keep IME enabled for Chinese queries.
-	app.preferencesOpen = false
-	app.notify()
-	settleFrames(tester, 400*time.Millisecond)
 	if err := tester.Click("搜索笔记"); err != nil {
 		t.Fatalf("click 搜索笔记: %v", err)
 	}

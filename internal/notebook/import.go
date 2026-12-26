@@ -94,18 +94,18 @@ func (c *contextReader) Read(p []byte) (int, error) {
 var backupSuffix = regexp.MustCompile(`\s*\(\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d\)$`)
 
 type Book struct {
-	ID            string           `json:"id"`
-	Title         string           `json:"title"`
-	Source        string           `json:"source"`
-	Roots         []string         `json:"roots"`
-	Notes         []Note           `json:"notes"`
-	MediaVersion  int              `json:"mediaVersion,omitempty"`
-	SourceTitle   string           `json:"sourceTitle,omitempty"`
-	DeletedNotes  []string         `json:"deletedNotes,omitempty"`
-	DeletedNoteAt map[string]int64 `json:"deletedNoteAt,omitempty"`
-	UpdatedAt     int64            `json:"updatedAt,omitempty"`
-	Documents     []Document       `json:"documents,omitempty"`
-	PDFsScanned   bool             `json:"pdfsScanned,omitempty"`
+	ID           string     `json:"id"`
+	Title        string     `json:"title"`
+	Source       string     `json:"source"`
+	SourceDigest string     `json:"sourceDigest,omitempty"`
+	Roots        []string   `json:"roots"`
+	Notes        []Note     `json:"notes"`
+	MediaVersion int        `json:"mediaVersion,omitempty"`
+	SourceTitle  string     `json:"sourceTitle,omitempty"`
+	DeletedNotes []string   `json:"deletedNotes,omitempty"`
+	UpdatedAt    int64      `json:"updatedAt,omitempty"`
+	Documents    []Document `json:"documents,omitempty"`
+	PDFsScanned  bool       `json:"pdfsScanned,omitempty"`
 }
 
 type Note struct {
@@ -791,7 +791,11 @@ func assembleBooks(topics []sourceTopic, rawNotes []rawSourceNote, digest, sourc
 		if title == "" {
 			title = strings.TrimSuffix(source, filepath.Ext(source))
 		}
-		book := Book{ID: digest + "/" + t.id, Title: title, Source: source, MediaVersion: version}
+		bookID := digest + "/"
+		if t.id != "" {
+			bookID = canonicalBookID(topicBookPrefix + t.id)
+		}
+		book := Book{ID: bookID, Title: title, Source: source, SourceDigest: digest, MediaVersion: version}
 		book.Notes, book.Roots = connectNotes(list, topicRoots)
 		books = append(books, book)
 	}
@@ -805,7 +809,7 @@ func assembleBooks(topics []sourceTopic, rawNotes []rawSourceNote, digest, sourc
 		}
 		orphans = filterSourceNotes(orphans)
 		if len(orphans) > 0 {
-			book := Book{ID: digest, Title: strings.TrimSuffix(source, filepath.Ext(source)), Source: source, MediaVersion: version}
+			book := Book{ID: digest, Title: strings.TrimSuffix(source, filepath.Ext(source)), Source: source, SourceDigest: digest, MediaVersion: version}
 			book.Notes, book.Roots = connectNotes(orphans, nil)
 			books = append(books, book)
 		}

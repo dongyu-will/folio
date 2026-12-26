@@ -142,16 +142,8 @@ func (d *drawingState) strokes(key string) []inkStroke {
 	return d.data.Pages[key]
 }
 
-func (a *workspace) drawingSyncBlocked() bool {
-	if !a.webdavBusy {
-		return false
-	}
-	a.showMessage("正在同步云端笔记，请稍候再修改手写批注", false)
-	return true
-}
-
 func (a *workspace) saveDrawing(next notebook.Drawing) bool {
-	if a.drawingSyncBlocked() || a.busy {
+	if a.busy {
 		return false
 	}
 	if err := a.drawing.loadErr; err != nil {
@@ -190,7 +182,7 @@ func pushDrawing(stack []notebook.Drawing, data notebook.Drawing) []notebook.Dra
 }
 
 func (a *workspace) commitDrawing(next notebook.Drawing) bool {
-	if a.drawingSyncBlocked() || a.busy || a.bookID == "" {
+	if a.busy || a.bookID == "" {
 		return false
 	}
 	if !a.saveDrawing(next) {
@@ -221,7 +213,7 @@ func (a *workspace) commitStrokes(key string, next []inkStroke) {
 }
 
 func (a *workspace) stepDrawing(undo bool) {
-	if a.drawingSyncBlocked() || a.busy {
+	if a.busy {
 		return
 	}
 	d := &a.drawing
@@ -322,11 +314,6 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 		}
 		if tool == panTool || ev.Pointer == ui.PointerTouch && tool != excerptTool && tool != lassoTool ||
 			key != "" && tool == lassoTool || key == "" && tool == excerptTool {
-			return false
-		}
-		if a.webdavBusy {
-			a.drawingSyncBlocked()
-			a.notify()
 			return false
 		}
 		if autoPen {
@@ -677,7 +664,7 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 		).Children(func() {
 			if d.loadErr != nil {
 				inkRetryPill(p, "ink-load-retry", "手写读取异常 · 重试", func() {
-					if a.drawingSyncBlocked() || a.busy {
+					if a.busy {
 						a.notify()
 						return
 					}
