@@ -186,10 +186,10 @@ func (s *Store) saveDocumentFromPath(ctx context.Context, path, title string, ca
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return Document{}, "", err
 	}
+	if err := syncFilePath(path); err != nil {
+		return Document{}, "", mapDiskSpaceError(err)
+	}
 	if err := os.Rename(path, dst); err == nil {
-		if err := syncFilePath(dst); err != nil {
-			return Document{}, "", mapDiskSpaceError(err)
-		}
 		if err := syncDirFn(filepath.Dir(dst)); err != nil {
 			return Document{}, "", mapDiskSpaceError(err)
 		}

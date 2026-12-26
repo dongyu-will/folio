@@ -477,14 +477,24 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	}
 
 	if changed {
+		wroteMedia := sink.hasCreated()
 		if len(files) > 0 {
 			if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
 				return ImportResult{}, err
 			}
 			for name, data := range files {
-				if _, err := writeImmutableFile(s.MediaPath(name), data); err != nil {
+				created, err := writeImmutableFile(s.MediaPath(name), data)
+				if err != nil {
 					return ImportResult{}, err
 				}
+				if created {
+					wroteMedia = true
+				}
+			}
+		}
+		if wroteMedia {
+			if err := syncDirFn(s.mediaDir()); err != nil {
+				return ImportResult{}, err
 			}
 		}
 		if err := s.writeAllShards(library, dirty); err != nil {
@@ -1309,7 +1319,7 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string
 			return Book{}, "", err
 		}
 		clipName = fmt.Sprintf("%x.png", sha256.Sum256(in.ClipPNG))
-		if _, err := writeImmutableFile(filepath.Join(s.mediaDir(), clipName), in.ClipPNG); err != nil {
+		if _, err := writeSyncedImmutableFile(filepath.Join(s.mediaDir(), clipName), in.ClipPNG); err != nil {
 			return Book{}, "", err
 		}
 	}
@@ -1527,6 +1537,12 @@ func (w *storeMediaSink) save(name string, data []byte) error {
 	return err
 }
 
+func (w *storeMediaSink) hasCreated() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.created) > 0
+}
+
 func (w *storeMediaSink) finalize(referenced map[string]bool) {
 	w.mu.Lock()
 	if w.finalized {
@@ -1639,16 +1655,26 @@ var (
 	syncFileFn = func(f *os.File) error { return f.Sync() }
 )
 
-// writeImmutableFile atomically writes and syncs a content-addressed media blob,
-// skipping the write when the immutable target already exists.
-// Returns created=true only when this call newly created the file on disk.
+// writeImmutableFile atomically writes a content-addressed media blob without
+// per-file fsync so batch imports can flush media/ once before committing
+// shards and index.json. Returns created=true only when newly created on disk.
 func writeImmutableFile(path string, data []byte) (created bool, err error) {
+	return writeImmutableFileWithSync(path, data, false)
+}
+
+// writeSyncedImmutableFile atomically writes and syncs a single content-addressed
+// media blob and its parent directory, skipping both when the target exists.
+func writeSyncedImmutableFile(path string, data []byte) (created bool, err error) {
+	return writeImmutableFileWithSync(path, data, true)
+}
+
+func writeImmutableFileWithSync(path string, data []byte, sync bool) (created bool, err error) {
 	if _, err := os.Stat(path); err == nil {
 		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if err := writeAtomicFile(path, ".mgnote-media-*", data, true); err != nil {
+	if err := writeAtomicFile(path, ".mgnote-media-*", data, sync); err != nil {
 		return false, err
 	}
 	return true, nil

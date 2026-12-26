@@ -3,12 +3,16 @@ package notebook
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"howett.net/plist"
 )
 
 func hookSyncFns(t *testing.T, onFile func(*os.File) error, onDir func(string) error) {
@@ -108,13 +112,19 @@ func TestWriteAllShardsSyncsBooksBeforeUpdatingIndex(t *testing.T) {
 		rootDir := filepath.Clean(dir)
 
 		var syncedDirs []string
-		indexMissingDuringBooksSync := false
+		bookUnpublishedDuringBooksSync := false
 		hookSyncFns(t, nil, func(d string) error {
 			clean := filepath.Clean(d)
 			syncedDirs = append(syncedDirs, clean)
 			if clean == booksDir {
-				if _, err := os.Stat(store.indexPath()); errors.Is(err, os.ErrNotExist) {
-					indexMissingDuringBooksSync = true
+				raw, err := os.ReadFile(store.indexPath())
+				if errors.Is(err, os.ErrNotExist) {
+					bookUnpublishedDuringBooksSync = true
+				} else if err == nil {
+					var idx libraryIndex
+					if json.Unmarshal(raw, &idx) == nil && len(idx.Books) == 0 {
+						bookUnpublishedDuringBooksSync = true
+					}
 				}
 			}
 			return syncDir(d)
@@ -125,12 +135,17 @@ func TestWriteAllShardsSyncsBooksBeforeUpdatingIndex(t *testing.T) {
 			t.Fatalf("writeAllShards failed: %v", err)
 		}
 		booksIdx := slices.Index(syncedDirs, booksDir)
-		rootIdx := slices.Index(syncedDirs, rootDir)
-		if booksIdx < 0 || rootIdx < 0 || booksIdx >= rootIdx {
-			t.Fatalf("expected books/ sync before root index dir sync, got %v", syncedDirs)
+		lastRootIdx := -1
+		for i, d := range syncedDirs {
+			if d == rootDir {
+				lastRootIdx = i
+			}
 		}
-		if !indexMissingDuringBooksSync {
-			t.Fatal("expected index.json not to be written before books/ sync completed")
+		if booksIdx < 0 || lastRootIdx < 0 || booksIdx >= lastRootIdx {
+			t.Fatalf("expected books/ sync before final root index dir sync, got %v", syncedDirs)
+		}
+		if !bookUnpublishedDuringBooksSync {
+			t.Fatal("expected book-1 not to be published in index.json before books/ sync completed")
 		}
 		raw, err := os.ReadFile(store.indexPath())
 		if err != nil {
@@ -159,25 +174,213 @@ func TestWriteAllShardsSyncsBooksBeforeUpdatingIndex(t *testing.T) {
 		if err := store.writeAllShards(lib, map[string]bool{"book-fail": true}); !errors.Is(err, boom) {
 			t.Fatalf("writeAllShards error = %v, want %v", err, boom)
 		}
-		if _, err := os.Stat(store.indexPath()); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("index.json must not be written if books/ sync fails, got err=%v", err)
+		if raw, err := os.ReadFile(store.indexPath()); err == nil {
+			var idx libraryIndex
+			if err := json.Unmarshal(raw, &idx); err != nil {
+				t.Fatalf("unexpected invalid index.json: %v", err)
+			}
+			if len(idx.Books) != 0 {
+				t.Fatalf("index.json must not publish book-fail if books/ sync fails, got %+v", idx.Books)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected index.json stat error: %v", err)
 		}
 	})
 }
 
-func TestWriteImmutableFileSyncsNewAndSkipsExisting(t *testing.T) {
-	mediaDir := filepath.Join(t.TempDir(), "media")
-	if err := os.MkdirAll(mediaDir, 0700); err != nil {
+func createTestMultiMediaMarginDB(t *testing.T, path, topicID, topicTitle string, images [][]byte) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(mediaDir, "abcd1234.png")
-	payload := []byte("fake-png-bytes")
+	defer db.Close()
+	for _, q := range []string{
+		"CREATE TABLE ZTOPIC (Z_PK INTEGER, ZTOPICID TEXT, ZTITLE TEXT, ZMINDLINKS TEXT)",
+		"CREATE TABLE ZBOOKNOTE (Z_PK INTEGER, ZNOTEID TEXT, ZTOPICID TEXT, ZGROUPNOTEID TEXT, ZNOTETITLE TEXT, ZNOTES_TEXT TEXT, ZHIGHLIGHT_TEXT TEXT, ZSTARTPAGE INTEGER, ZMINDLINKS TEXT, ZHIGHLIGHT_PIC BLOB, ZNOTES BLOB)",
+		"CREATE TABLE ZMEDIA (ZMD5 TEXT, ZDATA BLOB)",
+	} {
+		if _, err := db.ExecContext(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archive := func(objects ...any) []byte {
+		data, err := plist.Marshal(map[string]any{
+			"$archiver": "NSKeyedArchiver", "$top": map[string]any{"root": plist.UID(1)},
+			"$objects": append([]any{"$null"}, objects...),
+		}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	if _, err := db.Exec("INSERT INTO ZTOPIC VALUES (1, ?, ?, ?)", topicID, topicTitle, "n1"); err != nil {
+		t.Fatal(err)
+	}
+	for i, img := range images {
+		key := fmt.Sprintf("img-key-%d", i+1)
+		clip := archive(map[string]any{
+			"NS.keys": []any{plist.UID(2)}, "NS.objects": []any{plist.UID(3)},
+		}, "paint", key)
+		if _, err := db.Exec("INSERT INTO ZMEDIA VALUES (?, ?)", key, archive(map[string]any{"NS.data": img})); err != nil {
+			t.Fatal(err)
+		}
+		noteID := fmt.Sprintf("n%d", i+1)
+		if _, err := db.Exec(
+			"INSERT INTO ZBOOKNOTE VALUES (?, ?, ?, '', ?, ?, '', 1, '', ?, NULL)",
+			i+1, noteID, topicID, fmt.Sprintf("Note %d", i+1), fmt.Sprintf("Body %d", i+1), clip,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWriteImmutableFileAndBatchImportMediaSync(t *testing.T) {
+	t.Run("writeImmutableFile-skips-per-file-sync", func(t *testing.T) {
+		mediaDir := filepath.Join(t.TempDir(), "media")
+		if err := os.MkdirAll(mediaDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(mediaDir, "abcd1234.png")
+		payload := []byte("fake-png-bytes")
+
+		var events []string
+		hookSyncFns(
+			t,
+			func(f *os.File) error {
+				events = append(events, "file:"+filepath.Dir(f.Name()))
+				return f.Sync()
+			},
+			func(d string) error {
+				events = append(events, "dir:"+filepath.Clean(d))
+				return syncDir(d)
+			},
+		)
+
+		created, err := writeImmutableFile(target, payload)
+		if err != nil || !created {
+			t.Fatalf("first writeImmutableFile = (%v, %v), want (true, nil)", created, err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("writeImmutableFile should not perform per-file file/dir sync, got %v", events)
+		}
+
+		created, err = writeImmutableFile(target, payload)
+		if err != nil || created {
+			t.Fatalf("second writeImmutableFile = (%v, %v), want (false, nil)", created, err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("expected existing immutable target to skip sync, got %v", events)
+		}
+	})
+
+	t.Run("batch-import-syncs-media-dir-once-before-shards", func(t *testing.T) {
+		srcDir := t.TempDir()
+		dbPath := filepath.Join(srcDir, "batch.marginnotes")
+		images := [][]byte{
+			makePNG(t, 4, 4, 1),
+			makePNG(t, 4, 4, 2),
+			makePNG(t, 4, 4, 3),
+		}
+		createTestMultiMediaMarginDB(t, dbPath, "topic-batch", "Batch Media", images)
+
+		storeDir := t.TempDir()
+		store := NewStore(storeDir)
+		mediaDir := filepath.Clean(store.mediaDir())
+		booksDir := filepath.Clean(store.booksDir())
+		rootDir := filepath.Clean(storeDir)
+
+		var mediaFileSyncs int
+		var mediaDirSyncs int
+		var syncedDirs []string
+		indexMissingDuringMediaSync := false
+		hookSyncFns(
+			t,
+			func(f *os.File) error {
+				if filepath.Clean(filepath.Dir(f.Name())) == mediaDir {
+					mediaFileSyncs++
+				}
+				return f.Sync()
+			},
+			func(d string) error {
+				clean := filepath.Clean(d)
+				syncedDirs = append(syncedDirs, clean)
+				if clean == mediaDir {
+					mediaDirSyncs++
+					if _, err := os.Stat(store.indexPath()); errors.Is(err, os.ErrNotExist) {
+						indexMissingDuringMediaSync = true
+					}
+				}
+				return syncDir(d)
+			},
+		)
+
+		if _, err := store.Import(dbPath); err != nil {
+			t.Fatalf("Import failed: %v", err)
+		}
+		if mediaFileSyncs != 0 {
+			t.Fatalf("expected 0 per-file fsyncs in media/, got %d", mediaFileSyncs)
+		}
+		if mediaDirSyncs != 1 {
+			t.Fatalf("expected exactly 1 dir fsync on media/, got %d (dirs=%v)", mediaDirSyncs, syncedDirs)
+		}
+		mediaIdx := slices.Index(syncedDirs, mediaDir)
+		booksIdx := slices.Index(syncedDirs, booksDir)
+		lastRootIdx := -1
+		for i, d := range syncedDirs {
+			if d == rootDir {
+				lastRootIdx = i
+			}
+		}
+		if mediaIdx < 0 || booksIdx < 0 || lastRootIdx < 0 || !(mediaIdx < booksIdx && booksIdx < lastRootIdx) {
+			t.Fatalf("expected sync order media/ -> books/ -> final root index, got %v", syncedDirs)
+		}
+		if !indexMissingDuringMediaSync {
+			t.Fatal("expected index.json not to exist when media/ was synced")
+		}
+	})
+
+	t.Run("batch-import-media-sync-error-aborts-shards", func(t *testing.T) {
+		srcDir := t.TempDir()
+		dbPath := filepath.Join(srcDir, "batch-err.marginnotes")
+		createTestMultiMediaMarginDB(t, dbPath, "topic-batch-err", "Batch Err", [][]byte{makePNG(t, 4, 4, 9)})
+
+		store := NewStore(t.TempDir())
+		mediaDir := filepath.Clean(store.mediaDir())
+		boom := errors.New("simulated media dir sync EIO")
+		hookSyncFns(t, nil, func(d string) error {
+			if filepath.Clean(d) == mediaDir {
+				return boom
+			}
+			return syncDir(d)
+		})
+
+		if _, err := store.Import(dbPath); !errors.Is(err, boom) {
+			t.Fatalf("Import error = %v, want %v", err, boom)
+		}
+		if _, err := os.Stat(store.indexPath()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("index.json must not be written if media/ sync fails, got err=%v", err)
+		}
+	})
+}
+
+func TestAddExcerptNoteSyncsClipAndMediaBeforeBook(t *testing.T) {
+	storeDir := t.TempDir()
+	store := NewStore(storeDir)
+	lib := Library{Books: []Book{{ID: "book-excerpt", Title: "Excerpt Book"}}}
+	if err := store.writeAllShards(lib, map[string]bool{"book-excerpt": true}); err != nil {
+		t.Fatalf("seed writeAllShards failed: %v", err)
+	}
+
+	mediaDir := filepath.Clean(store.mediaDir())
+	booksDir := filepath.Clean(store.booksDir())
+	clipPNG := makePNG(t, 8, 8, 7)
 
 	var events []string
 	hookSyncFns(
 		t,
 		func(f *os.File) error {
-			events = append(events, "file:"+filepath.Dir(f.Name()))
+			events = append(events, "file:"+filepath.Clean(filepath.Dir(f.Name())))
 			return f.Sync()
 		},
 		func(d string) error {
@@ -186,22 +389,28 @@ func TestWriteImmutableFileSyncsNewAndSkipsExisting(t *testing.T) {
 		},
 	)
 
-	created, err := writeImmutableFile(target, payload)
-	if err != nil || !created {
-		t.Fatalf("first writeImmutableFile = (%v, %v), want (true, nil)", created, err)
+	if _, _, err := store.AddExcerptNote("book-excerpt", ExcerptNoteInput{
+		Title:   "First Clip",
+		ClipPNG: clipPNG,
+	}); err != nil {
+		t.Fatalf("AddExcerptNote first failed: %v", err)
 	}
-	wantEvents := []string{"file:" + filepath.Clean(mediaDir), "dir:" + filepath.Clean(mediaDir)}
-	if !slices.Equal(events, wantEvents) {
-		t.Fatalf("first write sync events = %v, want %v", events, wantEvents)
+	wantFirst := []string{"file:" + mediaDir, "dir:" + mediaDir, "file:" + booksDir, "dir:" + booksDir}
+	if !slices.Equal(events, wantFirst) {
+		t.Fatalf("first AddExcerptNote sync events = %v, want %v", events, wantFirst)
 	}
 
+	// Reusing the same clip PNG skips clip file and media/ dir sync.
 	events = nil
-	created, err = writeImmutableFile(target, payload)
-	if err != nil || created {
-		t.Fatalf("second writeImmutableFile = (%v, %v), want (false, nil)", created, err)
+	if _, _, err := store.AddExcerptNote("book-excerpt", ExcerptNoteInput{
+		Title:   "Second Clip Same PNG",
+		ClipPNG: clipPNG,
+	}); err != nil {
+		t.Fatalf("AddExcerptNote second failed: %v", err)
 	}
-	if len(events) != 0 {
-		t.Fatalf("expected existing immutable target to skip file and dir sync, got %v", events)
+	wantSecond := []string{"file:" + booksDir, "dir:" + booksDir}
+	if !slices.Equal(events, wantSecond) {
+		t.Fatalf("second AddExcerptNote sync events = %v, want %v", events, wantSecond)
 	}
 }
 
@@ -259,14 +468,20 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 		}
 
 		var events []string
+		dstMissingDuringFileSync := false
+		dstPresentDuringDirSync := false
 		hookSyncFns(
 			t,
 			func(f *os.File) error {
 				events = append(events, "file:"+filepath.Clean(f.Name()))
+				entries, _ := os.ReadDir(docsDir)
+				dstMissingDuringFileSync = len(entries) == 0
 				return f.Sync()
 			},
 			func(d string) error {
 				events = append(events, "dir:"+filepath.Clean(d))
+				entries, _ := os.ReadDir(docsDir)
+				dstPresentDuringDirSync = len(entries) == 1
 				return syncDir(d)
 			},
 		)
@@ -275,10 +490,18 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 		if err != nil {
 			t.Fatalf("saveDocumentFromPath(canMove=true) failed: %v", err)
 		}
-		dst := filepath.Clean(store.DocumentPath(doc.ID))
-		want := []string{"file:" + dst, "dir:" + docsDir}
+		if _, err := os.Stat(store.DocumentPath(doc.ID)); err != nil {
+			t.Fatalf("moved PDF missing: %v", err)
+		}
+		want := []string{"file:" + filepath.Clean(src1), "dir:" + docsDir}
 		if !slices.Equal(events, want) {
 			t.Fatalf("saveDocumentFromPath(canMove=true) sync events = %v, want %v", events, want)
+		}
+		if !dstMissingDuringFileSync {
+			t.Fatal("expected source file sync to happen before os.Rename into documents/")
+		}
+		if !dstPresentDuringDirSync {
+			t.Fatal("expected documents/ dir sync to happen after os.Rename")
 		}
 
 		// Duplicate import with canMove=true skips both file and dir sync.
@@ -292,6 +515,41 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 		}
 		if len(events) != 0 {
 			t.Fatalf("duplicate saveDocumentFromPath(canMove=true) should skip syncs, got %v", events)
+		}
+	})
+
+	t.Run("saveDocumentFromPath-canMove-sync-error-before-rename", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(dir)
+		docsDir := filepath.Clean(filepath.Join(dir, "documents"))
+
+		src := filepath.Join(dir, "source-fail.pdf")
+		if err := os.WriteFile(src, pdfBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		boom := errors.New("simulated source file sync EIO")
+		dirSynced := false
+		hookSyncFns(
+			t,
+			func(f *os.File) error { return boom },
+			func(d string) error {
+				dirSynced = true
+				return syncDir(d)
+			},
+		)
+
+		if _, _, err := store.saveDocumentFromPath(context.Background(), src, "Fail PDF", true, nil); !errors.Is(err, boom) {
+			t.Fatalf("saveDocumentFromPath error = %v, want %v", err, boom)
+		}
+		if dirSynced {
+			t.Fatal("documents/ dir must not be synced when source file sync fails")
+		}
+		if entries, _ := os.ReadDir(docsDir); len(entries) != 0 {
+			t.Fatalf("documents/ must remain empty when source file sync fails, got %d entries", len(entries))
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Fatalf("source file should remain in place when sync fails before rename: %v", err)
 		}
 	})
 }

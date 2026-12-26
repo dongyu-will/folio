@@ -28,8 +28,20 @@ func TestIsUnsupportedDirSyncError(t *testing.T) {
 	if !isUnsupportedDirSyncError(syscall.ENOSYS) {
 		t.Fatal("expected ENOSYS to be ignored as unsupported dir sync error")
 	}
+	if !isUnsupportedDirSyncError(syscall.EOPNOTSUPP) {
+		t.Fatal("expected EOPNOTSUPP to be ignored as unsupported dir sync error")
+	}
+	if !isUnsupportedDirSyncError(syscall.ENOTSUP) {
+		t.Fatal("expected ENOTSUP to be ignored as unsupported dir sync error")
+	}
 	if !isUnsupportedDirSyncError(fmt.Errorf("fsync dir: %w", syscall.EINVAL)) {
 		t.Fatal("expected wrapped EINVAL to be ignored")
+	}
+	if !isUnsupportedDirSyncError(fmt.Errorf("fsync dir: %w", syscall.EOPNOTSUPP)) {
+		t.Fatal("expected wrapped EOPNOTSUPP to be ignored")
+	}
+	if !isUnsupportedDirSyncError(fmt.Errorf("fsync dir: %w", syscall.ENOTSUP)) {
+		t.Fatal("expected wrapped ENOTSUP to be ignored")
 	}
 	if isUnsupportedDirSyncError(syscall.EIO) {
 		t.Fatal("EIO must not be ignored")
