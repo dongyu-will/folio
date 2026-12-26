@@ -167,34 +167,6 @@ func (e *wasmEngine) init() error {
 	return e.initErr
 }
 
-func (e *wasmEngine) callMath(payload []byte) ([]byte, error) {
-	if err := e.init(); err != nil {
-		return nil, err
-	}
-	return e.call(e.mathFn, payload)
-}
-
-func (e *wasmEngine) callDSL(payload []byte) ([]byte, error) {
-	if err := e.init(); err != nil {
-		return nil, err
-	}
-	return e.call(e.dslFn, payload)
-}
-
-func (e *wasmEngine) callSessionCreate(payload []byte) ([]byte, error) {
-	if err := e.init(); err != nil {
-		return nil, err
-	}
-	return e.call(e.sessionCreateFn, payload)
-}
-
-func (e *wasmEngine) callSessionAction(payload []byte) ([]byte, error) {
-	if err := e.init(); err != nil {
-		return nil, err
-	}
-	return e.call(e.sessionActionFn, payload)
-}
-
 func (e *wasmEngine) destroySession(handle uint32) {
 	if handle == 0 {
 		return
@@ -207,9 +179,16 @@ func (e *wasmEngine) destroySession(handle uint32) {
 	_, _ = e.sessionDestroyFn.Call(context.Background(), uint64(handle))
 }
 
-func (e *wasmEngine) call(fn api.Function, payload []byte) ([]byte, error) {
+func (e *wasmEngine) call(selectFn func(*wasmEngine) api.Function, payload []byte) ([]byte, error) {
 	if err := e.init(); err != nil {
 		return nil, err
+	}
+	if selectFn == nil {
+		return nil, errors.New("wasm export selector is nil")
+	}
+	fn := selectFn(e)
+	if fn == nil {
+		return nil, errors.New("wasm export is nil")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -297,7 +276,7 @@ func RenderMath(latex string, displayMode bool, fontSize float32) MathLayout {
 	if err != nil {
 		return MathLayout{OK: false, Error: err.Error()}
 	}
-	raw, err := engineInst.callMath(reqBytes)
+	raw, err := engineInst.call(func(e *wasmEngine) api.Function { return e.mathFn }, reqBytes)
 	if err != nil {
 		return MathLayout{OK: false, Error: err.Error()}
 	}
@@ -330,14 +309,39 @@ func canonicalPaletteKey(palette map[string]string) string {
 	return sb.String()
 }
 
+type figraDSLRequest struct {
+	DSL     string            `json:"dsl"`
+	Theme   string            `json:"theme"`
+	Palette map[string]string `json:"palette,omitempty"`
+}
+
+func figraTheme(dark bool) string {
+	if dark {
+		return "dark"
+	}
+	return "light"
+}
+
+func callFigraJSON[T any](selectFn func(*wasmEngine) api.Function, req any) (T, error) {
+	var out T
+	reqBytes, err := json.Marshal(req)
+	if err != nil {
+		return out, fmt.Errorf("figra_abi encode: %w", err)
+	}
+	raw, err := engineInst.call(selectFn, reqBytes)
+	if err != nil {
+		return out, fmt.Errorf("figra_abi runtime: %w", err)
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, fmt.Errorf("figra_abi decode: %w", err)
+	}
+	return out, nil
+}
+
 // PeekFigraCache checks whether the Figra render for (dsl, dark, palette)
 // is already cached without invoking the WASM engine.
 func PeekFigraCache(dsl string, dark bool, palette map[string]string) (FigraRender, bool) {
-	theme := "light"
-	if dark {
-		theme = "dark"
-	}
-	return figraCache.get(figraCacheKey{dsl: dsl, theme: theme, paletteKey: canonicalPaletteKey(palette)})
+	return figraCache.get(figraCacheKey{dsl: dsl, theme: figraTheme(dark), paletteKey: canonicalPaletteKey(palette)})
 }
 
 // ClearCaches drops cached math and Figra render outputs without blocking on WASM.
@@ -349,10 +353,7 @@ func ClearCaches() {
 
 // RenderFigra compiles and renders a Figra DSL source block into a vector DisplayList.
 func RenderFigra(dsl string, dark bool, palette map[string]string) FigraRender {
-	theme := "light"
-	if dark {
-		theme = "dark"
-	}
+	theme := figraTheme(dark)
 	pkey := canonicalPaletteKey(palette)
 	key := figraCacheKey{dsl: dsl, theme: theme, paletteKey: pkey}
 	if cached, ok := figraCache.get(key); ok {
@@ -360,25 +361,13 @@ func RenderFigra(dsl string, dark bool, palette map[string]string) FigraRender {
 	}
 
 	ep := cacheEpoch.Load()
-	reqBytes, err := json.Marshal(struct {
-		DSL     string            `json:"dsl"`
-		Theme   string            `json:"theme"`
-		Palette map[string]string `json:"palette,omitempty"`
-	}{
+	out, err := callFigraJSON[FigraRender](func(e *wasmEngine) api.Function { return e.dslFn }, figraDSLRequest{
 		DSL:     dsl,
 		Theme:   theme,
 		Palette: palette,
 	})
 	if err != nil {
-		return FigraRender{OK: false, RuntimeErr: fmt.Sprintf("figra_abi encode: %v", err)}
-	}
-	raw, err := engineInst.callDSL(reqBytes)
-	if err != nil {
-		return FigraRender{OK: false, RuntimeErr: fmt.Sprintf("figra_abi runtime: %v", err)}
-	}
-	var out FigraRender
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return FigraRender{OK: false, RuntimeErr: fmt.Sprintf("figra_abi decode: %v", err)}
+		return FigraRender{OK: false, RuntimeErr: err.Error()}
 	}
 	if cacheEpoch.Load() == ep {
 		figraCache.put(key, out)
@@ -395,29 +384,13 @@ type Session struct {
 
 // OpenSession compiles dsl into a live interactive WASM SceneSession and renders its initial frame.
 func OpenSession(dsl string, dark bool, palette map[string]string) (*Session, SessionResp) {
-	theme := "light"
-	if dark {
-		theme = "dark"
-	}
-	reqBytes, err := json.Marshal(struct {
-		DSL     string            `json:"dsl"`
-		Theme   string            `json:"theme"`
-		Palette map[string]string `json:"palette,omitempty"`
-	}{
+	out, err := callFigraJSON[SessionResp](func(e *wasmEngine) api.Function { return e.sessionCreateFn }, figraDSLRequest{
 		DSL:     dsl,
-		Theme:   theme,
+		Theme:   figraTheme(dark),
 		Palette: palette,
 	})
 	if err != nil {
-		return nil, SessionResp{OK: false, RuntimeErr: fmt.Sprintf("figra_abi encode: %v", err)}
-	}
-	raw, err := engineInst.callSessionCreate(reqBytes)
-	if err != nil {
-		return nil, SessionResp{OK: false, RuntimeErr: fmt.Sprintf("figra_abi runtime: %v", err)}
-	}
-	var out SessionResp
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, SessionResp{OK: false, RuntimeErr: fmt.Sprintf("figra_abi decode: %v", err)}
+		return nil, SessionResp{OK: false, RuntimeErr: err.Error()}
 	}
 	if !out.OK || out.Handle == 0 {
 		return nil, out
@@ -436,7 +409,7 @@ func (s *Session) action(act any) SessionResp {
 	if closed || handle == 0 {
 		return SessionResp{OK: false, RuntimeErr: "figra session closed"}
 	}
-	reqBytes, err := json.Marshal(struct {
+	out, err := callFigraJSON[SessionResp](func(e *wasmEngine) api.Function { return e.sessionActionFn }, struct {
 		Handle uint32 `json:"handle"`
 		Action any    `json:"action"`
 	}{
@@ -444,29 +417,17 @@ func (s *Session) action(act any) SessionResp {
 		Action: act,
 	})
 	if err != nil {
-		return SessionResp{OK: false, RuntimeErr: fmt.Sprintf("figra_abi encode: %v", err)}
-	}
-	raw, err := engineInst.callSessionAction(reqBytes)
-	if err != nil {
-		return SessionResp{OK: false, RuntimeErr: fmt.Sprintf("figra_abi runtime: %v", err)}
-	}
-	var out SessionResp
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return SessionResp{OK: false, RuntimeErr: fmt.Sprintf("figra_abi decode: %v", err)}
+		return SessionResp{OK: false, RuntimeErr: err.Error()}
 	}
 	return out
 }
 
 func (s *Session) SetTheme(dark bool, palette map[string]string) SessionResp {
-	theme := "light"
-	if dark {
-		theme = "dark"
-	}
 	return s.action(struct {
 		Type    string            `json:"type"`
 		Theme   string            `json:"theme"`
 		Palette map[string]string `json:"palette,omitempty"`
-	}{Type: "set_theme", Theme: theme, Palette: palette})
+	}{Type: "set_theme", Theme: figraTheme(dark), Palette: palette})
 }
 
 func (s *Session) Pan(dxPx, dyPx float64) SessionResp {
