@@ -1188,3 +1188,267 @@ func TestPDFSearchSanitizedErrorsTruncationAndPageClamp(t *testing.T) {
 		t.Fatalf("unexpected static effects: %v", se)
 	}
 }
+
+func TestPDFExcerptTouchLockSyncsWithoutReloadOrStrokeRebuild(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	tmpPDF := filepath.Join(t.TempDir(), "touchlock.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+		t.Fatalf("write sample pdf: %v", err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatalf("import sample pdf: %v", err)
+	}
+	app := &workspace{store: store}
+	app.setLibrary(res.Library, res.BookID)
+	app.settings.SidebarCollapsed = true
+	docID := app.tree.book.Documents[0].ID
+	pageImage := image.NewRGBA(image.Rect(0, 0, 800, 600))
+	draw.Draw(pageImage, pageImage.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, draw.Src)
+	page := ui.NewBitmap(pageImage)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docID, 0}: {light: page, night: page, raster: pageImage, count: 5},
+	}
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+	app.pdf.zoom = 2.0
+	app.notifyPDF()
+	tester.Frame()
+
+	sheet, ok := tester.Find("PDF 原页与留白")
+	if !ok {
+		t.Fatal("PDF page sheet missing")
+	}
+
+	touchDrag := func(x1, y1, x2, y2 float32) {
+		tester.FingerDown(ui.Point{X: x1, Y: y1})
+		const steps = 4
+		for i := 1; i <= steps; i++ {
+			f := float32(i) / steps
+			tester.FingerMove(ui.Point{X: x1 + (x2-x1)*f, Y: y1 + (y2-y1)*f})
+			tester.Advance(16 * time.Millisecond)
+		}
+		tester.Advance(200 * time.Millisecond)
+		tester.FingerUp(ui.Point{X: x2, Y: y2})
+		tester.Frame()
+	}
+
+	// 1. In panTool, a vertical touch drag scrolls the zoomed PDF page.
+	scrollBefore := app.pdf.scroll.Y()
+	sx, sy := sheet.X+160, sheet.Y+260
+	touchDrag(sx, sy, sx, sy-140)
+	if app.pdf.scroll.Y() <= scrollBefore+20 {
+		t.Fatalf("expected touch drag in panTool to scroll PDF page: before=%g after=%g", scrollBefore, app.pdf.scroll.Y())
+	}
+
+	// 2. Switching to excerptTool on the already-rendered page attaches the rigid touch lock immediately.
+	if err := tester.Click("框选摘录"); err != nil {
+		t.Fatalf("click 框选摘录: %v", err)
+	}
+	app.pdf.scroll.ScrollTo(0, 120)
+	tester.Frame()
+	scrollLocked := app.pdf.scroll.Y()
+	tester.FingerDown(ui.Point{X: sheet.X + 80, Y: sheet.Y + 260})
+	for i := 1; i <= 4; i++ {
+		f := float32(i) / 4
+		tester.FingerMove(ui.Point{X: sheet.X + 80 + 180*f, Y: sheet.Y + 260 - 120*f})
+		tester.Advance(16 * time.Millisecond)
+	}
+	if abs(app.pdf.scroll.Y()-scrollLocked) > 1 {
+		t.Fatalf("expected PDF scroll to stay locked during excerpt drag: before=%g mid=%g", scrollLocked, app.pdf.scroll.Y())
+	}
+	tester.FingerUp(ui.Point{X: sheet.X + 260, Y: sheet.Y + 140})
+	tester.Frame()
+	if len(app.tree.book.Notes) != 1 {
+		t.Fatalf("expected touch drag in excerptTool to create 1 excerpt note without reload, got %d", len(app.tree.book.Notes))
+	}
+
+	// 3. Switching back to panTool removes the rigid touch lock immediately on the same page.
+	if err := tester.Click("浏览与选择"); err != nil {
+		t.Fatalf("click 浏览与选择: %v", err)
+	}
+	scrollUnlockBefore := app.pdf.scroll.Y()
+	touchDrag(sx, sy, sx, sy-140)
+	if app.pdf.scroll.Y() <= scrollUnlockBefore+20 {
+		t.Fatalf("expected touch drag after exiting excerptTool to resume scrolling: before=%g after=%g", scrollUnlockBefore, app.pdf.scroll.Y())
+	}
+
+	// 4. Drawing pen strokes on the PDF does not rebuild pdfSheet (excerptLock stays false).
+	if err := tester.Click("钢笔"); err != nil {
+		t.Fatalf("click 钢笔: %v", err)
+	}
+	tester.Frame()
+	scrollPen := app.pdf.scroll.Y()
+	tester.UsePointer(ui.PointerPen, 0.6)
+	tester.Press(ui.Point{X: sheet.X + 100, Y: sheet.Y + 140}, 0)
+	tester.MoveTo(ui.Point{X: sheet.X + 200, Y: sheet.Y + 180})
+	tester.Release(ui.Point{X: sheet.X + 200, Y: sheet.Y + 180})
+	tester.UsePointer(ui.PointerMouse, 0)
+	tester.Frame()
+	if len(app.drawing.data.Pages[docID+":0"]) != 1 {
+		t.Fatalf("expected 1 pen stroke on page 0, got %+v", app.drawing.data.Pages)
+	}
+	if abs(app.pdf.scroll.Y()-scrollPen) > 1 {
+		t.Fatalf("drawing a pen stroke unexpectedly changed PDF scroll (sheet rebuild): before=%g after=%g", scrollPen, app.pdf.scroll.Y())
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}
+
+func TestInkDockActiveOptionCuesTooltipsAndNoSilentPanFallback(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:        "ink-cues",
+		Title:     "批注测试",
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "定理 1", Body: "内容"}},
+		Documents: []notebook.Document{{ID: "doc1", Title: "讲义.pdf"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.settings.SidebarCollapsed = true
+	app.mode = splitMode
+	app.drawing.dockOpen = true
+	pageImage := image.NewRGBA(image.Rect(0, 0, 450, 600))
+	draw.Draw(pageImage, pageImage.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	page := ui.NewBitmap(pageImage)
+	app.pdf.cache = map[pageRef]renderedPDFPage{{"doc1", 0}: {light: page, night: page, raster: pageImage, count: 3}}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. Second-tapping lassoTool and excerptTool keeps them selected instead of falling back to panTool.
+	if err := tester.Click("套索"); err != nil {
+		t.Fatalf("first click 套索: %v", err)
+	}
+	if app.drawing.tool != lassoTool {
+		t.Fatalf("expected lassoTool, got %v", app.drawing.tool)
+	}
+	if err := tester.Click("套索"); err != nil {
+		t.Fatalf("second click 套索: %v", err)
+	}
+	if app.drawing.tool != lassoTool || app.drawing.toolPrefs {
+		t.Fatalf("second tap on 套索 should keep lassoTool active without toolPrefs, got tool=%v prefs=%v", app.drawing.tool, app.drawing.toolPrefs)
+	}
+
+	if err := tester.Click("框选摘录"); err != nil {
+		t.Fatalf("first click 框选摘录: %v", err)
+	}
+	if app.drawing.tool != excerptTool {
+		t.Fatalf("expected excerptTool, got %v", app.drawing.tool)
+	}
+	if err := tester.Click("框选摘录"); err != nil {
+		t.Fatalf("second click 框选摘录: %v", err)
+	}
+	if app.drawing.tool != excerptTool || app.drawing.toolPrefs {
+		t.Fatalf("second tap on 框选摘录 should keep excerptTool active without toolPrefs, got tool=%v prefs=%v", app.drawing.tool, app.drawing.toolPrefs)
+	}
+
+	// 浏览与选择 remains the single canonical control to enter panTool.
+	if err := tester.Click("浏览与选择"); err != nil {
+		t.Fatalf("click 浏览与选择: %v", err)
+	}
+	if app.drawing.tool != panTool {
+		t.Fatalf("expected panTool after clicking 浏览与选择, got %v", app.drawing.tool)
+	}
+
+	// 2. Active pen shows disclosure cue, descriptive tooltip, and live color swatch dot.
+	if err := tester.Click("钢笔"); err != nil {
+		t.Fatalf("click 钢笔: %v", err)
+	}
+	if app.drawing.tool != penTool || app.drawing.toolPrefs {
+		t.Fatalf("expected active penTool with calm collapsed penOptions, got tool=%v prefs=%v", app.drawing.tool, app.drawing.toolPrefs)
+	}
+	penRect, ok := tester.Find("钢笔")
+	if !ok {
+		t.Fatal("钢笔 button missing")
+	}
+	tester.MoveTo(ui.Point{X: penRect.X + penRect.W/2, Y: penRect.Y + penRect.H/2})
+	tester.Advance(700 * time.Millisecond)
+	if !tester.HasText("钢笔 · 再次点击调整选项") {
+		t.Fatalf("expected active pen tooltip '钢笔 · 再次点击调整选项', texts=%v", tester.Texts())
+	}
+
+	// Tap active pen again to open penOptions and choose cobalt blue + thick stroke.
+	if err := tester.Click("钢笔"); err != nil {
+		t.Fatalf("second click 钢笔: %v", err)
+	}
+	if !app.drawing.toolPrefs {
+		t.Fatal("expected second click on active 钢笔 to open penOptions")
+	}
+	if err := tester.Click("钴蓝"); err != nil {
+		t.Fatalf("click 钴蓝 swatch: %v", err)
+	}
+	if err := tester.Click("粗"); err != nil {
+		t.Fatalf("click 粗 width: %v", err)
+	}
+	if app.drawing.color != 1 || app.drawing.penWidth != 6 {
+		t.Fatalf("expected color=1 penWidth=6, got color=%d width=%g", app.drawing.color, app.drawing.penWidth)
+	}
+	tester.Advance(200 * time.Millisecond)
+
+	// Verify the bottom-right swatch dot inside the active 钢笔 button renders cobalt blue (#0A66FF).
+	penRect, ok = tester.Find("钢笔")
+	if !ok {
+		t.Fatal("钢笔 button missing after opening penOptions")
+	}
+	img := tester.Image()
+	dotX := int(penRect.X + penRect.W - 5)
+	dotY := int(penRect.Y + penRect.H - 5)
+	gotDot := img.RGBAAt(dotX, dotY)
+	if gotDot.B < 220 || gotDot.R > 100 {
+		t.Fatalf("expected cobalt-blue color swatch dot at (%d,%d) inside active 钢笔 button, got RGBA=%+v", dotX, dotY, gotDot)
+	}
+
+	// 3. Active highlighter shows descriptive tooltip and updates swatch dot to marker color (#56B4FF).
+	if err := tester.Click("荧光笔"); err != nil {
+		t.Fatalf("click 荧光笔: %v", err)
+	}
+	markerRect, ok := tester.Find("荧光笔")
+	if !ok {
+		t.Fatal("荧光笔 button missing")
+	}
+	tester.MoveTo(ui.Point{X: markerRect.X + markerRect.W/2, Y: markerRect.Y + markerRect.H/2})
+	tester.Advance(700 * time.Millisecond)
+	if !tester.HasText("荧光笔 · 再次点击调整选项") {
+		t.Fatalf("expected active highlighter tooltip '荧光笔 · 再次点击调整选项', texts=%v", tester.Texts())
+	}
+
+	// 4. Active eraser shows descriptive tooltip and toggles eraser options on second tap.
+	if err := tester.Click("橡皮"); err != nil {
+		t.Fatalf("click 橡皮: %v", err)
+	}
+	eraserRect, ok := tester.Find("橡皮")
+	if !ok {
+		t.Fatal("橡皮 button missing")
+	}
+	tester.MoveTo(ui.Point{X: eraserRect.X + eraserRect.W/2, Y: eraserRect.Y + eraserRect.H/2})
+	tester.Advance(700 * time.Millisecond)
+	if !tester.HasText("橡皮 · 再次点击调整选项") {
+		t.Fatalf("expected active eraser tooltip '橡皮 · 再次点击调整选项', texts=%v", tester.Texts())
+	}
+	if err := tester.Click("橡皮"); err != nil {
+		t.Fatalf("second click 橡皮: %v", err)
+	}
+	if !app.drawing.toolPrefs || !tester.HasText("整笔橡皮") || !tester.HasText("局部橡皮") {
+		t.Fatalf("expected eraser options on second tap, prefs=%v texts=%v", app.drawing.toolPrefs, tester.Texts())
+	}
+
+	if u := tester.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tester.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
+	}
+}

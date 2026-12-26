@@ -564,7 +564,7 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 		}, func() {
 			a.pdfSearchPanel(p, widthFn)
 		})
-		ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+		ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Height(func() s.Length { return s.Px(calcSheetH()) })).Children(func() {
 			ui.Show(func() bool {
 				a.trackPDF()
 				thumbW := calcThumbW()
