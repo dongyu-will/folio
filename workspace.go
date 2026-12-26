@@ -44,32 +44,20 @@ const (
 )
 
 type workspace struct {
-	store                 *notebook.Store
-	win                   *mygo.Window
-	books                 []notebook.Book
-	tree                  noteTree
-	settings              notebook.Settings
-	preferencesOpen       bool
-	commandPaletteOpen    bool
-	activeOverlayDepth    int
-	storageBytes          int64
-	webdavURL             string
-	webdavUser            string
-	webdavPassword        string
-	webdavPasswordLoaded  bool
-	webdavPasswordScope   string
-	webdavPasswordBound   string
-	webdavBusy            bool
-	webdavStatus          string
-	webdavSessionPassword string
-	webdavSessionKey      string
-	webdavSessionNotice   string
-	webdavSecrets         webdavSecretStore
+	store              *notebook.Store
+	win                *mygo.Window
+	books              []notebook.Book
+	tree               noteTree
+	settings           notebook.Settings
+	preferencesOpen    bool
+	commandPaletteOpen bool
+	activeOverlayDepth int
+	storageBytes       int64
 
 	bookID, scope, selected, query string
 	bookChoice                     string
 	activeTrail                    []string
-	page, prevPage                 screen
+	page                           screen
 	editMode                       editorMode
 	draftTitle, draftBody          string
 	origTitle, origBody            string
@@ -99,6 +87,7 @@ type workspace struct {
 	revealRev                      uint64
 	revealedMasks                  map[string]bool
 	revealedNotes                  map[string]bool
+	reciteCache                    reciteProgressCache
 	media                          mediaViewState
 	mediaDims                      map[string]image.Point
 	mediaDimsRev                   uint64
@@ -141,9 +130,6 @@ type workspace struct {
 	sigPDFTOC                                      *ui.Signal[bool]
 	sigPDFJump                                     *ui.Signal[string]
 	sigPDFSearch                                   *ui.Signal[string]
-	sigWebDAVURL                                   *ui.Signal[string]
-	sigWebDAVUser                                  *ui.Signal[string]
-	sigWebDAVPass                                  *ui.Signal[string]
 	sigShortcuts                                   map[string]*ui.Signal[ui.KeyShortcut]
 	shortcutRev                                    uint64
 	expanded                                       map[string]bool
@@ -221,7 +207,6 @@ type workspace struct {
 	toastGen         uint64
 
 	camAnim          cameraSpring
-	pageDir          int8
 	previewDir       int8
 	outlineFocusID   string
 	outlineFocusRev  uint64
@@ -233,8 +218,6 @@ type workspace struct {
 	discardShakeRun  uint64
 	pdfPageShakeRun  uint64
 	maskFades        fadeTracker
-	shapeSnapAt      time.Time
-	shapeSnapKey     string
 
 	pdfPageSaveMu    sync.Mutex
 	pdfPageSaveTimer *time.Timer
@@ -413,13 +396,13 @@ func (a *workspace) searchResultSubtitleWords(id string, words []string) string 
 			if w == "" {
 				continue
 			}
-			idx := strings.Index(low, w)
-			if idx < 0 {
+			before, _, ok := strings.Cut(low, w)
+			if !ok {
 				continue
 			}
 			runes := []rune(line)
 			if len(runes) > 42 {
-				runeIdx := min(len([]rune(low[:idx])), len(runes))
+				runeIdx := min(len([]rune(before)), len(runes))
 				start := max(0, runeIdx-10)
 				end := min(len(runes), start+40)
 				snippet := string(runes[start:end])
@@ -877,6 +860,11 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		preferred = a.bookID
 	}
 	i := slices.IndexFunc(a.books, func(b notebook.Book) bool { return b.ID == preferred })
+	if i < 0 {
+		if preferredTopic := notebook.BookTopicID(preferred); preferredTopic != "" {
+			i = slices.IndexFunc(a.books, func(b notebook.Book) bool { return notebook.BookTopicID(b.ID) == preferredTopic })
+		}
+	}
 	if i < 0 && len(a.books) > 0 {
 		i = 0
 	}
@@ -902,7 +890,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 	if a.bookID != book.ID {
 		prevSelected := a.selected
 		prevTrail := a.activeTrail
-		sameTopic := bookTopicKey(a.bookID) != "" && bookTopicKey(a.bookID) == bookTopicKey(book.ID)
+		sameTopic := notebook.BookTopicID(a.bookID) != "" && notebook.BookTopicID(a.bookID) == notebook.BookTopicID(book.ID)
 		a.bookID = book.ID
 		a.canvasReady = false
 		a.resetExpanded()
@@ -932,6 +920,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		}
 		a.clearFilters()
 		a.reciteMode, a.revealedMasks, a.revealedNotes = false, nil, nil
+		a.revealRev++
 		a.scope, a.query, a.scale = "", "", 0
 		a.page = browse
 		a.setNote(a.firstNote())
@@ -961,14 +950,6 @@ func (a *workspace) replaceBook(book notebook.Book) {
 	}
 }
 
-func bookTopicKey(id string) string {
-	_, topic, ok := strings.Cut(id, "/")
-	if !ok {
-		return ""
-	}
-	return topic
-}
-
 func (a *workspace) firstNote() string {
 	for _, id := range a.tree.order {
 		if hasNoteContent(a.tree.notes[id]) && (a.scope == "" || slices.Contains(a.tree.trail(id), a.scope)) {
@@ -996,10 +977,16 @@ func (a *workspace) setMaskRevealed(key string, revealed bool) {
 	if a.revealedMasks == nil {
 		a.revealedMasks = make(map[string]bool)
 	}
+	changed := false
 	if revealed {
+		changed = !a.revealedMasks[key]
 		a.revealedMasks[key] = true
 	} else {
+		changed = a.revealedMasks[key]
 		delete(a.revealedMasks, key)
+	}
+	if changed {
+		a.revealRev++
 	}
 }
 
@@ -1018,6 +1005,152 @@ func (a *workspace) setNoteRevealed(id string, revealed bool) {
 	if changed {
 		a.revealRev++
 	}
+}
+
+func isNoteMaskable(n notebook.Note) bool {
+	return n.ID != "" && (noteCardText(n) != "" || noteHasImage(n))
+}
+
+func (a *workspace) reciteScopeNotes() []notebook.Note {
+	if a.scope == "" || a.mode == pdfMode {
+		return a.tree.book.Notes
+	}
+	if _, ok := a.tree.notes[a.scope]; !ok {
+		return a.tree.book.Notes
+	}
+	seen := make(map[string]bool, 32)
+	out := make([]notebook.Note, 0, 32)
+	var walk func(id string)
+	walk = func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		if n, ok := a.tree.notes[id]; ok {
+			out = append(out, n)
+		}
+		for _, cid := range a.tree.kids[id] {
+			walk(cid)
+		}
+	}
+	walk(a.scope)
+	return out
+}
+
+type reciteProgressKey struct {
+	treeID    uint64
+	scope     string
+	mode      workspaceMode
+	revealRev uint64
+}
+
+type reciteProgressCache struct {
+	ready    bool
+	key      reciteProgressKey
+	revealed int
+	total    int
+}
+
+func (a *workspace) reciteProgress() (revealed, total int) {
+	key := reciteProgressKey{
+		treeID:    a.tree.id,
+		scope:     a.scope,
+		mode:      a.mode,
+		revealRev: a.revealRev,
+	}
+	if a.reciteCache.ready && a.reciteCache.key == key {
+		return a.reciteCache.revealed, a.reciteCache.total
+	}
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
+	for _, n := range a.reciteScopeNotes() {
+		if includeNotes && isNoteMaskable(n) {
+			total++
+			if a.revealedNotes[n.ID] {
+				revealed++
+			}
+		}
+		if includeMasks {
+			for mi, mr := range n.MaskRects {
+				if mr.Page <= 0 {
+					continue
+				}
+				total++
+				if len(a.revealedMasks) > 0 && a.revealedMasks[fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)] {
+					revealed++
+				}
+			}
+		}
+	}
+	a.reciteCache = reciteProgressCache{
+		ready:    true,
+		key:      key,
+		revealed: revealed,
+		total:    total,
+	}
+	return revealed, total
+}
+
+func (a *workspace) resetReciteProgress() {
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
+	scoped := a.scope != "" && a.mode != pdfMode
+	if scoped {
+		_, scoped = a.tree.notes[a.scope]
+	}
+	if !scoped {
+		if includeNotes {
+			a.revealedNotes = nil
+		}
+		if includeMasks {
+			a.revealedMasks = nil
+		}
+	} else {
+		for _, n := range a.reciteScopeNotes() {
+			if includeNotes && len(a.revealedNotes) > 0 {
+				delete(a.revealedNotes, n.ID)
+			}
+			if includeMasks && len(a.revealedMasks) > 0 {
+				for mi, mr := range n.MaskRects {
+					if mr.Page <= 0 {
+						continue
+					}
+					delete(a.revealedMasks, fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi))
+				}
+			}
+		}
+	}
+	a.revealRev++
+	hapticSelection()
+	a.notifyAll()
+}
+
+func (a *workspace) revealAllRecite() {
+	includeNotes := a.mode != pdfMode
+	includeMasks := a.mode != canvasMode
+	if includeNotes && a.revealedNotes == nil {
+		a.revealedNotes = make(map[string]bool)
+	}
+	if includeMasks && a.revealedMasks == nil {
+		a.revealedMasks = make(map[string]bool)
+	}
+	for _, n := range a.reciteScopeNotes() {
+		if includeNotes && isNoteMaskable(n) {
+			a.revealedNotes[n.ID] = true
+		}
+		if includeMasks {
+			for mi, mr := range n.MaskRects {
+				if mr.Page <= 0 {
+					continue
+				}
+				key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
+				a.revealedMasks[key] = true
+			}
+		}
+	}
+	a.revealRev++
+	hapticSelection()
+	a.notifyAll()
 }
 
 func (a *workspace) setNote(id string) {
@@ -1055,9 +1188,6 @@ func (a *workspace) openNoteWithTrail(id string, trail []string) {
 	useTrail := a.tree.resolveTrail(trail, id)
 	if a.scope != "" && !slices.Contains(useTrail, a.scope) {
 		a.scope = ""
-	}
-	if a.page != detail {
-		a.prevPage = a.page
 	}
 	a.setNoteWithTrail(id, useTrail)
 	a.focusSelected = true
@@ -1171,9 +1301,6 @@ func (a *workspace) openChildNote(id string) {
 		if !slices.Contains(check, a.scope) {
 			a.scope = ""
 		}
-	}
-	if a.page != detail {
-		a.prevPage = a.page
 	}
 	a.setNoteWithTrail(id, nextTrail)
 	a.focusSelected = true
@@ -1334,19 +1461,6 @@ func (a *workspace) ensureReactive() {
 	a.sigPDFTOC = bindBool(a.pdfTOCOpen, func() bool { return a.pdfTOCOpen }, func(v bool) { a.pdfTOCOpen = v })
 	a.sigPDFJump = bindStr(a.pdf.jumpPageText, func() string { return a.pdf.jumpPageText }, func(v string) { a.pdf.jumpPageText = v })
 	a.sigPDFSearch = bindStr(a.pdf.searchQuery, func() string { return a.pdf.searchQuery }, func(v string) { a.pdf.searchQuery = v })
-	a.sigWebDAVURL = bindStr(a.webdavURL, func() string { return a.webdavURL }, func(v string) {
-		a.webdavURL = v
-		a.onWebDAVEndpointDraftChanged()
-	})
-	a.sigWebDAVUser = bindStr(a.webdavUser, func() string { return a.webdavUser }, func(v string) {
-		a.webdavUser = v
-		a.onWebDAVEndpointDraftChanged()
-	})
-	a.sigWebDAVPass = bindStr(a.webdavPassword, func() string { return a.webdavPassword }, func(v string) {
-		a.webdavPassword = v
-		a.webdavPasswordScope = webdavSecretKeyFor(a.webdavURL, a.webdavUser)
-		a.webdavPasswordBound = ""
-	})
 	a.sigShortcuts = make(map[string]*ui.Signal[ui.KeyShortcut], len(shortcutCatalog))
 	for _, spec := range shortcutCatalog {
 		id := spec.ID
@@ -1389,9 +1503,6 @@ func (a *workspace) syncSignals() {
 	syncBool(a.sigPDFTOC, a.pdfTOCOpen)
 	syncStr(a.sigPDFJump, a.pdf.jumpPageText)
 	syncStr(a.sigPDFSearch, a.pdf.searchQuery)
-	syncStr(a.sigWebDAVURL, a.webdavURL)
-	syncStr(a.sigWebDAVUser, a.webdavUser)
-	syncStr(a.sigWebDAVPass, a.webdavPassword)
 	for _, spec := range shortcutCatalog {
 		if sig := a.sigShortcuts[spec.ID]; sig != nil {
 			want := a.shortcutFor(spec.ID)

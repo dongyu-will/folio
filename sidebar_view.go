@@ -68,7 +68,6 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 					ui.Dynamic(func() {
 						a.trackUI()
 						for _, book := range a.books {
-							book := book
 							b.Item(book.ID).Style(
 								s.MinHeight(38), s.Width(s.Fill), s.Padding(0, 10), s.Gap(8), s.Align(s.Center), s.Radius(7),
 								s.TextColor(p.ink),
@@ -81,33 +80,6 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 							})
 						}
 					})
-				})
-			})
-		})
-
-		shortcutMemo := ui.NewMemo(func() string {
-			a.trackUI()
-			return shortcutDisplayText(a.shortcutFor(scCommandPalette))
-		})
-		ui.ButtonBase().Key("sidebar-command-palette").Style(
-			s.Height(36), s.Width(s.Fill), s.NoShrink(true), s.Padding(0, 10, 0, 10), s.Gap(8), s.Align(s.Center), s.Radius(99),
-			s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.rule), s.TextColor(p.secondary),
-			s.Hover(s.Background(p.hover), s.BorderColor(p.border), s.TextColor(p.ink)),
-			s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
-			s.Disabled(s.TextColor(p.quiet.Alpha(.45))),
-			touchHitSlop(a.touchUI(), 44, 36),
-			pressPoseAttr(false),
-		).Label("命令面板").Tooltip("命令面板").Disabled(func() bool { a.trackUI(); return a.editing() }).FocusRingColor(p.accent).OnClick(a.openCommandPalette).Children(func() {
-			ui.Icon(icCommand).Style(s.Width(14), s.Height(14), s.TextColor(p.quiet), s.NoShrink(true))
-			ui.Text("命令面板").Style(s.FontSize(12.5), s.FontWeight(550), s.LetterSpacing(-0.1), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-			ui.Show(func() bool {
-				return !a.touchUI() && shortcutMemo.Get() != ""
-			}, func() {
-				ui.Row().Key("sidebar-command-shortcut").Style(
-					s.Height(20), s.Padding(0, 6), s.Radius(5), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-					s.Background(p.badgeBg), s.BorderWidth(1), s.BorderColor(p.rule),
-				).Children(func() {
-					ui.Text(shortcutMemo).Style(s.FontSize(11), s.FontWeight(550), s.TextColor(p.quiet), s.SingleLine(true))
 				})
 			})
 		})
@@ -245,7 +217,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 		})
 
 		ui.Text(kickerMemo).Style(s.FontSize(11), s.FontWeight(600), s.LetterSpacing(0.45), s.TextColor(p.quiet), s.NoShrink(true), s.Padding(8, 10, 4)).
-			ContentTransition(ctNumeric(false))
+			ContentTransition(ctNumeric)
 
 		activeRowMemo := ui.NewMemo(func() string {
 			a.trackUI()
@@ -464,7 +436,7 @@ func (a *workspace) sidebarRow(p palette, key, label, subtitle string, icon *ui.
 		}
 		ui.Text(label).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontSize(13), weightAttr, s.LetterSpacing(-0.1), s.TextColor(fg), s.GroupHover(s.TextColor(p.ink)), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
 		if count != "" {
-			ui.Text(count).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true)).ContentTransition(ctNumeric(false))
+			ui.Text(count).Style(s.FontSize(11), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.NoShrink(true)).ContentTransition(ctNumeric)
 		}
 	})
 	return row
@@ -518,6 +490,14 @@ func (a *workspace) buildNoteContextMenu(m *ui.Menu, p palette, id string, trail
 	}
 	switch kind {
 	case noteMenuCard, noteMenuOutline:
+		if a.reciteMode && a.revealedNotes[id] {
+			m.Item("重新遮盖").Icon(miRecite).OnClick(func() {
+				a.cardMenuOpen = false
+				a.setNoteRevealed(id, false)
+				hapticLight()
+				a.notify()
+			})
+		}
 		m.Item("查看详情").Icon(miNote).OnClick(func() { a.openNoteWithTrail(id, trail) })
 		m.Item("编辑笔记").Icon(miEdit).Disabled(a.busy).OnClick(func() {
 			selectTarget()
@@ -638,7 +618,7 @@ func (a *workspace) filterButton(p palette) {
 		})
 	btn.Children(func() {
 		ui.Icon(icFilter).Style(s.Width(15), s.Height(15), s.NoShrink(true))
-		ui.Text(filterLabel).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true)).ContentTransition(ctNumeric(false))
+		ui.Text(filterLabel).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true)).ContentTransition(ctNumeric)
 	})
 
 	ui.PopoverBase(btn, a.sigFilterPopover, func(panel ui.Element) {
@@ -671,7 +651,6 @@ func (a *workspace) filterButton(p palette) {
 								a.notify()
 							})
 							for _, ci := range usedColors {
-								ci := ci
 								ct := mnCardLight[ci]
 								if p.dark {
 									ct = mnCardDark[ci]
@@ -696,7 +675,6 @@ func (a *workspace) filterButton(p palette) {
 						sectionLabel(p, icTag, "标签")
 						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 							for _, tag := range usedTags {
-								tag := tag
 								selectablePill(p, "ftag-"+tag, "#"+tag, "#"+tag, 24, 8, 11, a.filterTag == tag, p.accent, p.secondary, p.shell, p.rule, func() {
 									a.applyTagFilter(tag)
 								})
@@ -725,7 +703,6 @@ func (a *workspace) filterButton(p palette) {
 }
 
 func (a *workspace) selectScope(id string) {
-	a.pageDir = -1
 	a.scope, a.query, a.page = id, "", browse
 	if a.sigQuery != nil {
 		a.sigQuery.Set("")

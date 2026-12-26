@@ -12,7 +12,6 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
-	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
@@ -20,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -218,9 +216,12 @@ type sourceBlob struct {
 }
 
 type mediaImport struct {
+	ctx       context.Context
 	sources   map[string]*sourceBlob
 	savedKeys map[string]string
 	ink       string
+	inkPoolMu sync.Mutex
+	inkPool   *inkWorkerPool
 	sink      mediaSink
 
 	filesMu sync.Mutex
@@ -239,11 +240,19 @@ type mediaImport struct {
 const largeCanvasPixels = 2_000_000
 
 func newMediaImport(ink string, sink mediaSink) *mediaImport {
+	return newMediaImportWithCtx(context.Background(), ink, sink)
+}
+
+func newMediaImportWithCtx(ctx context.Context, ink string, sink mediaSink) *mediaImport {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	largeCap := 2
 	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		largeCap = 1
 	}
 	m := &mediaImport{
+		ctx:            ctx,
 		sources:        make(map[string]*sourceBlob),
 		savedKeys:      make(map[string]string),
 		ink:            ink,
@@ -256,12 +265,42 @@ func newMediaImport(ink string, sink mediaSink) *mediaImport {
 	return m
 }
 
-func (m *mediaImport) acquireLargeCanvas(pixels int64) func() {
-	if m.largeCanvasSem == nil || pixels <= largeCanvasPixels {
-		return func() {}
+func (m *mediaImport) context() context.Context {
+	if m != nil && m.ctx != nil {
+		return m.ctx
 	}
-	m.largeCanvasSem <- struct{}{}
-	return func() { <-m.largeCanvasSem }
+	return context.Background()
+}
+
+func (m *mediaImport) canceled() bool {
+	return m != nil && m.ctx != nil && m.ctx.Err() != nil
+}
+
+func (m *mediaImport) getInkPool() *inkWorkerPool {
+	if m.ink == "" {
+		return nil
+	}
+	m.inkPoolMu.Lock()
+	defer m.inkPoolMu.Unlock()
+	if m.inkPool == nil {
+		m.inkPool = newInkWorkerPool(m.ink, importRenderWorkers())
+	}
+	return m.inkPool
+}
+
+func (m *mediaImport) acquireLargeCanvas(pixels int64) (func(), bool) {
+	if m.canceled() {
+		return func() {}, false
+	}
+	if m.largeCanvasSem == nil || pixels <= largeCanvasPixels {
+		return func() {}, true
+	}
+	select {
+	case m.largeCanvasSem <- struct{}{}:
+		return func() { <-m.largeCanvasSem }, true
+	case <-m.context().Done():
+		return func() {}, false
+	}
 }
 
 func (m *mediaImport) recordErr(err error) {
@@ -285,6 +324,13 @@ func (m *mediaImport) err() error {
 // releaseTransient drops raw source blobs and ink memoization tables once note
 // media attachment finishes so peak memory falls before PDF/shard writes.
 func (m *mediaImport) releaseTransient() {
+	m.inkPoolMu.Lock()
+	pool := m.inkPool
+	m.inkPool = nil
+	m.inkPoolMu.Unlock()
+	if pool != nil {
+		pool.close()
+	}
 	m.sources = nil
 	m.savedKeys = nil
 	m.inkCounts = nil
@@ -1057,7 +1103,7 @@ func normalizeCSSColor(raw string, isBg bool) (string, bool) {
 
 func parseCSSDecls(decls string) cssProps {
 	var p cssProps
-	for _, part := range strings.Split(decls, ";") {
+	for part := range strings.SplitSeq(decls, ";") {
 		k, v, ok := strings.Cut(part, ":")
 		if !ok {
 			continue
@@ -1122,7 +1168,7 @@ func parseStylesheet(css string) map[string]cssProps {
 	rules := make(map[string]cssProps)
 	for _, m := range cssRuleRE.FindAllStringSubmatch(css, -1) {
 		props := parseCSSDecls(m[2])
-		for _, sel := range strings.Split(m[1], ",") {
+		for sel := range strings.SplitSeq(m[1], ",") {
 			s := strings.TrimSpace(strings.ToLower(sel))
 			if s == "" {
 				continue
@@ -1260,7 +1306,7 @@ func parseHTMLRich(raw string) (string, []TextSpan) {
 			if r, ok := rules[tag]; ok {
 				delta.merge(r)
 			}
-			for _, cls := range strings.Fields(strings.ToLower(classAttr)) {
+			for cls := range strings.FieldsSeq(strings.ToLower(classAttr)) {
 				if r, ok := rules["."+cls]; ok {
 					delta.merge(r)
 				}
@@ -1595,7 +1641,10 @@ func (m *mediaImport) picture(block map[string]any) []byte {
 				if !ok || len(strokes) == 0 {
 					return paint
 				}
-				release := m.acquireLargeCanvas(int64(cfg.Width) * int64(cfg.Height))
+				release, ok := m.acquireLargeCanvas(int64(cfg.Width) * int64(cfg.Height))
+				if !ok {
+					return paint
+				}
 				defer release()
 				base, _, err := image.Decode(bytes.NewReader(paint))
 				if err != nil {
@@ -1625,7 +1674,10 @@ func (m *mediaImport) picture(block map[string]any) []byte {
 		return encodeFastPNG(inkRGBA)
 	}
 	// PencilKit exports annotate the same canvas as the original raster clip.
-	release := m.acquireLargeCanvas(int64(cfg.Width) * int64(cfg.Height))
+	release, ok := m.acquireLargeCanvas(int64(cfg.Width) * int64(cfg.Height))
+	if !ok {
+		return paint
+	}
 	defer release()
 	base, _, err := image.Decode(bytes.NewReader(paint))
 	if err != nil {
@@ -1661,7 +1713,13 @@ func (m *mediaImport) source(value any) []byte {
 }
 
 func (m *mediaImport) renderInk(data []byte, width, height, pixels int, wantPNGOnly bool) ([]byte, *image.RGBA) {
+	if m.canceled() {
+		return nil, nil
+	}
 	for _, candidate := range m.inkCandidates(data) {
+		if m.canceled() {
+			return nil, nil
+		}
 		if len(candidate) == 0 {
 			continue
 		}
@@ -1687,6 +1745,9 @@ func (m *mediaImport) renderInk(data []byte, width, height, pixels int, wantPNGO
 }
 
 func (m *mediaImport) renderInkMemoized(key inkCacheKey, candidate []byte, width, height, pixels int) []byte {
+	if m.canceled() {
+		return nil
+	}
 	total := 0
 	if m.inkCounts != nil {
 		total = m.inkCounts[key]
@@ -1698,7 +1759,18 @@ func (m *mediaImport) renderInkMemoized(key inkCacheKey, candidate []byte, width
 	}
 	if entry, ok := m.inkCache[key]; ok {
 		m.inkMu.Unlock()
-		<-entry.ready
+		select {
+		case <-entry.ready:
+		case <-m.context().Done():
+			if total > 1 && entry.rem.Add(-1) == 0 {
+				m.inkMu.Lock()
+				if m.inkCache[key] == entry {
+					delete(m.inkCache, key)
+				}
+				m.inkMu.Unlock()
+			}
+			return nil
+		}
 		res := entry.png
 		if total > 1 && entry.rem.Add(-1) == 0 {
 			m.inkMu.Lock()
@@ -1736,6 +1808,9 @@ func (m *mediaImport) renderInkMemoized(key inkCacheKey, candidate []byte, width
 }
 
 func (m *mediaImport) renderInkCandidate(candidate []byte, width, height, pixels int, wantPNGOnly bool) ([]byte, *image.RGBA) {
+	if m.canceled() {
+		return nil, nil
+	}
 	strokes, parsed := parsePKDrawing(candidate)
 	if parsed && len(strokes) == 0 {
 		// Valid PencilKit drawing with zero visible strokes: skip external
@@ -1743,13 +1818,22 @@ func (m *mediaImport) renderInkCandidate(candidate []byte, width, height, pixels
 		return nil, nil
 	}
 	if m.ink != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		command := exec.CommandContext(ctx, m.ink, strconv.Itoa(width), strconv.Itoa(height), strconv.Itoa(pixels))
-		command.Stdin = bytes.NewReader(candidate)
-		out, err := command.Output()
-		cancel()
+		parentCtx := m.context()
+		if parentCtx.Err() != nil {
+			return nil, nil
+		}
+		var out []byte
+		var err error
+		if pool := m.getInkPool(); pool != nil {
+			out, err = pool.render(parentCtx, candidate, width, height, pixels)
+		} else {
+			out, err = renderInkOneShotWithTimeout(parentCtx, m.ink, candidate, width, height, pixels)
+		}
 		if err == nil && len(out) > 0 {
 			return out, nil
+		}
+		if parentCtx.Err() != nil {
+			return nil, nil
 		}
 	}
 	if !parsed || len(strokes) == 0 {
@@ -1759,7 +1843,10 @@ func (m *mediaImport) renderInkCandidate(candidate []byte, width, height, pixels
 	if !ok {
 		return nil, nil
 	}
-	release := m.acquireLargeCanvas(int64(outW) * int64(outH))
+	release, ok := m.acquireLargeCanvas(int64(outW) * int64(outH))
+	if !ok {
+		return nil, nil
+	}
 	defer release()
 	canvas := image.NewRGBA(image.Rect(0, 0, outW, outH))
 	rasterizePKStrokesOnto(canvas, strokes, rectX, rectY, scale, outW, outH)

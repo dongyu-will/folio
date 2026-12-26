@@ -457,11 +457,11 @@ func TestDeleteBookAndMediaGC(t *testing.T) {
 func TestConnectNotesCycleAndZipValidationAndMarkdown(t *testing.T) {
 	// Cycle + ZGROUPNOTEID fallback + disconnected cycle reachability.
 	notes, roots := connectNotes([]sourceNote{
-		{Note: Note{ID: "a", Title: "Root A", Children: []string{"b"}}},
-		{Note: Note{ID: "b", Title: "Child B", Children: []string{"a"}}}, // cycle back to a
-		{Note: Note{ID: "c", Title: "Grouped C"}, parent: "a"},           // linked via parent fallback
-		{Note: Note{ID: "x", Title: "Cycle X", Children: []string{"y"}}},
-		{Note: Note{ID: "y", Title: "Cycle Y", Children: []string{"x"}}},
+		{ID: "a", Title: "Root A", Children: []string{"b"}},
+		{ID: "b", Title: "Child B", Children: []string{"a"}}, // cycle back to a
+		{ID: "c", Title: "Grouped C", parent: "a"},           // linked via parent fallback
+		{ID: "x", Title: "Cycle X", Children: []string{"y"}},
+		{ID: "y", Title: "Cycle Y", Children: []string{"x"}},
 	}, []string{"a"})
 	if len(notes) != 5 {
 		t.Fatalf("expected 5 notes, got %d", len(notes))
@@ -833,5 +833,106 @@ func TestMergeBookUpdatePreservesLocalMetadataAndTimestamps(t *testing.T) {
 	created := byID["n-created"]
 	if created.CreatedAt != 900 || created.UpdatedAt != 1500 {
 		t.Fatalf("expected incoming non-zero CreatedAt=900 and newer local UpdatedAt=1500, got %d/%d", created.CreatedAt, created.UpdatedAt)
+	}
+}
+
+func TestReimportPreservesLocallyEditedSourceNotesMediaAndMoves(t *testing.T) {
+	s := NewStore(t.TempDir())
+	d := t.TempDir()
+	oldDB := filepath.Join(d, "old.marginnotes")
+	nextDB := filepath.Join(d, "next.marginnotes")
+
+	img := makePNG(t, 12, 12, 33)
+	createTestMarginDB(t, oldDB, "same", "Book", []fixtureNote{
+		{id: "a", title: "Root A", body: "source-a", links: "user-child"},
+		{id: "b", title: "Root B", body: "source-b"},
+		{id: "c", title: "Move Me", body: "source-c"},
+		{id: "u", title: "Unedited Gone", body: "drop-me"},
+	}, img)
+	createTestMarginDB(t, nextDB, "same", "Book", []fixtureNote{
+		{id: "b", title: "Root B", body: "source-b"},
+		{id: "c", title: "Move Me", body: "source-c"},
+	}, nil)
+
+	imp, err := s.Import(oldDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := s.Book(imp.BookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clipName := book.Notes[indexNote(&book, "a")].Clip
+	if clipName == "" {
+		t.Fatal("expected clip on note a")
+	}
+
+	// Edit source note a (which will disappear in nextDB), move c under b, and add a user note under a.
+	if _, err := s.SaveNote(imp.BookID, "a", "Edited A", "local-only-body"); err != nil {
+		t.Fatal(err)
+	}
+	_, userID, err := s.AddNote(imp.BookID, "a", "User Child", "under-edited-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentB := "b"
+	if _, err := s.SaveNoteWithMeta(imp.BookID, "c", "Move Me", "source-c", nil, nil, &parentB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also add a user note under an unedited note u that disappears, verifying no dangling ParentID.
+	_, orphanUserID, err := s.AddNote(imp.BookID, "u", "Orphan User", "under-gone-u")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := s.Import(nextDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 1 || len(res.Library.Books) != 1 {
+		t.Fatalf("expected 1 updated book, got updated=%d books=%d", res.Updated, len(res.Library.Books))
+	}
+	got := res.Library.Books[0]
+	if indexNote(&got, "u") >= 0 {
+		t.Fatal("expected unmodified removed source note u to be dropped")
+	}
+	ia := indexNote(&got, "a")
+	if ia < 0 || got.Notes[ia].Body != "local-only-body" || !got.Notes[ia].BodyEdited || got.Notes[ia].Clip != clipName {
+		t.Fatalf("expected locally edited note a and clip preserved, got %+v", got.Notes)
+	}
+	if _, err := os.Stat(s.MediaPath(clipName)); err != nil {
+		t.Fatalf("expected clip media for preserved note a kept on disk, stat err=%v", err)
+	}
+	ib := indexNote(&got, "b")
+	ic := indexNote(&got, "c")
+	if !slices.Contains(got.Notes[ib].Children, "c") || got.Notes[ic].ParentID != "b" || got.Notes[ic].ParentUpdatedAt == 0 {
+		t.Fatalf("expected local move c->b preserved, b=%+v c=%+v", got.Notes[ib], got.Notes[ic])
+	}
+	iu := indexNote(&got, userID)
+	if iu < 0 || got.Notes[iu].ParentID != "a" || !slices.Contains(got.Notes[ia].Children, userID) {
+		t.Fatalf("expected user note kept under preserved parent a, user=%+v a=%+v", got.Notes[iu], got.Notes[ia])
+	}
+	io := indexNote(&got, orphanUserID)
+	if io < 0 || got.Notes[io].ParentID != "" || !slices.Contains(got.Roots, orphanUserID) {
+		t.Fatalf("expected orphan user note spliced to roots with cleared ParentID, note=%+v roots=%v", got.Notes[io], got.Roots)
+	}
+}
+
+func TestAssembleBooksSeparatesEmptyTopicAndOrphanNotes(t *testing.T) {
+	topics := []sourceTopic{{id: "", title: "空专题"}}
+	rawNotes := []rawSourceNote{
+		{note: sourceNote{topic: "", Note: Note{ID: "n-topic", Title: "专题内"}}},
+		{note: sourceNote{topic: "missing-topic", Note: Note{ID: "n-orphan", Title: "孤立笔记"}}},
+	}
+	books := assembleBooks(topics, rawNotes, "abc123", "demo.marginnotes", 1)
+	if len(books) != 2 {
+		t.Fatalf("expected 2 distinct books for empty topic and orphan notes, got %d: %+v", len(books), books)
+	}
+	if books[0].ID == books[1].ID {
+		t.Fatalf("empty topic and orphan notes collided on book ID %q", books[0].ID)
+	}
+	if books[0].ID != "abc123/" || books[1].ID != "abc123" {
+		t.Fatalf("unexpected book IDs: %q, %q", books[0].ID, books[1].ID)
 	}
 }

@@ -222,7 +222,7 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	return out
 }
 
-func (a *workspace) outlineView(p palette, width, height float32) {
+func (a *workspace) outlineView(p palette, width float32) {
 	padX := float32(28)
 	if width < 520 {
 		padX = 14
@@ -550,6 +550,19 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 						tagPillsRowAction(p, n.Tags, func(tag string) {
 							a.applyTagFilter(tag)
 							a.notify()
+						})
+					}
+					if a.reciteMode && a.revealedNotes[item.id] {
+						btnH := float32(26)
+						if a.touchUI() {
+							btnH = 34
+						}
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+							pillButton(p, "重新遮盖", icBook, false, false, func() {
+								a.setNoteRevealed(item.id, false)
+								hapticLight()
+								a.notify()
+							}).Key("orehide-"+item.id).Style(s.Height(btnH), s.MinHeight(btnH))
 						})
 					}
 				})

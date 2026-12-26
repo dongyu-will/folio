@@ -16,67 +16,20 @@ import (
 )
 
 const (
-	userNotePrefix              = "user-"
-	tombstoneRetentionSec int64 = 90 * 24 * 60 * 60
+	userNotePrefix  = "user-"
+	topicBookPrefix = "topic:"
 )
 
-var webdavNowUnix = func() int64 { return time.Now().Unix() }
-
-func pruneTombstones(m map[string]int64, now int64) map[string]int64 {
-	if len(m) == 0 {
-		return nil
-	}
-	var out map[string]int64
-	for k, ts := range m {
-		if ts <= 0 || (now > 0 && now-ts > tombstoneRetentionSec) {
-			continue
-		}
-		if out == nil {
-			out = make(map[string]int64, len(m))
-		}
-		out[k] = ts
-	}
-	return out
-}
-
-func mergeTombstones(a, b map[string]int64, now int64) map[string]int64 {
-	if len(a) == 0 && len(b) == 0 {
-		return nil
-	}
-	merged := make(map[string]int64, len(a)+len(b))
-	for k, ts := range a {
-		if ts > merged[k] {
-			merged[k] = ts
-		}
-	}
-	for k, ts := range b {
-		if ts > merged[k] {
-			merged[k] = ts
-		}
-	}
-	return pruneTombstones(merged, now)
-}
-
-func tombstoneMapsEqual(a, b map[string]int64) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || bv != v {
-			return false
-		}
-	}
-	return true
-}
+// ErrStoreIntegrity marks missing, corrupted, or mismatched local store metadata/shards.
+var ErrStoreIntegrity = errors.New("本地笔记库数据不完整或已损坏")
 
 type Library struct {
 	Books []Book `json:"books"`
 }
 
 type libraryIndex struct {
-	Version      int              `json:"version"`
-	Books        []bookEntry      `json:"books"`
-	DeletedBooks map[string]int64 `json:"deletedBooks,omitempty"`
+	Version int         `json:"version"`
+	Books   []bookEntry `json:"books"`
 }
 
 type bookEntry struct {
@@ -88,15 +41,16 @@ type bookEntry struct {
 }
 
 type Store struct {
-	dir             string
-	mu              sync.Mutex
-	rev             uint64
-	settingsMu      sync.Mutex
-	drawingMu       sync.Mutex
-	drawingJournals map[string]drawingJournal
-	inkRenderer     string
-	inFlightMu      sync.Mutex
-	inFlightMedia   map[string]int
+	dir               string
+	mu                sync.Mutex
+	rev               uint64
+	settingsMu        sync.Mutex
+	drawingMu         sync.Mutex
+	drawingJournals   map[string]drawingJournal
+	inkRenderer       string
+	inFlightMu        sync.Mutex
+	inFlightMedia     map[string]int
+	inFlightDocuments map[string]int
 }
 
 type ImportResult struct {
@@ -135,25 +89,104 @@ func (s *Store) Read() (Library, error) {
 }
 
 func (s *Store) read() (Library, error) {
-	idx, migrated, err := s.readIndex()
+	_, lib, err := s.readIndexAndLibraryLocked()
+	return lib, err
+}
+
+func validateBookEntryFile(file string) error {
+	if file == "" || file != filepath.Base(file) || strings.HasPrefix(file, ".") || !strings.HasSuffix(strings.ToLower(file), ".json") {
+		return errors.New("无效的笔记本索引路径")
+	}
+	return nil
+}
+
+func validateFullLibraryIndex(idx libraryIndex) error {
+	if idx.Version < 0 || idx.Version > 1 {
+		return fmt.Errorf("%w：不受支持的索引版本 %d", ErrStoreIntegrity, idx.Version)
+	}
+	seenID := make(map[string]bool, len(idx.Books))
+	seenFile := make(map[string]bool, len(idx.Books))
+	for _, entry := range idx.Books {
+		if entry.ID == "" {
+			return fmt.Errorf("%w：索引中存在空笔记本 ID", ErrStoreIntegrity)
+		}
+		if err := validateBookEntryFile(entry.File); err != nil {
+			return fmt.Errorf("%w：%w", ErrStoreIntegrity, err)
+		}
+		if seenID[entry.ID] {
+			return fmt.Errorf("%w：索引中存在重复的笔记本 ID %q", ErrStoreIntegrity, entry.ID)
+		}
+		if seenFile[entry.File] {
+			return fmt.Errorf("%w：索引中存在重复的笔记本分片文件 %q", ErrStoreIntegrity, entry.File)
+		}
+		seenID[entry.ID] = true
+		seenFile[entry.File] = true
+	}
+	return nil
+}
+
+func readValidatedBookShardFromDir(booksDir string, entry bookEntry) (Book, error) {
+	if err := validateBookEntryFile(entry.File); err != nil {
+		return Book{}, fmt.Errorf("%w：%w", ErrStoreIntegrity, err)
+	}
+	data, err := os.ReadFile(filepath.Join(booksDir, entry.File))
 	if err != nil {
-		return Library{}, err
+		return Book{}, fmt.Errorf("%w：无法读取笔记本 %q 的分片文件 %q：%w", ErrStoreIntegrity, entry.ID, entry.File, err)
 	}
-	if migrated != nil {
-		return *migrated, nil
+	var book Book
+	if err := json.Unmarshal(data, &book); err != nil {
+		return Book{}, fmt.Errorf("%w：无法读取笔记本 %q 的数据：%w", ErrStoreIntegrity, entry.ID, err)
 	}
+	if book.ID != entry.ID {
+		return Book{}, fmt.Errorf("%w：笔记本索引与分片不匹配（索引 %q，文件 %q），分片内 ID 为 %q", ErrStoreIntegrity, entry.ID, entry.File, book.ID)
+	}
+	return book, nil
+}
+
+func validateStoreDirectory(dir string) (libraryIndex, Library, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "index.json"))
+	if err != nil {
+		return libraryIndex{}, Library{}, fmt.Errorf("%w：读取索引失败：%w", ErrStoreIntegrity, err)
+	}
+	var idx libraryIndex
+	if err := json.Unmarshal(data, &idx); err != nil {
+		return libraryIndex{}, Library{}, fmt.Errorf("%w：索引损坏：%w", ErrStoreIntegrity, err)
+	}
+	if err := validateFullLibraryIndex(idx); err != nil {
+		return libraryIndex{}, Library{}, err
+	}
+	booksDir := filepath.Join(dir, "books")
 	books := make([]Book, 0, len(idx.Books))
 	for _, entry := range idx.Books {
-		book, err := s.readBookFile(entry.File)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
+		book, err := readValidatedBookShardFromDir(booksDir, entry)
 		if err != nil {
-			return Library{}, err
+			return libraryIndex{}, Library{}, err
 		}
 		books = append(books, book)
 	}
-	return Library{Books: books}, nil
+	return idx, Library{Books: books}, nil
+}
+
+func (s *Store) readIndexAndLibraryLocked() (libraryIndex, Library, error) {
+	idx, migrated, err := s.readIndex()
+	if err != nil {
+		return libraryIndex{}, Library{}, err
+	}
+	if migrated != nil {
+		return idx, *migrated, nil
+	}
+	if err := validateFullLibraryIndex(idx); err != nil {
+		return libraryIndex{}, Library{}, err
+	}
+	books := make([]Book, 0, len(idx.Books))
+	for _, entry := range idx.Books {
+		book, err := readValidatedBookShardFromDir(s.booksDir(), entry)
+		if err != nil {
+			return libraryIndex{}, Library{}, err
+		}
+		books = append(books, book)
+	}
+	return idx, Library{Books: books}, nil
 }
 
 // readIndex loads index.json, transparently migrating a legacy single-file
@@ -163,6 +196,19 @@ func (s *Store) readIndex() (libraryIndex, *Library, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		legacyData, legacyErr := os.ReadFile(s.legacyPath())
 		if errors.Is(legacyErr, os.ErrNotExist) {
+			entries, dirErr := os.ReadDir(s.booksDir())
+			if dirErr != nil && !errors.Is(dirErr, os.ErrNotExist) {
+				return libraryIndex{}, nil, dirErr
+			}
+			for _, entry := range entries {
+				name := entry.Name()
+				if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".json") {
+					continue
+				}
+				if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() {
+					return libraryIndex{}, nil, fmt.Errorf("%w：缺少 index.json，但本地仍存在笔记本分片文件", ErrStoreIntegrity)
+				}
+			}
 			return libraryIndex{Version: 1, Books: []bookEntry{}}, nil, nil
 		}
 		if legacyErr != nil {
@@ -186,35 +232,17 @@ func (s *Store) readIndex() (libraryIndex, *Library, error) {
 	}
 	var idx libraryIndex
 	if err := json.Unmarshal(data, &idx); err != nil {
-		return libraryIndex{}, nil, fmt.Errorf("无法读取本地笔记索引：%w", err)
+		return libraryIndex{}, nil, fmt.Errorf("%w：无法读取本地笔记索引：%w", ErrStoreIntegrity, err)
+	}
+	if idx.Version < 0 || idx.Version > 1 {
+		return libraryIndex{}, nil, fmt.Errorf("%w：不受支持的索引版本 %d", ErrStoreIntegrity, idx.Version)
 	}
 	return idx, nil, nil
 }
 
-func (s *Store) readBookFile(file string) (Book, error) {
-	if file == "" || file != filepath.Base(file) {
-		return Book{}, errors.New("无效的笔记本索引路径")
-	}
-	data, err := os.ReadFile(filepath.Join(s.booksDir(), file))
-	if err != nil {
-		return Book{}, err
-	}
-	var book Book
-	if err := json.Unmarshal(data, &book); err != nil {
-		return Book{}, fmt.Errorf("无法读取笔记本数据：%w", err)
-	}
-	return book, nil
-}
-
 func makeIndex(books []Book) libraryIndex {
-	return makeIndexWithDeleted(books, nil)
-}
-
-func makeIndexWithDeleted(books []Book, deleted map[string]int64) libraryIndex {
 	entries := make([]bookEntry, 0, len(books))
-	present := make(map[string]bool, len(books))
 	for _, b := range books {
-		present[b.ID] = true
 		entries = append(entries, bookEntry{
 			ID:           b.ID,
 			Title:        b.Title,
@@ -223,26 +251,7 @@ func makeIndexWithDeleted(books []Book, deleted map[string]int64) libraryIndex {
 			File:         bookFileName(b.ID),
 		})
 	}
-	pruned := pruneTombstones(deleted, webdavNowUnix())
-	for id := range present {
-		delete(pruned, id)
-	}
-	if len(pruned) == 0 {
-		pruned = nil
-	}
-	return libraryIndex{Version: 1, Books: entries, DeletedBooks: pruned}
-}
-
-func (s *Store) readDeletedBooksLocked() map[string]int64 {
-	data, err := os.ReadFile(s.indexPath())
-	if err != nil {
-		return nil
-	}
-	var idx libraryIndex
-	if err := json.Unmarshal(data, &idx); err != nil {
-		return nil
-	}
-	return pruneTombstones(idx.DeletedBooks, webdavNowUnix())
+	return libraryIndex{Version: 1, Books: entries}
 }
 
 func (s *Store) writeIndex(idx libraryIndex) error {
@@ -276,21 +285,25 @@ func (s *Store) writeBook(book Book) error {
 }
 
 func (s *Store) writeAllShards(library Library, dirty map[string]bool) error {
-	deleted := s.readDeletedBooksLocked()
-	now := webdavNowUnix()
+	// Ensure a brand-new store has a valid empty index before writing the first
+	// shard so an interrupted initial import remains readable and retryable.
+	if _, err := os.Stat(s.indexPath()); errors.Is(err, os.ErrNotExist) {
+		if err := s.writeIndex(makeIndex(nil)); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
 	for i := range library.Books {
 		book := &library.Books[i]
 		if dirty != nil && !dirty[book.ID] {
 			continue
 		}
-		if tombTS := deleted[book.ID]; tombTS > 0 {
-			book.UpdatedAt = max(now, max(book.UpdatedAt, tombTS+1))
-		}
 		if err := s.writeBook(*book); err != nil {
 			return err
 		}
 	}
-	return s.writeIndex(makeIndexWithDeleted(library.Books, deleted))
+	return s.writeIndex(makeIndex(library.Books))
 }
 
 func (s *Store) Import(path string) (ImportResult, error) {
@@ -339,7 +352,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			opts.Preview(ImportResult{Library: library, BookID: books[0].ID})
 		}
 	}
-	books, files, configs, err := readMarginNoteWithCtx(opts.Ctx, path, s.inkRenderer, sink, showText, opts.OnProgress)
+	books, files, configs, err := readMarginNoteWithCtx(opts.Ctx, path, s.dir, s.inkRenderer, sink, showText, opts.OnProgress)
 	if err != nil {
 		return ImportResult{}, err
 	}
@@ -350,20 +363,41 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			needPDFs = true
 		} else if snapshot, snapErr := s.Read(); snapErr == nil {
 			needPDFs = slices.ContainsFunc(books, func(b Book) bool {
-				return indexBook(&snapshot, b.ID) >= 0
+				if indexBook(&snapshot, b.ID) >= 0 {
+					return true
+				}
+				if i := indexBookByTopic(&snapshot, b.ID); i >= 0 {
+					return b.SourceDigest != "" && bookSourceDigest(snapshot.Books[i]) == b.SourceDigest
+				}
+				return false
 			})
 		}
 	}
+	var createdDocIDs []string
+	var trackedDocs []Document
+	releaseDocs := func() {
+		for _, d := range trackedDocs {
+			s.releaseInFlightDocument(d.ID)
+		}
+		trackedDocs = nil
+	}
+	defer releaseDocs()
 	if needPDFs {
-		documents, err := s.importPackagePDFs(opts.Ctx, path, configs, opts.OnProgress)
+		var documents []Document
+		documents, createdDocIDs, err = s.importPackagePDFs(opts.Ctx, path, configs, opts.OnProgress)
 		if err != nil {
-			s.mu.Lock()
-			if lib, readErr := s.read(); readErr == nil {
-				s.gcDocuments(lib.Books)
+			if len(createdDocIDs) > 0 {
+				s.mu.Lock()
+				var liveBooks []Book
+				if lib, readErr := s.read(); readErr == nil {
+					liveBooks = lib.Books
+				}
+				s.cleanupCreatedDocuments(createdDocIDs, liveBooks)
+				s.mu.Unlock()
 			}
-			s.mu.Unlock()
 			return ImportResult{}, err
 		}
+		trackedDocs = documents
 		for i := range books {
 			books[i].Documents = documents
 			books[i].PDFsScanned = true
@@ -373,75 +407,127 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	library, err := s.read()
+	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
+		releaseDocs()
+		s.cleanupCreatedDocuments(createdDocIDs, nil)
 		return ImportResult{}, err
 	}
+	persistedBooks := slices.Clone(library.Books)
 	result := ImportResult{BookID: books[0].ID}
+	resultBookID := ""
 	dirty := make(map[string]bool)
 	var staleBookFiles []string
 	changed := false
 	mergedUpdate := false
 
-	for _, book := range books {
-		if i := indexBook(&library, book.ID); i >= 0 {
+	for bi, book := range books {
+		i := indexBook(&library, book.ID)
+		if i < 0 {
+			i = indexBookByTopic(&library, book.ID)
+		}
+		if i >= 0 {
 			target := &library.Books[i]
-			updated := false
-			if target.MediaVersion < book.MediaVersion {
-				mergeMedia(target, book)
-				updated = true
+			sameSource := (book.SourceDigest != "" && bookSourceDigest(*target) == book.SourceDigest) ||
+				(book.SourceDigest == "" && target.ID == book.ID)
+			if sameSource {
+				updated := false
+				if target.MediaVersion < book.MediaVersion {
+					mergeMedia(target, book)
+					updated = true
+				}
+				docs, docsChanged := mergeDocuments(target.Documents, book.Documents)
+				if docsChanged {
+					target.Documents = docs
+					updated = true
+				}
+				if book.PDFsScanned && !target.PDFsScanned {
+					target.PDFsScanned = true
+					updated = true
+				}
+				if updated {
+					if target.SourceDigest == "" && book.SourceDigest != "" {
+						target.SourceDigest = book.SourceDigest
+					}
+					dirty[target.ID] = true
+					result.Updated++
+					changed = true
+					mergedUpdate = true
+				}
+				if bi == 0 {
+					resultBookID = target.ID
+				}
+				continue
 			}
-			docs, docsChanged := mergeDocuments(target.Documents, book.Documents)
-			if docsChanged {
-				target.Documents = docs
-				updated = true
+			if existingOnly {
+				if bi == 0 {
+					resultBookID = target.ID
+				}
+				continue
 			}
-			if book.PDFsScanned && !target.PDFsScanned {
-				target.PDFsScanned = true
-				updated = true
+			oldID := target.ID
+			oldFile := bookFileName(oldID)
+			mergeBookUpdate(target, book)
+			target.UpdatedAt = max(time.Now().Unix(), target.UpdatedAt)
+			if target.ID != oldID {
+				staleBookFiles = append(staleBookFiles, oldFile)
 			}
-			if updated {
-				dirty[target.ID] = true
-				result.Updated++
-				changed = true
-				mergedUpdate = true
+			dirty[target.ID] = true
+			result.Updated++
+			changed = true
+			mergedUpdate = true
+			if bi == 0 {
+				resultBookID = target.ID
 			}
 			continue
 		}
 		if !existingOnly {
-			if i := indexBookByTopic(&library, book.ID); i >= 0 {
-				oldFile := bookFileName(library.Books[i].ID)
-				mergeBookUpdate(&library.Books[i], book)
-				if newFile := bookFileName(library.Books[i].ID); newFile != oldFile {
-					staleBookFiles = append(staleBookFiles, oldFile)
-				}
-				dirty[library.Books[i].ID] = true
-				result.Updated++
-				changed = true
-				mergedUpdate = true
-				continue
-			}
 			library.Books = append(library.Books, book)
 			dirty[book.ID] = true
 			result.Added++
 			changed = true
+			if bi == 0 {
+				resultBookID = book.ID
+			}
 		}
+	}
+	if resultBookID != "" {
+		result.BookID = resultBookID
 	}
 
 	if changed {
+		wroteMedia := sink.hasCreated()
 		if len(files) > 0 {
 			if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
+				releaseDocs()
+				s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 				return ImportResult{}, err
 			}
 			for name, data := range files {
-				if _, err := writeImmutableFile(s.MediaPath(name), data); err != nil {
+				created, err := writeImmutableFile(s.MediaPath(name), data)
+				if err != nil {
+					releaseDocs()
+					s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 					return ImportResult{}, err
+				}
+				if created {
+					wroteMedia = true
 				}
 			}
 		}
+		if wroteMedia {
+			if err := syncDirFn(s.mediaDir()); err != nil {
+				releaseDocs()
+				s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
+				return ImportResult{}, err
+			}
+		}
 		if err := s.writeAllShards(library, dirty); err != nil {
+			releaseDocs()
+			s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
 			return ImportResult{}, err
 		}
+		releaseDocs()
 		for _, oldFile := range staleBookFiles {
 			_ = os.Remove(filepath.Join(s.booksDir(), oldFile))
 		}
@@ -451,9 +537,8 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 		}
 	} else {
 		sink.finalize(nil)
-		if needPDFs {
-			s.gcDocuments(library.Books)
-		}
+		releaseDocs()
+		s.cleanupCreatedDocuments(createdDocIDs, library.Books)
 	}
 	result.Library = library
 	return result, nil
@@ -516,14 +601,61 @@ func mergeMedia(book *Book, source Book) {
 	book.MediaVersion = source.MediaVersion
 }
 
+func isLocallyOwnedNote(n Note) bool {
+	return strings.HasPrefix(n.ID, userNotePrefix) ||
+		n.TitleEdited ||
+		n.BodyEdited ||
+		n.MetaEdited ||
+		n.ParentUpdatedAt > 0
+}
+
+func cloneNote(n Note) Note {
+	n.Color = cloneColorPtr(n.Color)
+	n.Tags = slices.Clone(n.Tags)
+	n.Links = slices.Clone(n.Links)
+	n.Children = slices.Clone(n.Children)
+	n.HighlightRects = slices.Clone(n.HighlightRects)
+	n.MaskRects = slices.Clone(n.MaskRects)
+	if n.Page != nil {
+		p := *n.Page
+		n.Page = &p
+	}
+	if len(n.Blocks) > 0 {
+		blocks := make([]ContentBlock, len(n.Blocks))
+		for i, blk := range n.Blocks {
+			blk.Spans = slices.Clone(blk.Spans)
+			blocks[i] = blk
+		}
+		n.Blocks = blocks
+	}
+	return n
+}
+
+func buildStructuralParentMap(b Book) map[string]string {
+	parent := make(map[string]string, len(b.Notes))
+	for _, id := range b.Roots {
+		if _, exists := parent[id]; !exists {
+			parent[id] = ""
+		}
+	}
+	for _, n := range b.Notes {
+		for _, cid := range n.Children {
+			if _, exists := parent[cid]; !exists {
+				parent[cid] = n.ID
+			}
+		}
+	}
+	return parent
+}
+
 // mergeBookUpdate updates an existing notebook from a newer MarginNote export
-// of the same topic while preserving locally edited notes and user-added notes.
+// of the same topic while preserving locally edited notes, moves, and user-added notes.
 func mergeBookUpdate(target *Book, incoming Book) {
 	if target.SourceTitle != "" {
 		incoming.SourceTitle = incoming.Title
 		incoming.Title = target.Title
 	}
-	deletedSet := make(map[string]bool, len(target.DeletedNotes)+len(target.DeletedNoteAt))
+	deletedSet := make(map[string]bool, len(target.DeletedNotes))
 	var deletedIDs []string
 	for _, id := range target.DeletedNotes {
 		if id != "" && !deletedSet[id] {
@@ -531,27 +663,51 @@ func mergeBookUpdate(target *Book, incoming Book) {
 			deletedIDs = append(deletedIDs, id)
 		}
 	}
-	for id := range target.DeletedNoteAt {
-		if id != "" && !deletedSet[id] {
-			deletedSet[id] = true
-			deletedIDs = append(deletedIDs, id)
-		}
-	}
 	removeNotes(&incoming, deletedIDs)
-	if len(target.DeletedNoteAt) > 0 {
-		incoming.DeletedNoteAt = mergeTombstones(incoming.DeletedNoteAt, target.DeletedNoteAt, webdavNowUnix())
-	}
 	oldByID := make(map[string]Note, len(target.Notes))
 	for _, n := range target.Notes {
 		oldByID[n.ID] = n
 	}
+	oldParent := buildStructuralParentMap(*target)
 	inSet := make(map[string]bool, len(incoming.Notes))
+	survivingSet := make(map[string]bool, len(incoming.Notes)+len(target.Notes))
 	for _, n := range incoming.Notes {
 		inSet[n.ID] = true
+		survivingSet[n.ID] = true
+	}
+	preservedIDs := make(map[string]bool)
+	for _, old := range target.Notes {
+		if !inSet[old.ID] && !deletedSet[old.ID] && isLocallyOwnedNote(old) {
+			preservedIDs[old.ID] = true
+			survivingSet[old.ID] = true
+		}
 	}
 
-	attachedUserNotes := make(map[string]bool)
-	notes := make([]Note, 0, len(incoming.Notes))
+	nearestSurvivingAncestorFrom := func(start string) string {
+		visited := make(map[string]bool)
+		cur := start
+		for cur != "" && !visited[cur] {
+			if survivingSet[cur] {
+				return cur
+			}
+			visited[cur] = true
+			cur = oldParent[cur]
+		}
+		return ""
+	}
+	desiredParent := func(old Note) string {
+		if old.ParentUpdatedAt > 0 {
+			if old.ParentID == "" {
+				return ""
+			}
+			return nearestSurvivingAncestorFrom(old.ParentID)
+		}
+		return nearestSurvivingAncestorFrom(oldParent[old.ID])
+	}
+
+	desiredMoves := make(map[string]string)
+	var moveOrder []string
+	notes := make([]Note, 0, len(incoming.Notes)+len(preservedIDs))
 	for _, n := range incoming.Notes {
 		if old, ok := oldByID[n.ID]; ok {
 			n.Review = old.Review
@@ -574,45 +730,120 @@ func mergeBookUpdate(target *Book, incoming Book) {
 			if (old.TitleEdited || old.BodyEdited || old.MetaEdited) && old.UpdatedAt > n.UpdatedAt {
 				n.UpdatedAt = old.UpdatedAt
 			}
-			for _, childID := range old.Children {
-				if strings.HasPrefix(childID, userNotePrefix) && !inSet[childID] && !slices.Contains(n.Children, childID) {
-					if _, exists := oldByID[childID]; exists {
-						n.Children = append(n.Children, childID)
-						attachedUserNotes[childID] = true
-					}
-				}
+			if old.ParentUpdatedAt > 0 {
+				n.ParentUpdatedAt = old.ParentUpdatedAt
+				desiredMoves[n.ID] = desiredParent(old)
+				moveOrder = append(moveOrder, n.ID)
 			}
 		}
 		notes = append(notes, n)
 	}
 
-	roots := slices.Clone(incoming.Roots)
 	for _, old := range target.Notes {
-		if !strings.HasPrefix(old.ID, userNotePrefix) || inSet[old.ID] {
+		if !preservedIDs[old.ID] {
 			continue
 		}
-		// Keep child links of user-created notes pointing to surviving notes.
+		kept := cloneNote(old)
+		// Children of preserved nodes are re-attached via desiredMoves below so
+		// incoming notes are never pulled away from their updated parent.
 		var keptChildren []string
-		for _, c := range old.Children {
-			if inSet[c] || strings.HasPrefix(c, userNotePrefix) {
-				keptChildren = append(keptChildren, c)
-				if strings.HasPrefix(c, userNotePrefix) {
-					attachedUserNotes[c] = true
+		if strings.HasPrefix(old.ID, userNotePrefix) {
+			for _, c := range old.Children {
+				if _, moved := desiredMoves[c]; inSet[c] && !moved {
+					keptChildren = append(keptChildren, c)
 				}
 			}
 		}
-		old.Children = keptChildren
-		notes = append(notes, old)
+		kept.Children = keptChildren
+		notes = append(notes, kept)
+		desiredMoves[old.ID] = desiredParent(old)
+		moveOrder = append(moveOrder, old.ID)
 	}
-	for _, old := range target.Notes {
-		if strings.HasPrefix(old.ID, userNotePrefix) && !inSet[old.ID] && !attachedUserNotes[old.ID] {
-			if !slices.Contains(roots, old.ID) {
-				roots = append(roots, old.ID)
+
+	roots := slices.Clone(incoming.Roots)
+	incomingParent := buildStructuralParentMap(incoming)
+	noteIdx := make(map[string]int, len(notes))
+	for i, n := range notes {
+		noteIdx[n.ID] = i
+	}
+	detachNode := func(id string) {
+		roots = slices.DeleteFunc(roots, func(cid string) bool { return cid == id })
+		for k := range notes {
+			notes[k].Children = slices.DeleteFunc(notes[k].Children, func(cid string) bool { return cid == id })
+		}
+	}
+	isReachable := func(fromID, targetID string) bool {
+		if fromID == targetID {
+			return true
+		}
+		seen := map[string]bool{fromID: true}
+		stack := []string{fromID}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			ci, ok := noteIdx[cur]
+			if !ok {
+				continue
 			}
+			for _, cid := range notes[ci].Children {
+				if cid == targetID {
+					return true
+				}
+				if !seen[cid] {
+					seen[cid] = true
+					stack = append(stack, cid)
+				}
+			}
+		}
+		return false
+	}
+
+	var repositionOrder []string
+	for _, id := range moveOrder {
+		if inSet[id] {
+			if curParent, ok := incomingParent[id]; ok && curParent == desiredMoves[id] {
+				// Already placed under the target parent (e.g. spliced sibling order after DeleteNote).
+				if ni, ok := noteIdx[id]; ok {
+					notes[ni].ParentID = curParent
+				}
+				continue
+			}
+		}
+		repositionOrder = append(repositionOrder, id)
+	}
+	for _, id := range repositionOrder {
+		detachNode(id)
+	}
+	for _, id := range repositionOrder {
+		p := desiredMoves[id]
+		if p != "" && (!survivingSet[p] || isReachable(id, p)) {
+			p = ""
+		}
+		if p == "" {
+			if !slices.Contains(roots, id) {
+				roots = append(roots, id)
+			}
+		} else if pi, ok := noteIdx[p]; ok {
+			if !slices.Contains(notes[pi].Children, id) {
+				notes[pi].Children = append(notes[pi].Children, id)
+			}
+		} else if !slices.Contains(roots, id) {
+			roots = append(roots, id)
+		}
+		if ni, ok := noteIdx[id]; ok {
+			notes[ni].ParentID = p
+		}
+	}
+	for i := range notes {
+		if notes[i].ParentID != "" && !survivingSet[notes[i].ParentID] {
+			notes[i].ParentID = ""
 		}
 	}
 
 	target.ID = incoming.ID
+	if incoming.SourceDigest != "" {
+		target.SourceDigest = incoming.SourceDigest
+	}
 	target.Title = incoming.Title
 	target.SourceTitle = incoming.SourceTitle
 	target.Source = incoming.Source
@@ -658,14 +889,13 @@ func (s *Store) RenameBook(bookID, title string) (Book, error) {
 		}
 		book.Title = title
 	}
-	book.UpdatedAt = max(webdavNowUnix(), book.UpdatedAt)
+	book.UpdatedAt = max(time.Now().Unix(), book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
 		return Book{}, err
 	}
 	if oldTitle != book.Title || shard.idx.Books[shard.pos].Title != book.Title {
 		// The shard owns the current title; keep the index's cached title in sync.
 		shard.idx.Books[shard.pos].Title = book.Title
-		shard.idx.DeletedBooks = pruneTombstones(shard.idx.DeletedBooks, webdavNowUnix())
 		if err := s.writeIndex(shard.idx); err != nil {
 			return Book{}, fmt.Errorf("无法更新笔记本索引：%w", err)
 		}
@@ -689,8 +919,7 @@ func (s *Store) DeleteNote(bookID, noteID string) (Book, error) {
 		return Book{}, errors.New("找不到这条笔记")
 	}
 	hadMedia := noteHasMediaRefs(book.Notes[idx])
-	now := webdavNowUnix()
-	tombTS := max(now, book.Notes[idx].UpdatedAt)
+	now := time.Now().Unix()
 	parentID := ""
 	for _, pn := range book.Notes {
 		if slices.Contains(pn.Children, noteID) {
@@ -706,10 +935,6 @@ func (s *Store) DeleteNote(bookID, noteID string) (Book, error) {
 			book.Notes[ci].ParentUpdatedAt = max(now, book.Notes[ci].ParentUpdatedAt+1)
 		}
 	}
-	if book.DeletedNoteAt == nil {
-		book.DeletedNoteAt = make(map[string]int64)
-	}
-	book.DeletedNoteAt[noteID] = tombTS
 	if !strings.HasPrefix(noteID, userNotePrefix) && !slices.Contains(book.DeletedNotes, noteID) {
 		book.DeletedNotes = append(book.DeletedNotes, noteID)
 	}
@@ -855,15 +1080,9 @@ func (s *Store) readIndexedBookShard(bookID string) (indexedBookShard, bool, err
 		return indexedBookShard{}, false, nil
 	}
 	entry := idx.Books[pos]
-	if entry.ID != bookID {
-		return indexedBookShard{}, false, fmt.Errorf("笔记本索引与分片不匹配：请求 %q，索引项为 %q", bookID, entry.ID)
-	}
-	book, err := s.readBookFile(entry.File)
+	book, err := readValidatedBookShardFromDir(s.booksDir(), entry)
 	if err != nil {
-		return indexedBookShard{}, false, fmt.Errorf("无法读取笔记本 %q 的分片文件 %q：%w", bookID, entry.File, err)
-	}
-	if book.ID != bookID || book.ID != entry.ID {
-		return indexedBookShard{}, false, fmt.Errorf("笔记本索引与分片不匹配：请求 %q（索引 %q，文件 %q），分片内 ID 为 %q", bookID, entry.ID, entry.File, book.ID)
+		return indexedBookShard{}, false, fmt.Errorf("请求笔记本 %q：%w", bookID, err)
 	}
 	return indexedBookShard{idx: idx, pos: pos, book: book}, true, nil
 }
@@ -892,7 +1111,7 @@ func (s *Store) SaveDocumentPage(bookID, docID string, lastPage int) error {
 	for i := range book.Documents {
 		if book.Documents[i].ID == docID {
 			if book.Documents[i].LastPage != lastPage {
-				now := webdavNowUnix()
+				now := time.Now().Unix()
 				book.Documents[i].LastPage = lastPage
 				book.Documents[i].LastPageUpdatedAt = max(now, book.Documents[i].LastPageUpdatedAt+1)
 				book.UpdatedAt = max(now, book.UpdatedAt)
@@ -935,24 +1154,21 @@ func cloneColorPtr(c *int) *int {
 	return &v
 }
 
-func isDescendantNote(book Book, rootID, candidateID string) bool {
+// IsDescendant reports whether candidateID is rootID or reachable from rootID
+// via childrenOf using iterative DFS.
+func IsDescendant(rootID, candidateID string, childrenOf func(string) []string) bool {
 	if rootID == candidateID {
 		return true
 	}
-	byID := make(map[string]int, len(book.Notes))
-	for i, n := range book.Notes {
-		byID[n.ID] = i
+	if childrenOf == nil {
+		return false
 	}
 	seen := map[string]bool{rootID: true}
 	stack := []string{rootID}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		idx, ok := byID[cur]
-		if !ok {
-			continue
-		}
-		for _, cid := range book.Notes[idx].Children {
+		for _, cid := range childrenOf(cur) {
 			if cid == candidateID {
 				return true
 			}
@@ -963,6 +1179,23 @@ func isDescendantNote(book Book, rootID, candidateID string) bool {
 		}
 	}
 	return false
+}
+
+func isDescendantNote(book Book, rootID, candidateID string) bool {
+	if rootID == candidateID {
+		return true
+	}
+	byID := make(map[string]int, len(book.Notes))
+	for i, n := range book.Notes {
+		byID[n.ID] = i
+	}
+	return IsDescendant(rootID, candidateID, func(id string) []string {
+		idx, ok := byID[id]
+		if !ok {
+			return nil
+		}
+		return book.Notes[idx].Children
+	})
 }
 
 // SaveNote persists edits by rewriting only the single target book shard.
@@ -994,7 +1227,7 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 	if j < 0 {
 		return Book{}, errors.New("找不到这条笔记")
 	}
-	now := webdavNowUnix()
+	now := time.Now().Unix()
 	n := &book.Notes[j]
 	if newParentID != nil {
 		target := *newParentID
@@ -1060,7 +1293,7 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 	if !found {
 		return Book{}, "", errors.New("找不到此笔记本")
 	}
-	now := webdavNowUnix()
+	now := time.Now().Unix()
 	noteID := userNotePrefix + uuid.NewString()
 	actualParent := ""
 	if parentID != "" {
@@ -1107,13 +1340,37 @@ type ExcerptNoteInput struct {
 // AddExcerptNote creates a persisted Note for a PDF box excerpt, saving its
 // cropped PNG clip into media/ and attaching its normalized highlight region.
 func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string, error) {
-	var clipName string
+	var (
+		clipName    string
+		clipPath    string
+		clipCreated bool
+		clipTracked bool
+		persisted   bool
+	)
+	releaseClip := func() {
+		if !clipTracked {
+			return
+		}
+		clipTracked = false
+		if !persisted && clipCreated {
+			s.releaseInFlightMediaAndRemove(clipName, clipPath)
+			return
+		}
+		s.releaseInFlightMedia(clipName)
+	}
+	defer releaseClip()
+
 	if len(in.ClipPNG) > 0 {
 		if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
 			return Book{}, "", err
 		}
 		clipName = fmt.Sprintf("%x.png", sha256.Sum256(in.ClipPNG))
-		if _, err := writeImmutableFile(filepath.Join(s.mediaDir(), clipName), in.ClipPNG); err != nil {
+		clipPath = filepath.Join(s.mediaDir(), clipName)
+		s.addInFlightMedia(clipName)
+		clipTracked = true
+		var err error
+		clipCreated, err = writeSyncedImmutableFile(clipPath, in.ClipPNG)
+		if err != nil {
 			return Book{}, "", err
 		}
 	}
@@ -1138,7 +1395,7 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string
 		return Book{}, "", errors.New("找不到此笔记本")
 	}
 
-	now := webdavNowUnix()
+	now := time.Now().Unix()
 	noteID := userNotePrefix + uuid.NewString()
 	actualParent := ""
 	if in.ParentID != "" {
@@ -1177,6 +1434,8 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string
 	if err := s.writeBook(book); err != nil {
 		return Book{}, "", err
 	}
+	persisted = true
+	releaseClip()
 	return book, noteID, nil
 }
 
@@ -1185,7 +1444,7 @@ func (s *Store) DeleteBook(bookID string) (Library, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	library, err := s.read()
+	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		return Library{}, err
 	}
@@ -1195,19 +1454,18 @@ func (s *Store) DeleteBook(bookID string) (Library, error) {
 	}
 	removedBook := library.Books[i]
 	removedFile := bookFileName(removedBook.ID)
-	now := webdavNowUnix()
-	deleted := s.readDeletedBooksLocked()
-	if deleted == nil {
-		deleted = make(map[string]int64, 1)
-	}
-	deleted[removedBook.ID] = max(now, bookMaxUpdatedAt(removedBook))
+	removedDrawKey := drawingFileName(removedBook.ID)
 	library.Books = slices.Delete(library.Books, i, i+1)
-	if err := s.writeIndex(makeIndexWithDeleted(library.Books, deleted)); err != nil {
+	drawingStillReferenced := slices.ContainsFunc(library.Books, func(b Book) bool {
+		return drawingFileName(b.ID) == removedDrawKey
+	})
+	if err := s.writeIndex(makeIndex(library.Books)); err != nil {
 		return Library{}, err
 	}
 	_ = os.Remove(filepath.Join(s.booksDir(), removedFile))
-	s.deleteDrawing(bookID)
-	s.clearWebDAVDrawingBaselineLocked(drawingFileName(bookID))
+	if !drawingStillReferenced {
+		s.deleteDrawing(removedBook.ID)
+	}
 	s.gcMedia(library.Books)
 	s.gcDocuments(library.Books)
 	return library, nil
@@ -1252,6 +1510,23 @@ func (s *Store) releaseInFlightMedia(name string) int {
 	}
 	s.inFlightMedia[name] = n
 	return n
+}
+
+func (s *Store) releaseInFlightMediaAndRemove(name, path string) {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if s.inFlightMedia == nil {
+		return
+	}
+	n := s.inFlightMedia[name] - 1
+	if n <= 0 {
+		delete(s.inFlightMedia, name)
+		if path != "" {
+			_ = os.Remove(path)
+		}
+		return
+	}
+	s.inFlightMedia[name] = n
 }
 
 func (s *Store) isInFlightMedia(name string) bool {
@@ -1332,6 +1607,12 @@ func (w *storeMediaSink) save(name string, data []byte) error {
 	return err
 }
 
+func (w *storeMediaSink) hasCreated() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.created) > 0
+}
+
 func (w *storeMediaSink) finalize(referenced map[string]bool) {
 	w.mu.Lock()
 	if w.finalized {
@@ -1387,12 +1668,40 @@ func (s *Store) Book(id string) (Book, error) {
 	return book, nil
 }
 
-func bookTopicID(bookID string) string {
-	_, topic, ok := strings.Cut(bookID, "/")
-	if !ok {
-		return ""
+// BookTopicID returns the canonical MarginNote topic ID encoded in either the
+// current "topic:<topic>" format or the legacy "<digest>/<topic>" format.
+func BookTopicID(bookID string) string {
+	if topic, ok := strings.CutPrefix(bookID, topicBookPrefix); ok && topic != "" {
+		return topic
 	}
-	return topic
+	if _, topic, ok := strings.Cut(bookID, "/"); ok && topic != "" {
+		return topic
+	}
+	return ""
+}
+
+func canonicalBookID(bookID string) string {
+	if topic := BookTopicID(bookID); topic != "" {
+		return topicBookPrefix + topic
+	}
+	return bookID
+}
+
+func bookSourceDigest(b Book) string {
+	if b.SourceDigest != "" {
+		return b.SourceDigest
+	}
+	if prefix, topic, ok := strings.Cut(b.ID, "/"); ok && prefix != "" && topic != "" {
+		return prefix
+	}
+	return ""
+}
+
+func drawingStorageKey(bookID string) string {
+	if topic := BookTopicID(bookID); topic != "" {
+		return topicBookPrefix + topic
+	}
+	return bookID
 }
 
 func indexBook(library *Library, id string) int {
@@ -1400,27 +1709,42 @@ func indexBook(library *Library, id string) int {
 }
 
 func indexBookByTopic(library *Library, bookID string) int {
-	topic := bookTopicID(bookID)
+	topic := BookTopicID(bookID)
 	if topic == "" {
 		return -1
 	}
-	return slices.IndexFunc(library.Books, func(book Book) bool { return bookTopicID(book.ID) == topic })
+	return slices.IndexFunc(library.Books, func(book Book) bool { return BookTopicID(book.ID) == topic })
 }
 
 func indexNote(book *Book, id string) int {
 	return slices.IndexFunc(book.Notes, func(note Note) bool { return note.ID == id })
 }
 
+var (
+	syncDirFn  = syncDir
+	syncFileFn = func(f *os.File) error { return f.Sync() }
+)
+
 // writeImmutableFile atomically writes a content-addressed media blob without
-// per-file fsync, skipping the write when the immutable target already exists.
-// Returns created=true only when this call newly created the file on disk.
+// per-file fsync so batch imports can flush media/ once before committing
+// shards and index.json. Returns created=true only when newly created on disk.
 func writeImmutableFile(path string, data []byte) (created bool, err error) {
+	return writeImmutableFileWithSync(path, data, false)
+}
+
+// writeSyncedImmutableFile atomically writes and syncs a single content-addressed
+// media blob and its parent directory, skipping both when the target exists.
+func writeSyncedImmutableFile(path string, data []byte) (created bool, err error) {
+	return writeImmutableFileWithSync(path, data, true)
+}
+
+func writeImmutableFileWithSync(path string, data []byte, sync bool) (created bool, err error) {
 	if _, err := os.Stat(path); err == nil {
 		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if err := writeAtomicFile(path, ".mgnote-media-*", data, false); err != nil {
+	if err := writeAtomicFile(path, ".mgnote-media-*", data, sync); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1440,13 +1764,21 @@ func writeAtomicFile(path, pattern string, data []byte, sync bool) error {
 	_, writeErr := f.Write(data)
 	var syncErr error
 	if sync {
-		syncErr = f.Sync()
+		syncErr = syncFileFn(f)
 	}
 	if err := errors.Join(writeErr, syncErr, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if sync {
+		return syncDirFn(filepath.Dir(path))
+	}
+	return nil
 }
+
+var osTempDirFn = os.TempDir
 
 // CleanupStaleTempFiles removes leftover temporary files created by aborted
 // imports or atomic writes older than maxAge.
@@ -1491,6 +1823,27 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 			}
 			if !info.ModTime().After(cutoff) {
 				_ = os.Remove(filepath.Join(dir, name))
+			}
+		}
+	}
+	// Sweep legacy .marginnotes temp databases created in os.TempDir() by earlier versions.
+	if tmpDir := osTempDirFn(); tmpDir != "" {
+		if entries, err := os.ReadDir(tmpDir); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				name := entry.Name()
+				if !strings.HasPrefix(name, "mgnote-import-") || !strings.HasSuffix(name, ".sqlite") {
+					continue
+				}
+				info, err := entry.Info()
+				if err != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				if !info.ModTime().After(cutoff) {
+					_ = os.Remove(filepath.Join(tmpDir, name))
+				}
 			}
 		}
 	}

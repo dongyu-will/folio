@@ -15,12 +15,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -201,7 +203,7 @@ func (s *pdfDaemonSlot) request(ctx context.Context, renderer string, args []str
 		s.timer = nil
 	}
 
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		if err := ctx.Err(); err != nil {
 			return pdfRenderResult{}, err
 		}
@@ -294,7 +296,6 @@ func (p *pdfDaemonPool) close() {
 	var wg sync.WaitGroup
 	wg.Add(len(p.slots))
 	for _, slot := range p.slots {
-		slot := slot
 		go func() {
 			defer wg.Done()
 			slot.close()
@@ -347,8 +348,70 @@ func renderPDFOneShot(ctx context.Context, renderer, path string, page, maxSide 
 	return out, nil
 }
 
+type pdfDaemonRenderer interface {
+	render(ctx context.Context, renderer, path string, page, maxSide int, output string, args ...string) (pdfRenderResult, error)
+}
+
+var (
+	pdfDaemonForeground = &pdfDaemonSlot{idleTTL: 60 * time.Second}
+	pdfDaemonBackground = newPDFDaemonPool(pdfBackgroundPoolSize, 60*time.Second)
+	pdfDaemonSearch     = &pdfDaemonSlot{idleTTL: 60 * time.Second}
+)
+
+func pdfDaemonSlotFor(background bool) pdfDaemonRenderer {
+	if background {
+		return pdfDaemonBackground
+	}
+	return pdfDaemonForeground
+}
+
 func closePDFRendererCache() {
+	pdfDaemonForeground.close()
+	pdfDaemonBackground.close()
+	pdfDaemonSearch.close()
 	closePDFRendererCachePlatform()
+}
+
+func searchPDFDaemon(ctx context.Context, renderer, docPath, query string, maxHits int) ([]pdfSearchHit, bool) {
+	if renderer == "" || docPath == "" {
+		return nil, false
+	}
+	hits, err := pdfDaemonSearch.search(ctx, renderer, docPath, query, maxHits)
+	if err != nil {
+		return nil, false
+	}
+	return hits, true
+}
+
+func findPDFHelperBinary(platformSubdir, binaryName string, includeExeDir bool) string {
+	var resourcesRoot, exePath string
+	if root, err := mygo.App.Path(mygo.PathResources); err == nil {
+		resourcesRoot = root
+	}
+	if includeExeDir {
+		if exe, err := os.Executable(); err == nil {
+			exePath = exe
+		}
+	}
+	return lookupPDFHelperBinary(resourcesRoot, exePath, platformSubdir, binaryName)
+}
+
+func lookupPDFHelperBinary(resourcesRoot, exePath, platformSubdir, binaryName string) string {
+	var dirs []string
+	if resourcesRoot != "" {
+		dirs = append(dirs, resourcesRoot, filepath.Join(resourcesRoot, platformSubdir))
+	}
+	if exePath != "" {
+		dirs = append(dirs, filepath.Dir(exePath))
+	}
+	dirs = append(dirs, filepath.Join("resources", platformSubdir))
+	for _, dir := range dirs {
+		p := filepath.Join(dir, binaryName)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }
 
 func renderPDF(path string, page, maxSide int, background bool) (renderedPDFPage, error) {
@@ -430,7 +493,7 @@ func parseMutoolInfoOutput(raw string) (count int, width, height float32) {
 	}
 	if count == 0 {
 		// Fall back to counting <page lines or Page lines when Pages: header is absent.
-		for _, line := range strings.Split(raw, "\n") {
+		for line := range strings.SplitSeq(raw, "\n") {
 			if strings.Contains(line, "<page ") || strings.HasPrefix(strings.TrimSpace(line), "Page ") {
 				count++
 			}

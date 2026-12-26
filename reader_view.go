@@ -28,7 +28,6 @@ func (a *workspace) noteModal(p palette, paneW, paneH float32) {
 			if a.editing() {
 				a.requestCancelEdit()
 			} else {
-				a.pageDir = -1
 				a.page = browse
 			}
 			a.notify()
@@ -123,7 +122,6 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 								pressPoseAttr(a.editing()),
 							).Disabled(a.editing()).OnClick(func() {
 								a.setNoteWithTrail(ancID, ancTrail)
-								a.pageDir = 1
 								a.page = detail
 								a.notify()
 							}).Children(func() {
@@ -159,7 +157,6 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 						if a.editing() {
 							a.requestCancelEdit()
 						} else {
-							a.pageDir = -1
 							a.page = browse
 						}
 						a.notify()
@@ -321,7 +318,6 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 					ui.Column().Style(s.Width(s.Fill), s.Gap(5), s.NoShrink(true)).Children(func() {
 						sectionLabel(p, icCardTree, fmt.Sprintf("下级笔记 · %d", len(visibleChildren))).Style(s.Padding(4, 2, 4))
 						for _, id := range visibleChildren {
-							id := id
 							a.childRow(p, "child-"+id, noteTitle(a.tree.notes[id]), func() {
 								a.openChildNote(id)
 								a.notify()
@@ -596,7 +592,6 @@ func (a *workspace) imageView(p palette, width, height float32) {
 
 	zoomSig := ui.NewSignal(mobile.Zoom{Scale: min(a.previewZoom, previewZoomMax)})
 	lastPreview := ui.NewSignal("")
-	zoomDown := ui.NewSignal(false)
 	var stageEl ui.Element
 
 	zoomScaleOf := func(z mobile.Zoom) float32 {
@@ -640,7 +635,7 @@ func (a *workspace) imageView(p palette, width, height float32) {
 			}
 		}
 	})
-	ui.Watch(zoomSig.Get, func(cur, prev mobile.Zoom) {
+	ui.Watch(zoomSig.Get, func(cur, _ mobile.Zoom) {
 		bk := ui.Untrack(bmpKey.Get)
 		maxZ := ui.Untrack(maxZoomMemo.Get)
 		clamped := clampPreviewZoom(cur, bk.bitmap, width, height, maxZ)
@@ -648,9 +643,6 @@ func (a *workspace) imageView(p palette, width, height float32) {
 			math.Abs(float64(clamped.X-cur.X)) > 0.001 ||
 			math.Abs(float64(clamped.Y-cur.Y)) > 0.001 {
 			zoomSig.Set(clamped)
-		}
-		if prev.Scale > 0 {
-			zoomDown.Set(clamped.Scale < prev.Scale)
 		}
 		a.previewZoom = clamped.Scale
 	})
@@ -671,13 +663,12 @@ func (a *workspace) imageView(p palette, width, height float32) {
 	type previewNavKey struct {
 		imgs    []string
 		current string
-		dir     int8
 	}
 	navKey := ui.NewMemoFunc(func() previewNavKey {
 		a.trackUI()
-		return previewNavKey{imgs: a.previewImagesList(), current: a.preview, dir: a.previewDir}
+		return previewNavKey{imgs: a.previewImagesList(), current: a.preview}
 	}, func(x, y previewNavKey) bool {
-		return x.current == y.current && x.dir == y.dir && slices.Equal(x.imgs, y.imgs)
+		return x.current == y.current && slices.Equal(x.imgs, y.imgs)
 	})
 	zoomAtMin := ui.NewMemo(func() bool {
 		return zoomScaleOf(zoomSig.Get()) <= previewZoomMin+0.001
@@ -697,7 +688,7 @@ func (a *workspace) imageView(p palette, width, height float32) {
 				if len(nk.imgs) > 1 {
 					imgIdx := max(0, slices.Index(nk.imgs, nk.current))
 					designToolbarButton(p, icChevronLeft, "上一张", btnSz, false, false, func() { a.stepPreviewImage(-1) })
-					ui.Textf("%d / %d", imgIdx+1, len(nk.imgs)).Style(s.FontSize(12.5), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).ContentTransition(ctNumeric(nk.dir < 0))
+					ui.Textf("%d / %d", imgIdx+1, len(nk.imgs)).Style(s.FontSize(12.5), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).ContentTransition(ctNumeric)
 					designToolbarButton(p, icChevronRight, "下一张", btnSz, false, false, func() { a.stepPreviewImage(1) })
 				}
 			})
@@ -718,7 +709,7 @@ func (a *workspace) imageView(p palette, width, height float32) {
 				ui.Text(func() string {
 					return fmt.Sprintf("%d%%", int(zoomScaleOf(zoomSig.Get())*100+.5))
 				}).Style(s.FontSize(12), s.FontWeight(600), s.FontFeatures("tnum"), s.TextColor(p.secondary), s.SingleLine(true)).
-					ContentTransition(ctNumeric(zoomDown.Peek()))
+					ContentTransition(ctNumeric)
 			})
 			ui.DynamicOn(zoomAtMax.Get, func(disabled bool) {
 				designToolbarButton(p, icPlus, "放大图片", btnSz, false, disabled, func() {
@@ -858,7 +849,6 @@ func (a *workspace) editor(p palette, width, availH float32) {
 							a.notify()
 						})
 						for _, ci := range swatches {
-							ci := ci
 							ct := mnCardLight[ci]
 							if p.dark {
 								ct = mnCardDark[ci]

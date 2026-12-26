@@ -78,11 +78,11 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 	s.drawingMu.Lock()
 	defer s.drawingMu.Unlock()
 
-	lib, err := s.read()
+	_, lib, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		return fmt.Errorf("读取笔记本库失败：%w", err)
 	}
-	idxData, err := json.Marshal(makeIndexWithDeleted(lib.Books, s.readDeletedBooksLocked()))
+	idxData, err := json.Marshal(makeIndex(lib.Books))
 	if err != nil {
 		return err
 	}
@@ -129,15 +129,13 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 		if err := json.Unmarshal(settingsData, &st); err != nil {
 			return fmt.Errorf("无法解析设置文件，已中止备份：%w", err)
 		}
-		if cleaned, stripped := SanitizeWebDAVURL(st.WebDAVURL); stripped {
-			st.WebDAVURL = cleaned
-			scrubbed, err := json.MarshalIndent(st, "", "  ")
-			if err != nil {
-				return fmt.Errorf("无法序列化脱敏设置，已中止备份：%w", err)
-			}
-			settingsData = scrubbed
+		// Re-marshal through Settings so deprecated legacy keys (e.g. webdavUrl
+		// with embedded credentials or tokens) are never propagated into backups.
+		cleanSettings, err := json.MarshalIndent(st, "", "  ")
+		if err != nil {
+			return fmt.Errorf("无法序列化设置文件，已中止备份：%w", err)
 		}
-		if err := writeBytes("settings.json", settingsData, zip.Deflate); err != nil {
+		if err := writeBytes("settings.json", cleanSettings, zip.Deflate); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -153,7 +151,11 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 	// Materialize drawings (replaying any uncheckpointed journal patches) into
 	// normalized drawing files so restored backups do not depend on journals.
 	drawingsDir := filepath.Join(s.dir, "drawings")
-	if entries, err := os.ReadDir(drawingsDir); err == nil {
+	entries, err := os.ReadDir(drawingsDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("读取手写目录失败：%w", err)
+	}
+	if err == nil {
 		seenDrawings := map[string]bool{}
 		for _, entry := range entries {
 			name := entry.Name()
@@ -373,53 +375,37 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	if !hasIndex {
 		return Library{}, Settings{}, errors.New("备份文件缺少 index.json")
 	}
+	var manifest backupManifest
+	manifestFound := false
 	if manifestData, err := os.ReadFile(filepath.Join(stageDir, backupManifestFile)); err == nil {
-		var m backupManifest
-		if err := json.Unmarshal(manifestData, &m); err != nil || m.Version > 1 {
+		manifestFound = true
+		if err := json.Unmarshal(manifestData, &manifest); err != nil || manifest.Version < 1 || manifest.Version > 1 {
 			return Library{}, Settings{}, errors.New("备份版本不受当前版本支持")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Library{}, Settings{}, err
 	}
-	idxData, err := os.ReadFile(filepath.Join(stageDir, "index.json"))
+	idx, _, err := validateStoreDirectory(stageDir)
 	if err != nil {
-		return Library{}, Settings{}, fmt.Errorf("读取备份索引失败：%w", err)
-	}
-	var idx libraryIndex
-	if err := json.Unmarshal(idxData, &idx); err != nil {
-		return Library{}, Settings{}, fmt.Errorf("备份索引损坏：%w", err)
-	}
-	for _, entry := range idx.Books {
-		if entry.File == "" || entry.File != filepath.Base(entry.File) {
-			return Library{}, Settings{}, errors.New("无效的笔记本索引路径")
-		}
-		bookPath := filepath.Join(stageDir, "books", entry.File)
-		data, err := os.ReadFile(bookPath)
 		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return Library{}, Settings{}, err
-		}
-		var b Book
-		if err := json.Unmarshal(data, &b); err != nil {
 			return Library{}, Settings{}, fmt.Errorf("备份笔记文件损坏：%w", err)
 		}
+		return Library{}, Settings{}, fmt.Errorf("备份索引损坏：%w", err)
+	}
+	if manifestFound && manifest.BookCount != len(idx.Books) {
+		return Library{}, Settings{}, fmt.Errorf("备份清单记录 %d 本笔记本，但索引包含 %d 本，已取消恢复", manifest.BookCount, len(idx.Books))
 	}
 	if settingsData, err := os.ReadFile(filepath.Join(stageDir, "settings.json")); err == nil {
 		var st Settings
 		if err := json.Unmarshal(settingsData, &st); err != nil {
 			return Library{}, Settings{}, fmt.Errorf("备份设置文件损坏：%w", err)
 		}
-		if cleaned, stripped := SanitizeWebDAVURL(st.WebDAVURL); stripped {
-			st.WebDAVURL = cleaned
-			scrubbed, err := json.MarshalIndent(st, "", "  ")
-			if err != nil {
-				return Library{}, Settings{}, err
-			}
-			if err := WriteFile(filepath.Join(stageDir, "settings.json"), scrubbed); err != nil {
-				return Library{}, Settings{}, mapDiskSpaceError(err)
-			}
+		cleanSettings, err := json.MarshalIndent(st, "", "  ")
+		if err != nil {
+			return Library{}, Settings{}, err
+		}
+		if err := WriteFile(filepath.Join(stageDir, "settings.json"), cleanSettings); err != nil {
+			return Library{}, Settings{}, mapDiskSpaceError(err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Library{}, Settings{}, err
@@ -460,8 +446,7 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	var promoted []string
 	rollback := func() error {
 		var errs []error
-		for i := len(promoted) - 1; i >= 0; i-- {
-			name := promoted[i]
+		for _, name := range slices.Backward(promoted) {
 			dst := filepath.Join(s.dir, name)
 			if err := backupRenameFn(dst, filepath.Join(stageDir, name)); err != nil {
 				if rmErr := os.RemoveAll(dst); rmErr != nil {
@@ -469,8 +454,7 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 				}
 			}
 		}
-		for i := len(movedToOld) - 1; i >= 0; i-- {
-			name := movedToOld[i]
+		for _, name := range slices.Backward(movedToOld) {
 			if err := backupRenameFn(filepath.Join(backupOldDir, name), filepath.Join(s.dir, name)); err != nil {
 				errs = append(errs, err)
 			}
@@ -530,7 +514,7 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		return failWithRollback(fmt.Errorf("无法读取备份设置：%w", err))
 	}
 	_ = os.Remove(s.legacyPath())
-	_ = os.Remove(filepath.Join(s.dir, webdavSyncStateFile))
+	s.rev++
 	_ = os.RemoveAll(backupOldDir)
 	return lib, settings, nil
 }

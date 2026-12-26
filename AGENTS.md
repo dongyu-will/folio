@@ -1,6 +1,6 @@
 # MyGo v1.0.0-beta.16 Reactive UI for agents
 
-Folio is built on Go (`1.27.3`) and MyGo (`github.com/egoist/mygo v1.0.0-beta.16`) native UI (`ui` + `style`), **not** immediate-mode UI and **not** a webview. Views run **once** when a window opens; pattern-matching from immediate-mode render loops or mutating UI state off the main thread are the dominant bug sources.
+Folio is built on Go (`1.27.5`) and MyGo (`github.com/egoist/mygo v1.0.0-beta.16`) native UI (`ui` + `style`), **not** immediate-mode UI and **not** a webview. Views run **once** when a window opens; pattern-matching from immediate-mode render loops or mutating UI state off the main thread are the dominant bug sources.
 
 ## Three rules
 
@@ -68,7 +68,7 @@ Before building a custom widget or helper, check MyGo `ui` primitives (`ui.List`
 
 - **Codify Mechanical Invariants in Tests**: Encode reactive hygiene (`Untracked()`, `OwnedWrites()`, `StaticEffects()`), virtualization (`Stats().Made`), theme/root parity, motion/reduce-motion settling, shortcuts, AST token/motion/JSON checks (`invariants_test.go`), math/Figra rendering (`math_view_test.go`, `math_render_test.go`, `internal/mathfmt/*_test.go`), and persistence invariants in `workspace_interaction_test.go`, `motion_test.go`, `motion_bench_test.go`, and `internal/notebook/*_test.go` using `ui.NewTester`'s deterministic virtual clock (`tt.Frame()`, `tt.Advance(d)`) for UI timing.
 - **Scoped Reactive Channels & Main-Thread Discipline**: Marshal background work through `a.updateUI` / `c.Post` / `win.Update`, wire every new `sig*` in both `ensureReactive` and `syncSignals`, and notify only the narrowest channel (`notify`, `notifyCanvas`, `notifyPDF`, `notifyInk`).
-- **Friendly Errors & Local Data Integrity**: Sanitize all user-facing errors through `friendlyError` (`errors_ui.go`); persist files atomically via `notebook.WriteFile`, ink strokes via `drawingWriter` journal, and WebDAV passwords exclusively in `mygo.Secrets`.
+- **Friendly Errors & Local Data Integrity**: Sanitize all user-facing errors through `friendlyError` (`errors_ui.go`); persist files atomically via `notebook.WriteFile` and ink strokes via `drawingWriter` journal.
 - **Repo & Comment Hygiene**: Delete dead code, unused `resources/figma/*.svg` assets, and stale comments whenever a feature or layout changes; keep code comments focused on concise "why" invariants.
 - **Collaboration**: Communicate in plain, concrete Chinese. For open-ended product/UX choices or multi-item discussions, evaluate trade-offs upfront, lead with concrete recommendations focused on items worth building, and align and close one topic at a time before coding or advancing.
 

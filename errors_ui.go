@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/dongyu-will/folio/internal/notebook"
 )
 
 var (
@@ -60,6 +62,13 @@ func friendlyError(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "操作超时，请稍后重试"
 	}
+	rawCheck := strings.Join(strings.Fields(strings.TrimSpace(err.Error())), " ")
+	switch {
+	case strings.Contains(rawCheck, "备份清单记录") || strings.Contains(rawCheck, "备份索引损坏") || strings.Contains(rawCheck, "备份笔记文件损坏") || strings.Contains(rawCheck, "备份文件缺少"):
+		return "备份文件不完整或已损坏，已取消恢复"
+	case errors.Is(err, notebook.ErrStoreIntegrity) || strings.Contains(rawCheck, "本地笔记库数据不完整"):
+		return "本地笔记库数据不完整，已停止修改以保护现有数据"
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return "找不到相关文件，可能已被移动或删除"
 	}
@@ -88,24 +97,6 @@ func friendlyError(err error) string {
 		return "文件不完整或不是有效的 MarginNote 笔记包，请重新导出后再试"
 	case strings.Contains(low, "sqlite") || strings.Contains(low, "no such table") || strings.Contains(low, "database disk image"):
 		return "笔记数据库格式异常或已损坏，请重新导出后再试"
-	case strings.Contains(raw, "WebDAV 地址不能包含用户名或密码"):
-		return "WebDAV 地址不能包含用户名或密码，请填写在账户名与应用密码栏"
-	case strings.Contains(raw, "WebDAV 地址不能包含查询参数或片段"):
-		return "WebDAV 地址不能包含查询参数或片段，请填写纯净的 HTTPS 目录地址"
-	case strings.Contains(raw, "远程 WebDAV 地址必须使用 HTTPS"):
-		return "为保护同步凭据，远程 WebDAV 地址必须使用 HTTPS"
-	case strings.Contains(raw, "WebDAV 地址格式无效") || strings.Contains(raw, "请输入 WebDAV 服务器地址"):
-		return "WebDAV 服务器地址格式无效，请输入完整的 HTTPS 地址"
-	case strings.Contains(raw, "WebDAV 认证失败"):
-		return "WebDAV 认证失败，请检查账户名与应用密码"
-	case strings.Contains(raw, "跨主机重定向") || strings.Contains(raw, "非 HTTPS 连接") || strings.Contains(raw, "重定向次数过多") || strings.Contains(raw, "重定向目标不安全"):
-		return "WebDAV 服务器重定向不安全或次数过多，已中止请求"
-	case strings.Contains(raw, "WebDAV 远端文件体积超出安全上限") || strings.Contains(raw, "WebDAV 远端文件超出大小上限"):
-		return "远端同步文件超出安全大小上限，已取消下载"
-	case strings.Contains(raw, "WebDAV ") && strings.Contains(low, "http 507"):
-		return "WebDAV 云端存储空间不足，请清理空间后重试"
-	case strings.Contains(raw, "WebDAV ") && strings.Contains(low, "http "):
-		return "WebDAV 服务器返回异常，请检查同步地址与服务端状态后重试"
 	case strings.Contains(low, "dial tcp") || strings.Contains(low, "no such host") ||
 		strings.Contains(low, "connection refused") || strings.Contains(low, "network is unreachable") ||
 		strings.Contains(low, "eof") || strings.Contains(low, "timeout") || strings.Contains(low, "http "):
@@ -121,6 +112,12 @@ func friendlyError(err error) string {
 			return "设备存储空间不足，无法导入该文件"
 		}
 		return "设备存储空间不足，请清理空间后重试"
+	case strings.Contains(raw, "压缩包内的单个文件体积超出安全上限"):
+		return "压缩包内的单个文件体积超出安全上限，已取消导入"
+	case strings.Contains(raw, "压缩包解压后的总大小超出安全上限"):
+		return "压缩包解压后的总大小超出安全上限，已取消导入"
+	case strings.Contains(raw, "压缩包文件大小声明异常"):
+		return "压缩包文件大小声明异常或已损坏，请重新导出后再试"
 	case strings.Contains(low, "pending.json") || strings.Contains(raw, "超过最大大小限制") || strings.Contains(low, "mib"):
 		return "更新信息异常，请稍后重新检查更新"
 	case strings.Contains(raw, "更新目录") || strings.Contains(raw, "无效的 APK"):

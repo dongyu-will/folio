@@ -1085,7 +1085,7 @@ func packBalancedColumns(widths, heights []float32, cols int, gapX, gapY float32
 
 	// prefix[i] = sum of heights[0..i-1]
 	prefix := make([]float32, n+1)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		prefix[i+1] = prefix[i] + heights[i]
 	}
 	spanHeight := func(l, r int) float32 {

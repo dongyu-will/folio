@@ -116,16 +116,14 @@ func TestImportQueueThreadSafety(t *testing.T) {
 	app := &workspace{}
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 50 {
 				app.enqueueImport("/tmp/a.marginpkg")
 				app.notifyDownloadsReady()
 				_, _ = app.popImportPath()
 				_ = app.takeDownloadsPending()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -142,10 +140,10 @@ func TestBlocksCoverBodyAndSanitizeExportName(t *testing.T) {
 	if n.BlocksCoverBody(n.Body) {
 		t.Fatal("edited note must not defer to original blocks")
 	}
-	if got := sanitizeExportName("高数/级数:总结*?"); got != "高数_级数_总结__" {
+	if got := notebook.SanitizeName("高数/级数:总结*?"); got != "高数_级数_总结__" {
 		t.Fatalf("unexpected sanitized filename: %q", got)
 	}
-	if got := sanitizeExportName("   "); got != "Folio" {
+	if got := notebook.SanitizeName("   "); got != "Folio" {
 		t.Fatalf("expected fallback name Folio, got %q", got)
 	}
 }
@@ -296,7 +294,7 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 	// No customizable Folio menu items should hardcode accelerators (let ShortcutRecorder stay conflict-free).
 	for _, it := range []*mygo.MenuItem{
 		refs.checkUpdate, refs.prefs, refs.commandPalette, refs.importItem, refs.exportMD, refs.exportBackup,
-		refs.syncWebDAV, refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
+		refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
 	} {
 		if it.Accelerator != "" {
 			t.Fatalf("customizable menu item %q must not hardcode accelerator %q", it.Label, it.Accelerator)
@@ -306,12 +304,9 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		}
 	}
 
-	// Initial state: bookNoDocs has notes, no docs, no WebDAV, sidebar visible, canvas mode.
+	// Initial state: bookNoDocs has notes, no docs, sidebar visible, canvas mode.
 	if !refs.importItem.IsEnabled() || !refs.exportMD.IsEnabled() || !refs.exportBackup.IsEnabled() {
 		t.Fatal("expected import/export menu items enabled")
-	}
-	if refs.syncWebDAV.IsEnabled() {
-		t.Fatal("expected syncWebDAV disabled without WebDAVURL")
 	}
 	if !refs.modeCanvas.IsEnabled() || !refs.modeCanvas.IsChecked() || refs.modeSplit.IsEnabled() || refs.modePDF.IsEnabled() {
 		t.Fatalf("unexpected initial mode menu states: canvas=(%v,%v) split=(%v,%v) pdf=(%v,%v)",
@@ -323,12 +318,11 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		t.Fatalf("unexpected sidebar/recite checks: sidebar=%v recite=%v", refs.sidebar.IsChecked(), refs.recite.IsChecked())
 	}
 
-	// Switch to bookWithDocs + enable WebDAV + switch modes + toggle sidebar & recite.
-	app.settings.WebDAVURL = "https://dav.example.com/folio"
+	// Switch to bookWithDocs + switch modes + toggle sidebar & recite.
 	app.setLibrary(notebook.Library{Books: []notebook.Book{bookNoDocs, bookWithDocs}}, bookWithDocs.ID)
 	app.notify()
-	if !refs.syncWebDAV.IsEnabled() || !refs.modeSplit.IsEnabled() || !refs.modePDF.IsEnabled() {
-		t.Fatal("expected WebDAV sync and split/PDF modes enabled")
+	if !refs.modeSplit.IsEnabled() || !refs.modePDF.IsEnabled() {
+		t.Fatal("expected split/PDF modes enabled")
 	}
 
 	app.setMode(splitMode)

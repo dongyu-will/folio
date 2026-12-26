@@ -28,7 +28,6 @@ func (a *workspace) focusSidebarSearch(wide bool) {
 	}
 	a.sidebarHiddenForSplit = false
 	if !wide {
-		a.pageDir = 1
 		a.page = libraryScreen
 	} else if a.settings.SidebarCollapsed {
 		next := a.settings
@@ -81,7 +80,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 		hasQuery         bool
 		editing          bool
 		busy             bool
-		webdavBusy       bool
 		hasStore         bool
 		hasBook          bool
 		bookID           string
@@ -104,7 +102,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 		appearance       string
 		shortcutRev      uint64
 		updatePhase      updatePhase
-		webdavConfigured bool
 	}
 
 	stateKey := ui.NewMemo(func() paletteStateKey {
@@ -118,7 +115,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 			hasQuery:         hasQueryMemo.Get(),
 			editing:          a.editing(),
 			busy:             a.busy,
-			webdavBusy:       a.webdavBusy,
 			hasStore:         a.store != nil,
 			hasBook:          a.bookID != "",
 			bookID:           a.bookID,
@@ -141,7 +137,6 @@ func (a *workspace) mountCommandPalette() *ui.Signal[bool] {
 			appearance:       a.settings.Appearance,
 			shortcutRev:      a.shortcutRev,
 			updatePhase:      up.phase,
-			webdavConfigured: strings.TrimSpace(a.settings.WebDAVURL) != "",
 		}
 	})
 
@@ -277,6 +272,17 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Shortcut: a.shortcutFor(scToggleRecite),
 			Disabled: editing || !hasBook || a.page != browse,
 		},
+	}
+	if a.reciteMode {
+		items = append(items, command.Item{
+			ID:       "cmd:recite-reset",
+			Title:    "全部重新遮盖",
+			Detail:   "重新遮盖当前范围内的所有已揭晓笔记与 PDF 遮罩",
+			Keywords: "recite reset mask hide all 背诵 重新遮盖 全部 重置 复习",
+			Disabled: editing || !hasBook || a.page != browse,
+		})
+	}
+	items = append(items, []command.Item{
 		{
 			ID:       "cmd:sidebar",
 			Title:    sidebarTitle,
@@ -400,16 +406,9 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Disabled: !idle || a.store == nil,
 		},
 		{
-			ID:       "cmd:sync-webdav",
-			Title:    "WebDAV 立即同步",
-			Detail:   "双向同步本地库与已保存的 WebDAV 网盘",
-			Keywords: "sync webdav cloud 同步 云盘",
-			Disabled: !idle || a.webdavBusy || a.store == nil || strings.TrimSpace(a.settings.WebDAVURL) == "",
-		},
-		{
 			ID:       "cmd:settings",
 			Title:    "打开设置",
-			Detail:   "配置外观、快捷键、存储备份、WebDAV 与更新",
+			Detail:   "配置外观、快捷键、存储备份与更新",
 			Keywords: "settings preferences config 设置 偏好 快捷键",
 			Shortcut: a.shortcutFor(scOpenSettings),
 			Disabled: editing,
@@ -421,7 +420,7 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Keywords: "update upgrade version 更新 检查 版本",
 			Disabled: editing || updateBusy,
 		},
-	}
+	}...)
 
 	seenBooks := map[string]bool{a.bookID: true}
 	for _, b := range a.books {
@@ -589,10 +588,13 @@ func (a *workspace) runCommandPaletteItem(id string) {
 		if a.bookID != "" {
 			a.toggleReciteMode()
 		}
+	case "cmd:recite-reset":
+		if a.bookID != "" && a.reciteMode {
+			a.resetReciteProgress()
+		}
 	case "cmd:sidebar":
 		if a.bookID != "" {
 			if !a.lastViewWide {
-				a.pageDir = 1
 				a.page = libraryScreen
 			} else {
 				a.toggleSidebar()
@@ -659,10 +661,6 @@ func (a *workspace) runCommandPaletteItem(id string) {
 	case "cmd:export-backup":
 		if !a.busy && a.store != nil {
 			a.exportBackup()
-		}
-	case "cmd:sync-webdav":
-		if !a.busy && !a.webdavBusy && a.store != nil && strings.TrimSpace(a.settings.WebDAVURL) != "" {
-			a.syncSavedWebDAV()
 		}
 	case "cmd:settings":
 		a.openPreferences()

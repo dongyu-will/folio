@@ -234,7 +234,6 @@ func (a *workspace) view() {
 				ui.Shortcut(0, ui.KeyEscape, closeTOC)
 			case k.page != browse:
 				back := func() {
-					a.pageDir = -1
 					a.page = browse
 					a.notify()
 				}
@@ -473,7 +472,6 @@ func (a *workspace) view() {
 		})
 		ui.Watch(narrowDrawerOpen.Get, func(open, prev bool) {
 			if !open && prev && a.page == libraryScreen {
-				a.pageDir = -1
 				a.page = browse
 				a.notify()
 			}
@@ -537,7 +535,6 @@ func (a *workspace) view() {
 		})
 		ui.Watch(narrowDetailOpen.Get, func(open, prev bool) {
 			if !open && prev && !isCurrentlyWide() && a.page == detail && !a.editing() && !a.preferencesOpen {
-				a.pageDir = -1
 				a.page = browse
 				a.notify()
 			}
@@ -1105,8 +1102,8 @@ func (a *workspace) emptyState(p palette, availableH float32) {
 					s.Hover(s.Background(p.hover)),
 					s.Pressed(s.Background(p.pressed)),
 					pressPoseAttr(false),
-				).Label("已有备份或 WebDAV？前往设置恢复与同步").FocusRingColor(p.accent).OnClick(a.openPreferencesAtStorage).Children(func() {
-					ui.Text("已有备份或 WebDAV？前往设置恢复与同步").Style(s.FontSize(12.5), s.FontWeight(550), s.TextAlign(s.Center))
+				).Label("已有备份？前往设置恢复笔记库").FocusRingColor(p.accent).OnClick(a.openPreferencesAtStorage).Children(func() {
+					ui.Text("已有备份？前往设置恢复笔记库").Style(s.FontSize(12.5), s.FontWeight(550), s.TextAlign(s.Center))
 					ui.Icon(icChevronRight).Style(s.Width(13), s.Height(13), s.NoShrink(true))
 				})
 			})
@@ -1126,7 +1123,6 @@ func (a *workspace) mobileHeader(p palette, side bool) {
 					}).Style(touchHitSlop(a.touchUI(), 44, 38))
 				} else {
 					pillButton(p, "笔记库", icSidebar, false, a.editing(), func() {
-						a.pageDir = 1
 						a.page = libraryScreen
 						a.notify()
 					}).Label("笔记本与搜索").Style(touchHitSlop(a.touchUI(), 44, 38))
@@ -1137,29 +1133,10 @@ func (a *workspace) mobileHeader(p palette, side bool) {
 			brandMark(p, 22)
 			ui.Text("Folio").Style(s.FontSize(15), s.FontWeight(700), s.LetterSpacing(-0.3), s.TextColor(p.ink), s.SingleLine(true))
 		})
-		a.mobileCommandPaletteButton(p)
 		a.transferButton(p)
 		a.mobileSettingsButton(p)
 	})
 	horizontalRule(p)
-}
-
-func (a *workspace) mobileCommandPaletteButton(p palette) {
-	ui.Dynamic(func() {
-		a.trackUI()
-		disabled := a.editing()
-		ui.ButtonBase().Key("mobile-command-palette").Label("命令面板").Tooltip("命令面板").Style(
-			s.Width(34), s.Height(34), s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-			s.TextColor(p.quiet),
-			s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
-			s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
-			s.Disabled(s.TextColor(p.quiet.Alpha(.4))),
-			touchHitSlop(a.touchUI(), 34, 34),
-			pressPoseAttr(disabled),
-		).Disabled(disabled).FocusRingColor(p.accent).OnClick(a.openCommandPalette).Children(func() {
-			ui.Icon(icCommand).Style(s.Width(15), s.Height(15))
-		})
-	})
 }
 
 func (a *workspace) mobileSettingsButton(p palette) {
