@@ -1381,3 +1381,84 @@ func TestAndroidUpdatePendingPathInstallStateAndSplitScreenResume(t *testing.T) 
 		t.Fatalf("unexpected static effects: %v", se)
 	}
 }
+
+func TestMacOSMyGoCheckFailureDoesNotPersistLastUpdateCheckUnix(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	staleCheckUnix := time.Now().Add(-13 * time.Hour).Unix()
+	if err := store.SaveSettings(notebook.Settings{LastUpdateCheckUnix: staleCheckUnix}); err != nil {
+		t.Fatalf("save initial settings: %v", err)
+	}
+
+	app := &workspace{
+		store:    store,
+		settings: notebook.Settings{LastUpdateCheckUnix: staleCheckUnix},
+	}
+	app.isOnlineFn = func() bool { return true }
+
+	cdnErr := errors.New(`mygo: checking for updates: Get "https://github.com/dongyu-will/folio/releases/latest/download/update-darwin-arm64.json": dial tcp 20.205.243.166:443: i/o timeout`)
+	mygoCalls := 0
+	githubCalls := 0
+	app.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+		return checkAppUpdateWith(
+			ctx,
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				mygoCalls++
+				return nil, cdnErr
+			},
+			func(context.Context) (*updateInfo, error) {
+				t.Fatal("androidCheck must not run on darwin")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return &updateInfo{Version: "0.9.0", ReleaseURL: folioReleasesURL}, nil
+			},
+		)
+	}
+
+	// 1. Background auto-check: stays silent and leaves LastUpdateCheckUnix unchanged
+	// so the next launch retries instead of caching a degraded fallback for 12 hours.
+	app.maybeAutoCheckUpdates()
+	if mygoCalls != 1 || githubCalls != 0 {
+		t.Fatalf("auto-check calls: mygo=%d github=%d, want mygo=1 github=0", mygoCalls, githubCalls)
+	}
+	if st := app.updateSnapshot(); st.phase != updateIdle || st.errText != "" || st.info != nil {
+		t.Fatalf("background macOS mygo failure must stay silent, got %+v", st)
+	}
+	if app.settings.LastUpdateCheckUnix != staleCheckUnix {
+		t.Fatalf("background failure modified in-memory LastUpdateCheckUnix: got %d, want %d", app.settings.LastUpdateCheckUnix, staleCheckUnix)
+	}
+	if saved, err := store.ReadSettings(); err != nil || saved.LastUpdateCheckUnix != staleCheckUnix {
+		t.Fatalf("background failure modified persisted LastUpdateCheckUnix: saved=%+v err=%v", saved, err)
+	}
+
+	// 2. Manual check: transitions to updateError with friendly message and leaves
+	// LastUpdateCheckUnix unchanged.
+	app.checkForUpdates()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.updateSnapshot().phase == updateError {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	st := app.updateSnapshot()
+	if st.phase != updateError {
+		t.Fatalf("manual check phase = %d, want updateError (%d)", st.phase, updateError)
+	}
+	wantFriendly := summarizeUpdateError(cdnErr)
+	if st.errText != wantFriendly || st.errText == "" || strings.Contains(st.errText, "https://") || strings.Contains(st.errText, "20.205.243.166") {
+		t.Fatalf("manual check errText = %q, want friendly %q without raw URL/IP", st.errText, wantFriendly)
+	}
+	if mygoCalls != 2 || githubCalls != 0 {
+		t.Fatalf("manual check calls: mygo=%d github=%d, want mygo=2 github=0", mygoCalls, githubCalls)
+	}
+	if app.settings.LastUpdateCheckUnix != staleCheckUnix {
+		t.Fatalf("manual failure modified in-memory LastUpdateCheckUnix: got %d, want %d", app.settings.LastUpdateCheckUnix, staleCheckUnix)
+	}
+	if saved, err := store.ReadSettings(); err != nil || saved.LastUpdateCheckUnix != staleCheckUnix {
+		t.Fatalf("manual failure modified persisted LastUpdateCheckUnix: saved=%+v err=%v", saved, err)
+	}
+}
