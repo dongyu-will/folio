@@ -1,6 +1,7 @@
 package notebook
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,10 @@ type Stroke struct {
 type Drawing struct {
 	Ink   []Stroke            `json:"ink,omitempty"`
 	Pages map[string][]Stroke `json:"pages,omitempty"`
+}
+
+func drawingFileName(bookID string) string {
+	return fmt.Sprintf("%x.json", sha256.Sum256([]byte(drawingStorageKey(bookID))))
 }
 
 func (s *Store) canvasPath(bookID string) string {
@@ -368,7 +373,7 @@ func (s *Store) SaveDrawing(bookID string, drawing Drawing) error {
 	s.drawingMu.Lock()
 	defer s.drawingMu.Unlock()
 	path := s.canvasPath(bookID)
-	// Bypass readDrawing so full-snapshot overwrites (e.g. WebDAV repair) recover corrupt journals directly.
+	// Bypass readDrawing so full-snapshot overwrites recover corrupt journals directly.
 	seq := s.nextDrawingSequenceLocked(path)
 	if err := s.writeDrawingCheckpoint(path, drawing, seq); err != nil {
 		return err

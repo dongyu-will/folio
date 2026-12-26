@@ -1144,24 +1144,20 @@ func TestStylusSwitchRevertsAndRetriesOnSaveFailure(t *testing.T) {
 	}
 }
 
-func TestFriendlyErrorWebDAVRedactionAndRawGuard(t *testing.T) {
+func TestFriendlyErrorIntegrityRedactionAndRawGuard(t *testing.T) {
 	cases := []struct {
-		in   string
+		in   error
 		want string
 	}{
-		{"WebDAV 地址不能包含用户名或密码，请填写在下方的账户名与应用密码栏", "用户名或密码"},
-		{"WebDAV 地址不能包含查询参数或片段，请填写纯净的目录地址", "查询参数或片段"},
-		{"为保护同步凭据，远程 WebDAV 地址必须使用 HTTPS", "HTTPS"},
-		{"WebDAV 地址格式无效，需以 http:// 或 https:// 开头", "格式无效"},
-		{"WebDAV 认证失败，请检查用户名或密码", "认证失败"},
-		{"WebDAV 不允许跨主机重定向，已阻止发送凭据", "重定向不安全"},
-		{"WebDAV 远端文件体积超出安全上限，已取消下载", "超出安全大小上限"},
-		{"WebDAV 上传失败（HTTP 507）", "空间不足"},
-		{"WebDAV 下载失败（HTTP 500）", "服务器返回异常"},
+		{notebook.ErrStoreIntegrity, "不完整"},
+		{errors.New("备份清单记录 2 本笔记本，但索引包含 1 本，已取消恢复"), "备份文件不完整"},
+		{errors.New("备份索引损坏：unexpected EOF"), "备份文件不完整"},
+		{errors.New("备份笔记文件损坏：open missing.json: no such file or directory"), "备份文件不完整"},
+		{errors.New("备份文件缺少 index.json"), "备份文件不完整"},
 	}
 	for _, tc := range cases {
-		if got := friendlyError(errors.New(tc.in)); !strings.Contains(got, tc.want) {
-			t.Fatalf("friendlyError(%q) = %q, want substring %q", tc.in, got, tc.want)
+		if got := friendlyError(tc.in); !strings.Contains(got, tc.want) {
+			t.Fatalf("friendlyError(%v) = %q, want substring %q", tc.in, got, tc.want)
 		}
 	}
 

@@ -63,9 +63,6 @@ func TestGoldenSettingsAndBookCompatibility(t *testing.T) {
 		SplitRatioV:         0.55,
 		PDFMarginOpen:       true,
 		PDFMargin:           0.34,
-		WebDAVURL:           "https://dav.example.com/folio",
-		WebDAVUsername:      "alice",
-		WebDAVLastSyncUnix:  1735693200,
 	}
 	if !reflect.DeepEqual(gotSettings, wantSettings) {
 		t.Fatalf("golden settings mismatch:\n got: %+v\nwant: %+v", gotSettings, wantSettings)
