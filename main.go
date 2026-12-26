@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -140,6 +141,7 @@ func main() {
 	if err != nil && startupErr == nil {
 		startupErr = err
 	}
+	startupBooks := slices.Clone(library.Books)
 	app.setLibrary(library, settings.LastBookID)
 	if runtime.GOOS == "android" {
 		app.androidFramePending.Store(true)
@@ -212,8 +214,11 @@ func main() {
 		if os.Getenv("MYGO_GENERATE") == "" && runtime.GOOS != "android" {
 			if downloads, err := mygo.App.Path(mygo.PathDownloads); err == nil {
 				go func() {
-					if err := store.RecoverMedia(downloads); err != nil {
+					changed, err := store.RecoverMedia(downloads, startupBooks)
+					if err != nil {
 						log.Print(err)
+					}
+					if !changed {
 						return
 					}
 					if updated, readErr := store.Read(); readErr == nil {

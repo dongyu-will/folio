@@ -180,9 +180,9 @@ func (p *mediaRefPlan) addPicture(pic map[string]any) {
 	}
 }
 
-func (p *mediaRefPlan) addParsedNote(clip map[string]any, blocks []any) {
+func visitNotePictures(clip map[string]any, blocks []any, visit func(map[string]any)) {
 	if clip != nil {
-		p.addPicture(clip)
+		visit(clip)
 	}
 	for _, value := range blocks {
 		block, ok := value.(map[string]any)
@@ -191,13 +191,25 @@ func (p *mediaRefPlan) addParsedNote(clip map[string]any, blocks []any) {
 		}
 		switch block["type"] {
 		case "LinkNote":
-			if qpic, ok := block["q_hpic"].(map[string]any); ok {
-				p.addPicture(qpic)
+			if qpic, ok := block["q_hpic"].(map[string]any); ok && qpic != nil {
+				visit(qpic)
 			}
 		case "PaintNote", "PicNote", "ImageNote", "MergedImageNote", "SketchNote":
-			p.addPicture(block)
+			visit(block)
 		}
 	}
+}
+
+func wrappedDrawingValues(data []byte) ([2]any, bool) {
+	wrapped, ok := unarchive(data).(map[string]any)
+	if !ok {
+		return [2]any{}, false
+	}
+	return [2]any{wrapped["drawing2"], wrapped["drawing1"]}, true
+}
+
+func (p *mediaRefPlan) addParsedNote(clip map[string]any, blocks []any) {
+	visitNotePictures(clip, blocks, p.addPicture)
 }
 
 type sourceBlob struct {
@@ -491,10 +503,10 @@ func (m *mediaImport) countInkRefs(notes []rawSourceNote) {
 		cfg, _, _ := imageConfig(paint)
 		width, height := pictureInkSize(pic, cfg)
 		pixels := cfg.Width
-		if wrapped, ok := unarchive(drawing).(map[string]any); ok {
-			for _, field := range []string{"drawing2", "drawing1"} {
-				if cand := m.source(wrapped[field]); len(cand) > 0 {
-					key := inkCacheKey{hash: hashOf(wrapped[field], cand), width: width, height: height, pixels: pixels}
+		if vals, ok := wrappedDrawingValues(drawing); ok {
+			for _, val := range vals {
+				if cand := m.source(val); len(cand) > 0 {
+					key := inkCacheKey{hash: hashOf(val, cand), width: width, height: height, pixels: pixels}
 					counts[key]++
 				}
 			}
@@ -504,21 +516,7 @@ func (m *mediaImport) countInkRefs(notes []rawSourceNote) {
 		counts[key]++
 	}
 	for i := range notes {
-		visitPic(notes[i].clip)
-		for _, value := range notes[i].blocks {
-			block, ok := value.(map[string]any)
-			if !ok {
-				continue
-			}
-			switch block["type"] {
-			case "LinkNote":
-				if qpic, ok := block["q_hpic"].(map[string]any); ok {
-					visitPic(qpic)
-				}
-			case "PaintNote", "PicNote", "ImageNote", "MergedImageNote", "SketchNote":
-				visitPic(block)
-			}
-		}
+		visitNotePictures(notes[i].clip, notes[i].blocks, visitPic)
 	}
 	m.inkCounts = counts
 }
@@ -548,28 +546,14 @@ func (m *mediaImport) countSourceRefs(notes []rawSourceNote) {
 			}
 			if dk, ok := pic["drawing"].(string); ok && dk != "" {
 				if raw := m.source(dk); len(raw) > 0 {
-					if wrapped, ok := unarchive(raw).(map[string]any); ok {
-						addKey(wrapped["drawing2"])
-						addKey(wrapped["drawing1"])
+					if vals, ok := wrappedDrawingValues(raw); ok {
+						addKey(vals[0])
+						addKey(vals[1])
 					}
 				}
 			}
 		}
-		visitPic(notes[i].clip)
-		for _, value := range notes[i].blocks {
-			block, ok := value.(map[string]any)
-			if !ok {
-				continue
-			}
-			switch block["type"] {
-			case "LinkNote":
-				if qpic, ok := block["q_hpic"].(map[string]any); ok {
-					visitPic(qpic)
-				}
-			case "PaintNote", "PicNote", "ImageNote", "MergedImageNote", "SketchNote":
-				visitPic(block)
-			}
-		}
+		visitNotePictures(notes[i].clip, notes[i].blocks, visitPic)
 		if len(set) == 0 {
 			continue
 		}
@@ -1578,8 +1562,8 @@ func toRGBAInPlace(img image.Image) *image.RGBA {
 }
 
 func (m *mediaImport) inkCandidates(data []byte) [][]byte {
-	if wrapped, ok := unarchive(data).(map[string]any); ok {
-		return [][]byte{m.source(wrapped["drawing2"]), m.source(wrapped["drawing1"])}
+	if vals, ok := wrappedDrawingValues(data); ok {
+		return [][]byte{m.source(vals[0]), m.source(vals[1])}
 	}
 	return [][]byte{data}
 }

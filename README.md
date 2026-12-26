@@ -72,6 +72,10 @@ go tool mygo build -platform android
 make check   # 运行 gofmt 检查、go vet、go tool mygo vet 与 go test -count=1 ./...
 ```
 
+### 发布与签名配置
+
+CI 发布所需的签名密钥、`ANDROID_RELEASE_CERT_SHA256` 证书指纹校验与手动草稿打包演练说明，详见 [docs/release.md](docs/release.md)。
+
 ## 核心目录
 
 ```text

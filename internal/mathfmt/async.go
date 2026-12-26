@@ -183,12 +183,8 @@ func RenderMathAsync(latex string, displayMode bool, fontSize float32, onDone fu
 // RenderFigraAsync returns the cached Figra render immediately on hit, or schedules a
 // deduplicated background render on miss. palette is cloned before enqueuing.
 func RenderFigraAsync(dsl string, dark bool, palette map[string]string, onDone func(FigraRender)) (FigraRender, bool, func()) {
-	theme := "light"
-	if dark {
-		theme = "dark"
-	}
 	palCopy := maps.Clone(palette)
-	key := figraCacheKey{dsl: dsl, theme: theme, paletteKey: canonicalPaletteKey(palCopy)}
+	key := figraCacheKey{dsl: dsl, theme: figraTheme(dark), paletteKey: canonicalPaletteKey(palCopy)}
 	if cached, ok := figraCache.get(key); ok {
 		return cached, true, nil
 	}
