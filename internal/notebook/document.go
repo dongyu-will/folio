@@ -204,7 +204,7 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	library, err := s.read()
+	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		return ImportResult{}, err
 	}

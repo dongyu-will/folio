@@ -43,7 +43,7 @@ var folioFallbackVersion = func() string {
 			return v
 		}
 	}
-	return "0.4.0"
+	return "0.5.0"
 }()
 
 const (
@@ -567,30 +567,53 @@ func parseUintStrict(s string) (uint64, bool) {
 }
 
 func checkAppUpdate(ctx context.Context) (*updateInfo, error) {
-	if runtime.GOOS == "darwin" && mygo.Updater.Enabled() {
-		up, err := mygo.Updater.Check(ctx)
-		if err == nil {
-			if up == nil {
-				return nil, nil
+	return checkAppUpdateWith(
+		ctx,
+		runtime.GOOS,
+		mygo.Updater.Enabled,
+		mygo.Updater.Check,
+		func(ctx context.Context) (*updateInfo, error) {
+			return checkAndroidUpdate(ctx, defaultUpdateHTTPClient(), folioAndroidManifestURL, folioReleasesAPI, currentAppVersion(), runtime.GOARCH)
+		},
+		func(ctx context.Context) (*updateInfo, error) {
+			return checkGitHubRelease(ctx, defaultUpdateHTTPClient(), folioReleasesAPI, currentAppVersion())
+		},
+	)
+}
+
+func checkAppUpdateWith(
+	ctx context.Context,
+	goos string,
+	mygoEnabled func() bool,
+	mygoCheck func(context.Context) (*mygo.Update, error),
+	androidCheck func(context.Context) (*updateInfo, error),
+	githubCheck func(context.Context) (*updateInfo, error),
+) (*updateInfo, error) {
+	if goos == "darwin" && mygoEnabled != nil && mygoEnabled() {
+		up, err := mygoCheck(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			return &updateInfo{
-				Version:    normalizeVersion(up.Version),
-				Notes:      strings.TrimSpace(up.Notes),
-				ReleaseURL: folioReleasesURL,
-				UsingMyGo:  true,
-				mygoUpdate: up,
-			}, nil
+			// Signed macOS builds must not downgrade updater failures to the
+			// unsigned GitHub Releases fallback.
+			return nil, err
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if up == nil {
+			return nil, nil
 		}
-		// Fall back to GitHub Releases API if signed manifest check fails
-		// (e.g., manifest not published yet or release only has manual assets).
+		return &updateInfo{
+			Version:    normalizeVersion(up.Version),
+			Notes:      strings.TrimSpace(up.Notes),
+			ReleaseURL: folioReleasesURL,
+			UsingMyGo:  true,
+			mygoUpdate: up,
+		}, nil
 	}
-	if runtime.GOOS == "android" {
-		return checkAndroidUpdate(ctx, defaultUpdateHTTPClient(), folioAndroidManifestURL, folioReleasesAPI, currentAppVersion(), runtime.GOARCH)
+	if goos == "android" {
+		return androidCheck(ctx)
 	}
-	return checkGitHubRelease(ctx, defaultUpdateHTTPClient(), folioReleasesAPI, currentAppVersion())
+	return githubCheck(ctx)
 }
 
 // checkAndroidUpdate queries the zero-quota static update-android.json manifest

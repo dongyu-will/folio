@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/style"
@@ -60,11 +59,21 @@ func (a *workspace) openPreferences() {
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
+	a.settingsStorageHandled = a.settingsStorageReq
 	a.preferencesOpen = true
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, 0)
 	}
-	a.loadWebDAVDraft()
+	a.refreshStorageBytes()
+	a.notify()
+}
+
+func (a *workspace) openPreferencesAtStorage() {
+	if !a.lastViewWide && a.page == libraryScreen {
+		a.page = browse
+	}
+	a.preferencesOpen = true
+	a.settingsStorageReq++
 	a.refreshStorageBytes()
 	a.notify()
 }
@@ -73,11 +82,11 @@ func (a *workspace) openPreferencesAtUpdate() {
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
+	a.settingsStorageHandled = a.settingsStorageReq
 	a.preferencesOpen = true
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, math.MaxFloat32)
 	}
-	a.loadWebDAVDraft()
 	a.refreshStorageBytes()
 	a.notify()
 }
@@ -143,11 +152,12 @@ func (a *workspace) transferButton(p palette) {
 	})
 	b.PopoverMenuButton(func(m *ui.Menu) {
 		canExport := a.bookID != "" && len(a.tree.book.Notes) > 0
-		m.Item("导入笔记或 PDF…").OnClick(func() {
+		m.ItemStyle(style.MinHeight(settingButtonHeight(a.touchUI())))
+		m.Item("导入笔记或 PDF…").Icon(miImport).OnClick(func() {
 			a.chooseImport()
 			a.notify()
 		})
-		m.Item("导出 Markdown（.zip）…").Disabled(!canExport).OnClick(func() {
+		m.Item("导出 Markdown（.zip）…").Icon(miExport).Disabled(!canExport).OnClick(func() {
 			a.exportMarkdown()
 			a.notify()
 		})
@@ -157,17 +167,29 @@ func (a *workspace) transferButton(p palette) {
 type segment[T comparable] struct {
 	title string
 	value T
+	icon  *ui.SVG
+}
+
+type segmentLayout struct {
+	labelPrefix string
+	stackIcons  bool
 }
 
 func segmentsSized[T comparable](p palette, touch bool, options []segment[T], selected T, change func(T)) {
-	segmentsSizedLabeled(p, touch, "", options, selected, change)
+	segmentsWithLayout(p, touch, segmentLayout{}, options, selected, change)
 }
 
-func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix string, options []segment[T], selected T, change func(T)) {
+func segmentsWithLayout[T comparable](p palette, touch bool, layout segmentLayout, options []segment[T], selected T, change func(T)) {
 	outerH, btnH, padX, outerR, btnR, fontSize := float32(31), float32(24), float32(10), float32(8), float32(5), float32(12)
 	if touch {
 		outerH, btnH, padX, outerR, btnR, fontSize = 36, 28, 12, 9, 6, 12.5
 	}
+	direction, iconGap := style.Direction(style.Horizontal), style.Margin(0, 4, 0, 0)
+	if layout.stackIcons {
+		direction, iconGap = style.Direction(style.Vertical), style.Margin(0, 0, 2, 0)
+		outerH, btnH, padX, fontSize = 48, 40, 5, 11.5
+	}
+	labelPrefix := layout.labelPrefix
 	var kb strings.Builder
 	kb.WriteString(labelPrefix)
 	for i, opt := range options {
@@ -203,6 +225,10 @@ func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix strin
 	).Children(func() {
 		for _, opt := range options {
 			active := opt.value == selected
+			padding := padX
+			if opt.icon != nil && !layout.stackIcons {
+				padding = 8
+			}
 			fg := p.quiet
 			var hoverAttr, pressAttr style.Attr
 			if active {
@@ -216,7 +242,7 @@ func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix strin
 				a11yLabel = labelPrefix + opt.title
 			}
 			seg.Segment().Key(opt.title).Style(
-				style.Direction(style.Horizontal), style.Height(btnH), style.Padding(0, padX, 0, padX), style.Radius(btnR),
+				direction, style.Height(btnH), style.Padding(0, padding), style.Radius(btnR),
 				style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
 				style.TextColor(fg), hoverAttr, pressAttr,
 				style.Checked(style.Background(style.Color{}), style.TextColor(p.ink)),
@@ -229,6 +255,13 @@ func segmentsSizedLabeled[T comparable](p palette, touch bool, labelPrefix strin
 						style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: p.shadowSoft}),
 						pillTr,
 					).IgnoreInput(true)
+				}
+				if opt.icon != nil {
+					iconColor := fg
+					if active {
+						iconColor = p.accent
+					}
+					ui.Icon(opt.icon).Style(style.Width(16), style.Height(16), iconGap, style.TextColor(iconColor), style.NoShrink(true))
 				}
 				ui.Text(opt.title).Style(style.FontSize(fontSize), style.SingleLine(true), extraText)
 			})
@@ -254,9 +287,9 @@ func settingSwitch(p palette, label string, active func() bool, change func()) {
 	mobile.Switch(on, label).FocusRingColor(p.accent)
 }
 
-func settingGroup(p palette, title string, content func()) {
-	ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Gap(7)).Children(func() {
-		ui.Text(title).Style(style.Padding(0, 4, 0, 4), style.FontSize(11), style.FontWeight(600), style.TextColor(p.quiet))
+func settingGroup(p palette, icon *ui.SVG, title string, content func()) ui.Element {
+	return ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Gap(7)).Children(func() {
+		sectionLabel(p, icon, title).Style(style.Padding(0, 4))
 		ui.Column().Style(style.Width(style.Fill), style.Radius(12), style.Overflow(style.Clip), style.Background(p.canvas), style.BorderWidth(1), style.BorderColor(p.rule)).Children(content)
 	})
 }
@@ -403,7 +436,6 @@ func (a *workspace) settingsContent(p palette, cardW float32, closeCard func(), 
 				a.shortcutSettings(p, compact)
 			}
 			a.storageSettings(p, compact)
-			a.webdavSettings(p, compact)
 			ui.Show(func() bool {
 				a.trackUI()
 				return a.bookID != ""
@@ -438,11 +470,13 @@ func (a *workspace) settingsContent(p palette, cardW float32, closeCard func(), 
 
 func (a *workspace) displaySettings(p palette, compact bool) {
 	touch := a.touchUI()
-	settingGroup(p, "外观与显示", func() {
+	settingGroup(p, icContrast, "外观与显示", func() {
 		settingRow(p, compact, "外观主题", "切换浅色、深色或跟随系统", func() {
 			ui.Dynamic(func() {
 				a.trackUI()
-				segmentsSized(p, touch, []segment[string]{{"浅色", "light"}, {"深色", "dark"}, {"跟随系统", ""}}, a.settings.Appearance, func(value string) {
+				segmentsSized(p, touch, []segment[string]{
+					{"浅色", "light", icSun}, {"深色", "dark", icMoon}, {"跟随系统", "", icDisplay},
+				}, a.settings.Appearance, func(value string) {
 					next := a.settings
 					next.Appearance = value
 					a.saveSettings(next)
@@ -496,7 +530,7 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 			}
 		})
 	}
-	settingGroup(p, "快捷键与手势", func() {
+	settingGroup(p, icShortcut, "快捷键与手势", func() {
 		var co *ui.CollapsibleParts
 		ui.Row().Style(style.MinHeight(57), style.Width(style.Fill), style.NoShrink(true), style.Padding(8, 16), style.Gap(10), style.Align(style.Center)).Children(func() {
 			co = ui.CollapsibleBase(expanded)
@@ -531,11 +565,11 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 			settingRow(p, compact, "横向移动画布 / 窗口", "按住修饰键配合鼠标滚轮上下滚动，左右平移画布或放大的 PDF", func() {
 				ui.Dynamic(func() {
 					a.trackUI()
-					segmentsSizedLabeled(p, touch, "横向移动：", []segment[string]{
-						{wheelModLabel(wheelModShift), wheelModShift},
-						{wheelModLabel(wheelModAlt), wheelModAlt},
-						{wheelModLabel(wheelModCtrl), wheelModCtrl},
-						{"关闭", wheelModOff},
+					segmentsWithLayout(p, touch, segmentLayout{labelPrefix: "横向移动："}, []segment[string]{
+						{wheelModLabel(wheelModShift), wheelModShift, nil},
+						{wheelModLabel(wheelModAlt), wheelModAlt, nil},
+						{wheelModLabel(wheelModCtrl), wheelModCtrl, nil},
+						{"关闭", wheelModOff, nil},
 					}, a.wheelPanMod(), func(value string) {
 						a.setWheelPanMod(value)
 					})
@@ -545,11 +579,11 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 			settingRow(p, compact, "缩放画布 / PDF", "按住修饰键配合鼠标滚轮上下滚动，以指针位置为中心缩放", func() {
 				ui.Dynamic(func() {
 					a.trackUI()
-					segmentsSizedLabeled(p, touch, "缩放：", []segment[string]{
-						{wheelModLabel(wheelModCtrl), wheelModCtrl},
-						{wheelModLabel(wheelModAlt), wheelModAlt},
-						{wheelModLabel(wheelModShift), wheelModShift},
-						{"关闭", wheelModOff},
+					segmentsWithLayout(p, touch, segmentLayout{labelPrefix: "缩放："}, []segment[string]{
+						{wheelModLabel(wheelModCtrl), wheelModCtrl, nil},
+						{wheelModLabel(wheelModAlt), wheelModAlt, nil},
+						{wheelModLabel(wheelModShift), wheelModShift, nil},
+						{"关闭", wheelModOff, nil},
 					}, a.wheelZoomMod(), func(value string) {
 						a.setWheelZoomMod(value)
 					})
@@ -561,14 +595,14 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 					a.trackUI()
 					cur := a.pdfPagePreset()
 					opts := []segment[string]{
-						{pdfPagePresetLabel(pdfPagePresetDefault), pdfPagePresetDefault},
-						{pdfPagePresetLabel(pdfPagePresetAltArrows), pdfPagePresetAltArrows},
-						{pdfPagePresetLabel(pdfPagePresetOff), pdfPagePresetOff},
+						{pdfPagePresetLabel(pdfPagePresetDefault), pdfPagePresetDefault, nil},
+						{pdfPagePresetLabel(pdfPagePresetAltArrows), pdfPagePresetAltArrows, nil},
+						{pdfPagePresetLabel(pdfPagePresetOff), pdfPagePresetOff, nil},
 					}
 					if cur == "" {
-						opts = append(opts, segment[string]{"自定义", ""})
+						opts = append(opts, segment[string]{"自定义", "", nil})
 					}
-					segmentsSizedLabeled(p, touch, "PDF 翻页：", opts, cur, func(value string) {
+					segmentsWithLayout(p, touch, segmentLayout{labelPrefix: "PDF 翻页："}, opts, cur, func(value string) {
 						if value != "" {
 							a.setPDFPagePreset(value)
 						}
@@ -596,7 +630,7 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 }
 
 func (a *workspace) stylusSettings(p palette, compact bool) {
-	settingGroup(p, "触控笔与平板", func() {
+	settingGroup(p, icEdit, "触控笔与平板", func() {
 		settingRow(p, compact, "触控笔提笔即写", "开启时笔尖落在画布或 PDF 直接书写；关闭时笔尖优先点击卡片与按钮", func() {
 			settingSwitch(p, "切换触控笔提笔即写", func() bool {
 				a.trackUI()
@@ -614,7 +648,7 @@ func (a *workspace) stylusSettings(p palette, compact bool) {
 }
 
 func (a *workspace) storageSettings(p palette, compact bool) {
-	settingGroup(p, "存储与数据", func() {
+	group := settingGroup(p, icStorage, "存储与数据", func() {
 		ui.Dynamic(func() {
 			a.trackUI()
 			count := 0
@@ -639,86 +673,19 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 			})
 		})
 	})
-}
-
-func (a *workspace) webdavSettings(p palette, compact bool) {
-	settingGroup(p, "云端同步（WebDAV）", func() {
-		settingRow(p, compact, "服务器地址", "例如 https://dav.jianguoyun.com/dav/", func() {
-			ui.TextInput(a.sigWebDAVURL).InputMethod(false).
-				Placeholder("https://dav.example.com/dav/").Key("webdav-url").
-				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
-				Label("WebDAV 服务器地址")
-		})
-		horizontalRule(p)
-		settingRow(p, compact, "账户名", "用于基础身份认证的用户名或邮箱", func() {
-			ui.TextInput(a.sigWebDAVUser).InputMethod(false).
-				Placeholder("用户名").Key("webdav-user").
-				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
-				Label("WebDAV 用户名")
-		})
-		horizontalRule(p)
-		settingRow(p, compact, "应用密码", "密码加密保存在系统凭据库，不会明文写入设置文件", func() {
-			ui.TextInput(a.sigWebDAVPass).Password(true).InputMethod(false).
-				Placeholder("应用授权密码").Key("webdav-password").
-				Style(style.Width(240), style.Height(settingButtonHeight(a.touchUI())), style.Padding(0, 10, 0, 10), style.Radius(8), style.FontSize(12), style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border), style.TextColor(p.ink)).
-				Label("WebDAV 密码")
-		})
-		horizontalRule(p)
-		ui.Dynamic(func() {
-			a.trackUI()
-			statusText := "将笔记本、手写批注与 PDF 同步至兼容 WebDAV 的网盘（如坚果云、Nextcloud）"
-			if a.webdavStatus != "" {
-				statusText = a.webdavStatus
-			} else if a.settings.WebDAVLastSyncUnix > 0 {
-				statusText = "上次同步：" + formatSyncTime(a.settings.WebDAVLastSyncUnix)
-			}
-			settingRowWithHint(p, compact, "连接与同步", func() {
-				statusEl := func() {
-					var extra style.Attr
-					if !compact {
-						extra = style.Of(extra, style.LineHeight(1.4))
-					}
-					if a.webdavBusy {
-						extra = style.Of(extra, style.Grow(1), style.MinWidth(0))
-					}
-					ui.Text(statusText).Style(style.FontSize(11.5), style.TextColor(p.quiet), extra).ContentTransition(ctText)
-				}
-				if a.webdavBusy {
-					ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
-						ui.Spinner().Style(style.Width(13), style.Height(13), style.TextColor(p.accent))
-						statusEl()
-					})
-				} else {
-					statusEl()
-				}
-				if a.webdavSessionNotice != "" {
-					ui.Text(a.webdavSessionNotice).Style(style.FontSize(11), style.TextColor(p.danger), style.LineHeight(1.35))
-				}
-			}, func() {
-				ui.Row().Style(style.Gap(8), style.NoShrink(true)).Children(func() {
-					a.settingButton(p, "测试连接", nil, false, a.webdavBusy || a.busy, func() {
-						a.testWebDAVConnection()
-						a.notify()
-					})
-					a.settingPrimaryButton(p, "立即同步", icUpdateRefresh, a.webdavBusy || a.busy, func() {
-						a.syncWebDAV()
-						a.notify()
-					})
-				})
-			})
-		})
+	ui.Watch(func() int {
+		a.trackUI()
+		return a.settingsStorageReq
+	}, func(req, _ int) {
+		if req > a.settingsStorageHandled && group.Valid() {
+			a.settingsStorageHandled = req
+			group.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start, NearestContainer: true})
+		}
 	})
 }
 
-func formatSyncTime(unixSec int64) string {
-	if unixSec <= 0 {
-		return "尚未同步"
-	}
-	return time.Unix(unixSec, 0).Format("2006-01-02 15:04")
-}
-
 func (a *workspace) bookSettings(p palette, compact bool) {
-	settingGroup(p, "笔记本管理", func() {
+	settingGroup(p, icBook, "笔记本管理", func() {
 		bookTitle := func() string {
 			a.trackUI()
 			if a.tree.book.Title != "" {
@@ -747,13 +714,13 @@ func (a *workspace) bookSettings(p palette, compact bool) {
 func (a *workspace) renameBook(title string) {
 	bookID := a.bookID
 	a.work(func() func() {
-		library, err := a.store.RenameBook(bookID, title)
+		book, err := a.store.RenameBook(bookID, title)
 		return func() {
 			if err != nil {
 				a.showError(err)
 				return
 			}
-			a.setLibrary(library, bookID)
+			a.replaceBook(book)
 			a.showMessage("已重命名笔记本", false)
 		}
 	})
@@ -827,7 +794,7 @@ func (a *workspace) aboutSettings(p palette, compact bool) {
 			case updateDownloading:
 				controlsRow(func() {
 					a.settingButton(p, "下载中…", icImport, false, true, nil)
-					a.settingButton(p, "取消", nil, false, false, a.cancelUpdateDownload)
+					a.settingButton(p, "取消", icClose, false, false, a.cancelUpdateDownload)
 				})
 			case updateAvailable:
 				controlsRow(func() {
@@ -895,7 +862,7 @@ func (a *workspace) aboutSettings(p palette, compact bool) {
 		})
 	}
 
-	settingGroup(p, "关于 Folio", func() {
+	settingGroup(p, icInfo, "关于 Folio", func() {
 		ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(12, 16), style.Gap(10)).Children(func() {
 			titleBlock := func(col ui.Element) {
 				col.Style(style.Gap(3)).Children(func() {
