@@ -481,7 +481,7 @@ func TestCleanupBatch1NoDuplicateWorkspaceControls(t *testing.T) {
 	// 2. Outline mode keeps a single note-count badge and hosts 全部收起/全部展开 in main toolbar.
 	app.settings.GraphLayout = notebook.LayoutOutline
 	app.mode = canvasMode
-	app.expanded["p1"] = true
+	app.setExpanded("p1", true)
 	app.notifyAll()
 	tester.Frame()
 
@@ -500,7 +500,7 @@ func TestCleanupBatch1NoDuplicateWorkspaceControls(t *testing.T) {
 
 	// 3. Mindmap cardActionBar omits duplicate 折叠/展开 (act-fold).
 	app.settings.GraphLayout = notebook.LayoutCards
-	app.expanded["p1"] = true
+	app.setExpanded("p1", true)
 	app.selected = "p1"
 	app.activeTrail = []string{"p1"}
 	app.cardMenuOpen = true
@@ -699,7 +699,7 @@ func TestNotePopoverContextMenus(t *testing.T) {
 		writeClipboardFn: func(s string) { copied = s },
 	}
 	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
-	app.expanded = map[string]bool{"p1": true, "c1": true}
+	app.replaceExpanded(map[string]bool{"p1": true, "c1": true})
 	app.setNote("s1")
 	pageImg := image.NewRGBA(image.Rect(0, 0, 400, 600))
 	bmp := ui.NewBitmap(pageImg)
@@ -805,7 +805,7 @@ func TestNotePopoverContextMenus(t *testing.T) {
 		t.Fatalf("expected sidebar search hit 子卡片量子 on left (X<250), ok=%v rect=%+v", ok, srRect)
 	}
 	// Collapse ancestor p1 before revealing from PDF mode; simulate compact (<1040) width before click.
-	app.expanded["p1"] = false
+	app.setExpanded("p1", false)
 	app.setNote("s1")
 	app.mode = pdfMode
 	app.notify()
@@ -837,7 +837,7 @@ func TestNotePopoverContextMenus(t *testing.T) {
 	}
 	dagApp := &workspace{}
 	dagApp.setLibrary(notebook.Library{Books: []notebook.Book{dagBook}}, dagBook.ID)
-	dagApp.expanded = map[string]bool{"b1": true, "b2": true}
+	dagApp.replaceExpanded(map[string]bool{"b1": true, "b2": true})
 	dagApp.scope = "b2"
 	dagApp.settings.SidebarCollapsed = true
 	dagApp.setNoteWithTrail("b2", []string{dagApp.tree.root, "b2"})
@@ -906,7 +906,7 @@ func TestSplitDoubleClickResetKeyboardAndListNav(t *testing.T) {
 	}
 	app := &workspace{store: store}
 	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
-	app.expanded = map[string]bool{"g1": true}
+	app.replaceExpanded(map[string]bool{"g1": true})
 	pageImg := image.NewRGBA(image.Rect(0, 0, 450, 600))
 	bmp := ui.NewBitmap(pageImg)
 	app.pdf.cache = map[pageRef]renderedPDFPage{

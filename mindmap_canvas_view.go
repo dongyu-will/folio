@@ -103,15 +103,11 @@ func (a *workspace) graph(p palette, width, height float32) {
 				a.panX = width/2 - (nd.x+nd.w/2)*a.scale
 				a.panY = height/2 - nd.y*a.scale
 				focused = true
-			} else {
-				for _, sec := range sections {
-					if sec.id == a.selected {
-						a.panX = width/2 - (sec.x+sec.w/2)*a.scale
-						a.panY = mapInset - sec.y*a.scale
-						focused = true
-						break
-					}
-				}
+			} else if si := a.layoutCache.pickedSection; si >= 0 && si < len(sections) && sections[si].id == a.selected {
+				sec := sections[si]
+				a.panX = width/2 - (sec.x+sec.w/2)*a.scale
+				a.panY = mapInset - sec.y*a.scale
+				focused = true
 			}
 			a.focusSelected = false
 			if focused {
@@ -173,40 +169,32 @@ func (a *workspace) graph(p palette, width, height float32) {
 		hasSelectedBox := false
 		if a.selected != "" {
 			if layoutMode == notebook.LayoutBoard && scale >= .35 {
-				for _, sec := range sections {
-					if sec.isLeafGroup || sec.id != a.selected {
-						continue
-					}
+				if si := a.layoutCache.pickedSection; si >= 0 && si < len(sections) {
+					sec := sections[si]
 					headerH := float32(boardHeaderH)
 					if sec.depth > 0 {
 						headerH = boardSubHeaderH
 					}
 					box := ui.Rect{X: x + sec.x*scale, Y: y + sec.y*scale, W: sec.w * scale, H: headerH * scale}
-					if !onScreen(box, width, height) {
-						continue
+					if onScreen(box, width, height) {
+						selectedBox = box
+						selectedNode = mapNode{
+							id: sec.id, x: sec.x, y: sec.y + headerH/2, w: sec.w, h: headerH,
+							depth: sec.depth + 1, hasKids: true, expanded: true,
+						}
+						hasSelectedBox = true
 					}
-					selectedBox = box
-					selectedNode = mapNode{
-						id: sec.id, x: sec.x, y: sec.y + headerH/2, w: sec.w, h: headerH,
-						depth: sec.depth + 1, hasKids: true, expanded: true,
-					}
-					hasSelectedBox = true
-					break
 				}
 			}
-			trailSig := a.layoutCache.trailSig
-			for i, node := range nodes {
-				if node.id != a.selected {
-					continue
-				}
-				box := ui.Rect{X: x + node.x*scale, Y: y + (node.y-node.h/2)*scale, W: node.w * scale, H: node.h * scale}
-				if !onScreen(box, width, height) {
-					continue
-				}
-				if i < len(a.layoutCache.nodeTrailKey) && a.layoutCache.nodeTrailKey[i] == trailSig && (!node.isFrameHead || !hasSelectedBox) {
-					selectedBox = box
-					selectedNode = node
-					hasSelectedBox = true
+			if ni := a.layoutCache.pickedNode; ni >= 0 && ni < len(nodes) {
+				node := nodes[ni]
+				if !node.isFrameHead || !hasSelectedBox {
+					box := ui.Rect{X: x + node.x*scale, Y: y + (node.y-node.h/2)*scale, W: node.w * scale, H: node.h * scale}
+					if onScreen(box, width, height) {
+						selectedBox = box
+						selectedNode = node
+						hasSelectedBox = true
+					}
 				}
 			}
 		}
@@ -273,7 +261,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 			if len(st.sections) > 0 {
 				a.drawBoardSections(paint, rect, p, st.sections, a.selected, st.layoutGen, st.x, st.y, st.scale)
 			}
-			drawMapEdges(paint, rect, p, st.nodes, st.sections, st.x, st.y, st.scale)
+			a.drawMapEdges(paint, rect, p, st.nodes, st.sections, st.x, st.y, st.scale)
 			if st.scale < lodOverviewScale && len(st.nodes) > lodNodeThreshold {
 				a.drawOverviewNodes(paint, rect, p, st.nodes, a.selected, st.x, st.y, st.scale)
 			}
@@ -436,7 +424,8 @@ func (a *workspace) graph(p palette, width, height float32) {
 				mountedSecOn = secOn
 
 				nextNodes := make([]mountedItem, 0, 64)
-				for i, nd := range st.nodes {
+				for _, i := range a.layoutCache.spatial.queryNodes(mountedWorld, st.nodes) {
+					nd := st.nodes[i]
 					nb := ui.Rect{X: nd.x, Y: nd.y - nd.h/2, W: nd.w, H: nd.h}
 					if rectOverlaps(mountedWorld, nb) {
 						nextNodes = append(nextNodes, mountedItem{
@@ -450,7 +439,8 @@ func (a *workspace) graph(p palette, width, height float32) {
 
 				if secOn {
 					nextSecs := make([]mountedItem, 0, 16)
-					for i, sec := range st.sections {
+					for _, i := range a.layoutCache.spatial.querySections(mountedWorld, st.sections) {
+						sec := st.sections[i]
 						if sec.isLeafGroup {
 							continue
 						}
@@ -690,8 +680,8 @@ func (a *workspace) graph(p palette, width, height float32) {
 				})
 			}
 		})
-		a.minimap(p, width, height, func() ([]mapNode, []boardSection, ui.Rect, uint64, string, float32, float32, float32) {
-			return st.nodes, st.sections, st.world, st.layoutGen, st.trailSig, st.x, st.y, st.scale
+		a.minimap(p, width, height, func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32) {
+			return st.nodes, st.sections, st.world, st.layoutGen, st.x, st.y, st.scale
 		})
 	})
 }
@@ -702,7 +692,10 @@ func (a *workspace) drawBoardSections(paint *ui.Painter, rect ui.Rect, p palette
 		a.secTitleCache = nil
 		a.secTitleCacheGen = layoutGen
 	}
-	for _, sec := range sections {
+	sc := max(scale, .01)
+	vis := ui.Rect{X: -ox / sc, Y: -oy / sc, W: rect.W / sc, H: rect.H / sc}
+	for _, idx := range a.layoutCache.spatial.querySections(vis, sections) {
+		sec := sections[idx]
 		box := ui.Rect{
 			X: rect.X + ox + sec.x*scale,
 			Y: rect.Y + oy + sec.y*scale,
@@ -951,31 +944,68 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 		*g = canvasPointer{}
 		if click {
 			if !a.drawing.canvasToolActive() {
-				for i := len(nodes) - 1; i >= 0; i-- {
-					n := nodes[i]
-					if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(ui.Point{X: point.X, Y: point.Y}) {
-						var path []string
-						if i < len(a.layoutCache.nodeTrails) {
-							path = a.layoutCache.nodeTrails[i]
-						} else {
-							path = mapNodeTrail(nodes, i)
+				pt := ui.Point{X: point.X, Y: point.Y}
+				useSpatial := a.layoutCache.spatial.valid &&
+					len(nodes) == len(a.layoutCache.nodes) &&
+					len(sections) == len(a.layoutCache.sections)
+				if useSpatial {
+					nodeIDs := a.layoutCache.spatial.queryNodes(ui.Rect{X: point.X, Y: point.Y}, nodes)
+					for k := len(nodeIDs) - 1; k >= 0; k-- {
+						i := nodeIDs[k]
+						n := nodes[i]
+						if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(pt) {
+							var path []string
+							if i < len(a.layoutCache.nodeTrails) {
+								path = a.layoutCache.nodeTrails[i]
+							} else {
+								path = mapNodeTrail(nodes, i)
+							}
+							a.selectGraphNode(n.id, path)
+							return
 						}
-						a.selectGraphNode(n.id, path)
-						return
 					}
-				}
-				for i := len(sections) - 1; i >= 0; i-- {
-					sec := sections[i]
-					if sec.isLeafGroup || sec.id == "" {
-						continue
+					secIDs := a.layoutCache.spatial.querySections(ui.Rect{X: point.X, Y: point.Y}, sections)
+					for k := len(secIDs) - 1; k >= 0; k-- {
+						sec := sections[secIDs[k]]
+						if sec.isLeafGroup || sec.id == "" {
+							continue
+						}
+						headerH := float32(boardHeaderH)
+						if sec.depth > 0 {
+							headerH = boardSubHeaderH
+						}
+						if (ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: headerH}).Contains(pt) {
+							a.selectGraphNode(sec.id, a.tree.trail(sec.id))
+							return
+						}
 					}
-					headerH := float32(boardHeaderH)
-					if sec.depth > 0 {
-						headerH = boardSubHeaderH
+				} else {
+					for i := len(nodes) - 1; i >= 0; i-- {
+						n := nodes[i]
+						if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(pt) {
+							var path []string
+							if i < len(a.layoutCache.nodeTrails) {
+								path = a.layoutCache.nodeTrails[i]
+							} else {
+								path = mapNodeTrail(nodes, i)
+							}
+							a.selectGraphNode(n.id, path)
+							return
+						}
 					}
-					if (ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: headerH}).Contains(ui.Point{X: point.X, Y: point.Y}) {
-						a.selectGraphNode(sec.id, a.tree.trail(sec.id))
-						return
+					for i := len(sections) - 1; i >= 0; i-- {
+						sec := sections[i]
+						if sec.isLeafGroup || sec.id == "" {
+							continue
+						}
+						headerH := float32(boardHeaderH)
+						if sec.depth > 0 {
+							headerH = boardSubHeaderH
+						}
+						if (ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: headerH}).Contains(pt) {
+							a.selectGraphNode(sec.id, a.tree.trail(sec.id))
+							return
+						}
 					}
 				}
 			}
@@ -1049,93 +1079,154 @@ func drawGrid(paint *ui.Painter, rect ui.Rect, p palette, panX, panY, scale floa
 	}
 }
 
-func strokeBezierEdge(paint *ui.Painter, p palette, rect ui.Rect, x1, y1, x2, y2 float32, active bool, baseW, activeW float32) {
+const (
+	bezierStepsMed  = 12
+	bezierStepsTall = 16
+)
+
+var (
+	bezierMedX, bezierMedY   [bezierStepsMed + 1]float32
+	bezierTallX, bezierTallY [bezierStepsTall + 1]float32
+)
+
+func init() {
+	for i := 0; i <= bezierStepsMed; i++ {
+		t := float32(i) / bezierStepsMed
+		bezierMedX[i] = t*t*t - 1.5*t*t + 1.5*t
+		bezierMedY[i] = 3*t*t - 2*t*t*t
+	}
+	for i := 0; i <= bezierStepsTall; i++ {
+		t := float32(i) / bezierStepsTall
+		bezierTallX[i] = t*t*t - 1.5*t*t + 1.5*t
+		bezierTallY[i] = 3*t*t - 2*t*t*t
+	}
+}
+
+func strokeMapEdge(paint *ui.Painter, rect ui.Rect, x1, y1, x2, y2 float32, straight bool, width float32, col style.Color) {
 	if !onScreen(ui.Rect{X: min(x1, x2), Y: min(y1, y2), W: max(2, abs(x2-x1)), H: max(2, abs(y1-y2))}, rect.W, rect.H) {
 		return
 	}
-	mid := (x1 + x2) / 2
-	path := (&ui.Path{}).MoveTo(rect.X+x1, rect.Y+y1).
-		CubeTo(rect.X+mid, rect.Y+y1, rect.X+mid, rect.Y+y2, rect.X+x2, rect.Y+y2)
-	color, weight := p.edge, baseW
-	if active {
-		color, weight = p.accent, activeW
+	dx, dy := x2-x1, y2-y1
+	if abs(dx) < 0.01 && abs(dy) < 0.01 {
+		return
 	}
-	paint.StrokePath(path, weight, color)
+	sx, sy := rect.X+x1, rect.Y+y1
+	if straight || abs(dy) < 0.5 {
+		pts := [2][2]float32{{sx, sy}, {rect.X + x2, rect.Y + y2}}
+		paint.StrokePolyline(pts[:], width, col)
+		return
+	}
+	var pts [bezierStepsTall + 1][2]float32
+	if abs(dy) <= 300 {
+		for i := 0; i <= bezierStepsMed; i++ {
+			pts[i] = [2]float32{sx + dx*bezierMedX[i], sy + dy*bezierMedY[i]}
+		}
+		paint.StrokePolyline(pts[:bezierStepsMed+1], width, col)
+		return
+	}
+	for i := 0; i <= bezierStepsTall; i++ {
+		pts[i] = [2]float32{sx + dx*bezierTallX[i], sy + dy*bezierTallY[i]}
+	}
+	paint.StrokePolyline(pts[:bezierStepsTall+1], width, col)
 }
 
-func drawMapEdges(paint *ui.Painter, rect ui.Rect, p palette, nodes []mapNode, sections []boardSection, ox, oy, scale float32) {
+func (a *workspace) drawMapEdges(paint *ui.Painter, rect ui.Rect, p palette, nodes []mapNode, sections []boardSection, ox, oy, scale float32) {
 	baseW := max(.85, 1.4*scale)
 	activeW := max(1.3, 2.2*scale)
 	sc := max(scale, .01)
-	visLeft := -ox/sc - 16
-	visTop := -oy/sc - 16
-	visRight := (rect.W-ox)/sc + 16
-	visBottom := (rect.H-oy)/sc + 16
-	edgeVisible := func(x1, y1, x2, y2 float32) bool {
-		return max(x1, x2) >= visLeft && min(x1, x2) <= visRight &&
-			max(y1, y2) >= visTop && min(y1, y2) <= visBottom
+	visRect := ui.Rect{
+		X: -ox/sc - 16,
+		Y: -oy/sc - 16,
+		W: rect.W/sc + 32,
+		H: rect.H/sc + 32,
+	}
+	straight := scale < lodOverviewScale
+	sp := &a.layoutCache.spatial
+	if !sp.valid || len(nodes) != len(a.layoutCache.nodes) || len(sections) != len(a.layoutCache.sections) {
+		var activeNodes []int
+		for i, node := range nodes {
+			if node.parent < 0 || node.inGroup {
+				continue
+			}
+			parent := nodes[node.parent]
+			px, py := parent.x+parent.w, parent.y
+			if !spatialOverlaps(min(px, node.x), min(py, node.y), max(px, node.x), max(py, node.y), visRect) {
+				continue
+			}
+			if node.active {
+				activeNodes = append(activeNodes, i)
+				continue
+			}
+			strokeMapEdge(paint, rect, ox+px*scale, oy+py*scale, ox+node.x*scale, oy+node.y*scale, straight, baseW, p.edge)
+		}
+		var activeSecs []int
+		for i, sec := range sections {
+			if !sec.isLeafGroup || sec.parentNode < 0 || sec.parentNode >= len(nodes) {
+				continue
+			}
+			parent := nodes[sec.parentNode]
+			px, py := parent.x+parent.w, parent.y
+			sx, sy := sec.x, sec.y+sec.h/2
+			if !spatialOverlaps(min(px, sx), min(py, sy), max(px, sx), max(py, sy), visRect) {
+				continue
+			}
+			if sec.active {
+				activeSecs = append(activeSecs, i)
+				continue
+			}
+			strokeMapEdge(paint, rect, ox+px*scale, oy+py*scale, ox+sx*scale, oy+sy*scale, straight, baseW, p.edge)
+		}
+		for _, i := range activeNodes {
+			node := nodes[i]
+			parent := nodes[node.parent]
+			strokeMapEdge(paint, rect, ox+(parent.x+parent.w)*scale, oy+parent.y*scale, ox+node.x*scale, oy+node.y*scale, straight, activeW, p.accent)
+		}
+		for _, i := range activeSecs {
+			sec := sections[i]
+			parent := nodes[sec.parentNode]
+			strokeMapEdge(paint, rect, ox+(parent.x+parent.w)*scale, oy+parent.y*scale, ox+sec.x*scale, oy+(sec.y+sec.h/2)*scale, straight, activeW, p.accent)
+		}
+		return
 	}
 
-	var activeNodes []int
-	for i, node := range nodes {
-		if node.parent < 0 || node.inGroup {
+	edgeIDs := sp.queryEdges(visRect)
+	activeEdges := sp.activeEdgeScratch[:0]
+	for _, ei := range edgeIDs {
+		e := sp.edges[ei]
+		active := false
+		if e.nodeIdx >= 0 {
+			active = nodes[e.nodeIdx].active
+		} else if e.secIdx >= 0 {
+			active = sections[e.secIdx].active
+		}
+		if active {
+			activeEdges = append(activeEdges, ei)
 			continue
 		}
-		parent := nodes[node.parent]
-		px, py := parent.x+parent.w, parent.y
-		if !edgeVisible(px, py, node.x, node.y) {
-			continue
-		}
-		if node.active {
-			activeNodes = append(activeNodes, i)
-			continue
-		}
-		strokeBezierEdge(paint, p, rect, ox+px*scale, oy+py*scale, ox+node.x*scale, oy+node.y*scale, false, baseW, activeW)
+		strokeMapEdge(paint, rect, ox+e.x1*scale, oy+e.y1*scale, ox+e.x2*scale, oy+e.y2*scale, straight, baseW, p.edge)
 	}
-	var activeSecs []int
-	for i, sec := range sections {
-		if !sec.isLeafGroup || sec.parentNode < 0 || sec.parentNode >= len(nodes) {
-			continue
-		}
-		parent := nodes[sec.parentNode]
-		px, py := parent.x+parent.w, parent.y
-		sx, sy := sec.x, sec.y+sec.h/2
-		if !edgeVisible(px, py, sx, sy) {
-			continue
-		}
-		if sec.active {
-			activeSecs = append(activeSecs, i)
-			continue
-		}
-		strokeBezierEdge(paint, p, rect, ox+px*scale, oy+py*scale, ox+sx*scale, oy+sy*scale, false, baseW, activeW)
+	for _, ei := range activeEdges {
+		e := sp.edges[ei]
+		strokeMapEdge(paint, rect, ox+e.x1*scale, oy+e.y1*scale, ox+e.x2*scale, oy+e.y2*scale, straight, activeW, p.accent)
 	}
-	for _, i := range activeNodes {
-		node := nodes[i]
-		parent := nodes[node.parent]
-		strokeBezierEdge(paint, p, rect, ox+(parent.x+parent.w)*scale, oy+parent.y*scale, ox+node.x*scale, oy+node.y*scale, true, baseW, activeW)
-	}
-	for _, i := range activeSecs {
-		sec := sections[i]
-		parent := nodes[sec.parentNode]
-		strokeBezierEdge(paint, p, rect, ox+(parent.x+parent.w)*scale, oy+parent.y*scale, ox+sec.x*scale, oy+(sec.y+sec.h/2)*scale, true, baseW, activeW)
-	}
+	sp.activeEdgeScratch = activeEdges
 }
 
 // drawOverviewNodes renders ultra-fast level-of-detail cards directly on the canvas
 // when large mindmaps are zoomed out into overview panorama mode.
 func (a *workspace) drawOverviewNodes(paint *ui.Painter, rect ui.Rect, p palette, nodes []mapNode, selectedID string, ox, oy, scale float32) {
 	sc := max(scale, .01)
-	visLeft := -ox/sc - 40
-	visTop := -oy/sc - 40
-	visRight := (rect.W-ox)/sc + 40
-	visBottom := (rect.H-oy)/sc + 40
+	visRect := ui.Rect{
+		X: -ox/sc - 40,
+		Y: -oy/sc - 40,
+		W: rect.W/sc + 80,
+		H: rect.H/sc + 80,
+	}
 	trailSig := a.layoutCache.trailSig
 
-	for i, node := range nodes {
+	for _, i := range a.layoutCache.spatial.queryNodes(visRect, nodes) {
+		node := nodes[i]
 		nt := node.y - node.h/2
-		if node.x+node.w < visLeft || node.x > visRight || nt+node.h < visTop || nt > visBottom {
-			continue
-		}
 		box := ui.Rect{
 			X: rect.X + ox + node.x*scale,
 			Y: rect.Y + oy + nt*scale,
@@ -1306,25 +1397,30 @@ func fillRGBARect(dst *image.RGBA, x0, y0, x1, y1 int, col style.Color) {
 	}
 }
 
-func (a *workspace) minimap(p palette, width, height float32, getState func() ([]mapNode, []boardSection, ui.Rect, uint64, string, float32, float32, float32)) {
+func (a *workspace) minimap(p palette, width, height float32, getState func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32)) {
 	miniW, miniH, inset := float32(126), float32(82), float32(9)
 	if width < 700 {
 		miniW, miniH, inset = 104, 66, 7
 	}
-	computeGeom := func() (nodes []mapNode, sections []boardSection, extent, cam ui.Rect, layoutGen uint64, trailSig string, camX, camY, camScale, k, x0, y0 float32) {
-		nodes, sections, extent, layoutGen, trailSig, camX, camY, camScale = getState()
+	computeGeom := func() (nodes []mapNode, sections []boardSection, worldExtent, extent, cam ui.Rect, layoutGen uint64, camX, camY, camScale, k, x0, y0 float32) {
+		var world ui.Rect
+		nodes, sections, world, layoutGen, camX, camY, camScale = getState()
 		if camScale <= 0 {
 			camScale = 1
 		}
 		cam = ui.Rect{X: -camX / camScale, Y: -camY / camScale, W: width / camScale, H: height / camScale}
-		extent = unionRect(extent, cam)
-		extent = a.withInkBounds(extent)
+		worldExtent = a.withInkBounds(world)
+		if worldExtent.W <= 0 && worldExtent.H <= 0 {
+			extent = cam
+		} else {
+			extent = unionRect(worldExtent, cam)
+		}
 		k = min((miniW-2*inset)/max(1, extent.W), (miniH-2*inset)/max(1, extent.H))
 		x0, y0 = (miniW-extent.W*k)/2, (miniH-extent.H*k)/2
 		return
 	}
 	center := func(x, y float32) {
-		_, _, extent, _, _, _, _, _, _, k, x0, y0 := computeGeom()
+		_, _, _, extent, _, _, _, _, _, k, x0, y0 := computeGeom()
 		if k <= 0 {
 			return
 		}
@@ -1335,15 +1431,14 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 	}
 
 	type miniCacheKey struct {
-		layoutGen uint64
-		dark      bool
-		trailSig  string
-		inkRev    uint64
-		inkCount  int
-		extent    ui.Rect
-		miniW     float32
-		miniH     float32
-		dpi       float32
+		layoutGen   uint64
+		dark        bool
+		inkRev      uint64
+		inkCount    int
+		worldExtent ui.Rect
+		miniW       float32
+		miniH       float32
+		dpi         float32
 	}
 	var cachedKey miniCacheKey
 	var cachedBmp *ui.Bitmap
@@ -1355,7 +1450,7 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 		if (width < 520 && a.drawing.dockOpen) || (width < 380 && a.mode == splitMode) {
 			return false
 		}
-		_, _, world, _, _, _, _, camScale := getState()
+		_, _, world, _, _, _, camScale := getState()
 		if camScale <= 0 {
 			camScale = 1
 		}
@@ -1408,64 +1503,83 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 		})
 
 		button.Draw(func(paint *ui.Painter, rect ui.Rect) {
-			nodes, sections, extent, cam, layoutGen, trailSig, _, _, _, k, x0, y0 := computeGeom()
+			nodes, sections, worldExtent, extent, cam, layoutGen, _, _, _, k, x0, y0 := computeGeom()
 			ink := &a.drawing.canvas.bounds
 			dpi := max(float32(1), paint.Scale())
 			key := miniCacheKey{
-				layoutGen: layoutGen,
-				dark:      p.dark,
-				trailSig:  trailSig,
-				inkRev:    ink.revision,
-				inkCount:  len(ink.boxes),
-				extent:    extent,
-				miniW:     miniW,
-				miniH:     miniH,
-				dpi:       dpi,
+				layoutGen:   layoutGen,
+				dark:        p.dark,
+				inkRev:      ink.revision,
+				inkCount:    len(ink.boxes),
+				worldExtent: worldExtent,
+				miniW:       miniW,
+				miniH:       miniH,
+				dpi:         dpi,
 			}
 			if cachedBmp == nil || cachedKey != key {
 				cachedKey = key
-				pw := max(1, int(math.Round(float64(miniW*dpi))))
-				ph := max(1, int(math.Round(float64(miniH*dpi))))
-				rgba := image.NewRGBA(image.Rect(0, 0, pw, ph))
-				drawBitmapRect := func(r ui.Rect, col style.Color) {
-					rx := x0 + (r.X-extent.X)*k
-					ry := y0 + (r.Y-extent.Y)*k
-					rw := max(1, r.W*k)
-					rh := max(1, r.H*k)
-					px0 := int(math.Floor(float64(rx * dpi)))
-					py0 := int(math.Floor(float64(ry * dpi)))
-					px1 := max(px0+1, int(math.Ceil(float64((rx+rw)*dpi))))
-					py1 := max(py0+1, int(math.Ceil(float64((ry+rh)*dpi))))
-					fillRGBARect(rgba, px0, py0, px1, py1, col)
-				}
-				for _, sec := range sections {
-					col := p.rule.Alpha(.45)
-					if !sec.isLeafGroup {
-						ct := cardThemeFor(p, sec.note)
-						if ct.tinted {
-							col = ct.headerBg.Alpha(.8)
+				if worldExtent.W <= 0 || worldExtent.H <= 0 {
+					cachedBmp = nil
+				} else {
+					baseK := min((miniW-2*inset)/max(1, worldExtent.W), (miniH-2*inset)/max(1, worldExtent.H))
+					bmpW := max(1, int(math.Ceil(float64(worldExtent.W*baseK*dpi))))
+					bmpH := max(1, int(math.Ceil(float64(worldExtent.H*baseK*dpi))))
+					scaleX := float32(bmpW) / max(1, worldExtent.W)
+					scaleY := float32(bmpH) / max(1, worldExtent.H)
+					rgba := image.NewRGBA(image.Rect(0, 0, bmpW, bmpH))
+					drawBitmapRect := func(r ui.Rect, col style.Color) {
+						px0 := int(math.Floor(float64((r.X - worldExtent.X) * scaleX)))
+						py0 := int(math.Floor(float64((r.Y - worldExtent.Y) * scaleY)))
+						px1 := max(px0+1, int(math.Ceil(float64((r.X+r.W-worldExtent.X)*scaleX))))
+						py1 := max(py0+1, int(math.Ceil(float64((r.Y+r.H-worldExtent.Y)*scaleY))))
+						fillRGBARect(rgba, px0, py0, px1, py1, col)
+					}
+					for _, sec := range sections {
+						col := p.rule.Alpha(.45)
+						if !sec.isLeafGroup {
+							ct := cardThemeFor(p, sec.note)
+							if ct.tinted {
+								col = ct.headerBg.Alpha(.8)
+							}
 						}
+						drawBitmapRect(ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: sec.h}, col)
 					}
-					drawBitmapRect(ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: sec.h}, col)
-				}
-				for _, n := range nodes {
-					ct := cardThemeFor(p, a.tree.notes[n.id])
-					col := p.quiet.Alpha(.55)
-					if ct.tinted {
-						col = ct.accent.Alpha(.55)
+					for _, n := range nodes {
+						ct := cardThemeFor(p, a.tree.notes[n.id])
+						col := p.quiet.Alpha(.55)
+						if ct.tinted {
+							col = ct.accent.Alpha(.55)
+						}
+						drawBitmapRect(ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}, col)
 					}
-					if n.active {
-						col = p.accent.Alpha(.82)
+					for _, bounds := range ink.boxes {
+						drawBitmapRect(bounds, p.quiet.Alpha(.4))
 					}
-					drawBitmapRect(ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}, col)
+					cachedBmp = ui.NewBitmap(rgba)
+					a.minimapBuilds++
 				}
-				for _, bounds := range ink.boxes {
-					drawBitmapRect(bounds, p.quiet.Alpha(.4))
-				}
-				cachedBmp = ui.NewBitmap(rgba)
 			}
-			if cachedBmp != nil {
-				paint.ImageRegion(cachedBmp, ui.Rect{}, rect, ui.ImageOptions{})
+			if cachedBmp != nil && worldExtent.W > 0 && worldExtent.H > 0 {
+				worldDst := ui.Rect{
+					X: rect.X + x0 + (worldExtent.X-extent.X)*k,
+					Y: rect.Y + y0 + (worldExtent.Y-extent.Y)*k,
+					W: max(1, worldExtent.W*k),
+					H: max(1, worldExtent.H*k),
+				}
+				paint.ImageRegion(cachedBmp, ui.Rect{}, worldDst, ui.ImageOptions{})
+			}
+			accent := p.accent.Alpha(.82)
+			for _, idx := range a.layoutCache.activeNodes {
+				if idx < 0 || idx >= len(nodes) {
+					continue
+				}
+				n := nodes[idx]
+				paint.Fill(ui.Rect{
+					X: rect.X + x0 + (n.x-extent.X)*k,
+					Y: rect.Y + y0 + (n.y-n.h/2-extent.Y)*k,
+					W: max(1, n.w*k),
+					H: max(1, n.h*k),
+				}, accent, 0)
 			}
 			r := ui.Rect{
 				X: rect.X + x0 + (cam.X-extent.X)*k,

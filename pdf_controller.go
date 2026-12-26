@@ -1110,10 +1110,7 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 		a.setLibrary(lib, bookID)
 		a.invalidateSearch()
 		if parentID != "" {
-			if a.expanded == nil {
-				a.expanded = map[string]bool{}
-			}
-			a.expanded[parentID] = true
+			a.setExpanded(parentID, true)
 		}
 		a.setNoteAt(newID, nil, false)
 		a.focusSelected = true

@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -1073,6 +1074,10 @@ func TestTouchZoomHitTargetsAndMinimapInvalidation(t *testing.T) {
 	dagApp.selectGraphNode("shared", []string{"root", "b1", "shared"})
 	dagTester.Frame()
 	pxTrail1 := cropRGBA(dagTester.Image(), miniRect)
+	buildsAfterInit := dagApp.minimapBuilds
+	if buildsAfterInit == 0 {
+		t.Fatal("expected initial minimap bitmap build")
+	}
 
 	dagApp.selectGraphNode("shared", []string{"root", "b2", "shared"})
 	dagTester.Frame()
@@ -1080,6 +1085,29 @@ func TestTouchZoomHitTargetsAndMinimapInvalidation(t *testing.T) {
 	if bytes.Equal(pxTrail1, pxTrail2) {
 		t.Fatal("expected minimap rendered pixels to update when switching shared-DAG trail with same selected ID")
 	}
+	if dagApp.minimapBuilds != buildsAfterInit {
+		t.Fatalf("expected trail switch not to rebuild static minimap bitmap: before=%d after=%d", buildsAfterInit, dagApp.minimapBuilds)
+	}
+
+	// Panning (even outside worldExtent) and zooming must reuse the cached static minimap bitmap.
+	prevPanX, prevPanY := dagApp.panX, dagApp.panY
+	dagApp.panX = 950
+	dagApp.panY = -750
+	dagApp.cancelCameraAnim()
+	dagApp.notifyCanvas()
+	dagTester.Frame()
+	dagApp.zoomAt(3.1, 640, 400)
+	dagApp.cancelCameraAnim()
+	dagApp.notifyCanvas()
+	dagTester.Frame()
+	if dagApp.minimapBuilds != buildsAfterInit {
+		t.Fatalf("expected pan/zoom not to rebuild static minimap bitmap: before=%d after=%d", buildsAfterInit, dagApp.minimapBuilds)
+	}
+	dagApp.panX, dagApp.panY = prevPanX, prevPanY
+	dagApp.zoomAt(2.6, 640, 400)
+	dagApp.cancelCameraAnim()
+	dagApp.notifyCanvas()
+	dagTester.Frame()
 
 	// In-flight pen drawing must not invalidate committed strokeBoundsCache revision;
 	// releasing commits the stroke and updates the minimap bitmap.
@@ -1107,6 +1135,10 @@ func TestTouchZoomHitTargetsAndMinimapInvalidation(t *testing.T) {
 	if inkRev1 <= inkRev0 {
 		t.Fatalf("expected committed stroke to advance strokeBoundsCache revision: before=%d after=%d", inkRev0, inkRev1)
 	}
+	if dagApp.minimapBuilds <= buildsAfterInit {
+		t.Fatalf("expected committed stroke to rebuild minimap bitmap: before=%d after=%d", buildsAfterInit, dagApp.minimapBuilds)
+	}
+	buildsAfterInk1 := dagApp.minimapBuilds
 	pxInk1 := cropRGBA(dagTester.Image(), miniRect)
 	if bytes.Equal(pxTrail2, pxInk1) {
 		t.Fatal("expected minimap rendered pixels to update after committing a canvas stroke")
@@ -1122,9 +1154,27 @@ func TestTouchZoomHitTargetsAndMinimapInvalidation(t *testing.T) {
 	if inkRev2 <= inkRev1 {
 		t.Fatalf("expected same-count stroke replacement to advance strokeBoundsCache revision: rev1=%d rev2=%d", inkRev1, inkRev2)
 	}
+	if dagApp.minimapBuilds <= buildsAfterInk1 {
+		t.Fatalf("expected same-count stroke bounds change to rebuild minimap bitmap: before=%d after=%d", buildsAfterInk1, dagApp.minimapBuilds)
+	}
+	buildsAfterInk2 := dagApp.minimapBuilds
 	pxInk2 := cropRGBA(dagTester.Image(), miniRect)
 	if bytes.Equal(pxInk1, pxInk2) {
 		t.Fatal("expected minimap rendered pixels to update when same-count stroke bounds change")
+	}
+
+	// Toggling branch layout and dark theme must rebuild the static minimap bitmap.
+	dagApp.toggleBranch("b1")
+	dagTester.Frame()
+	if dagApp.minimapBuilds <= buildsAfterInk2 {
+		t.Fatalf("expected branch toggle to rebuild minimap bitmap: before=%d after=%d", buildsAfterInk2, dagApp.minimapBuilds)
+	}
+	buildsAfterToggle := dagApp.minimapBuilds
+	dagApp.settings.Appearance = "dark"
+	dagApp.notifyAll()
+	dagTester.Frame()
+	if dagApp.minimapBuilds <= buildsAfterToggle {
+		t.Fatalf("expected dark theme switch to rebuild minimap bitmap: before=%d after=%d", buildsAfterToggle, dagApp.minimapBuilds)
 	}
 
 	if u := dagTester.Untracked(); len(u) > 0 {
@@ -1253,5 +1303,244 @@ func TestBranchStateCacheAndSinglePass(t *testing.T) {
 	tester.Frame()
 	if pdfApp.branchCache.valid {
 		t.Fatal("expected pdfMode not to compute/populate branchCache")
+	}
+}
+
+func TestExpandedRevInvalidationAcrossCaches(t *testing.T) {
+	book := notebook.Book{
+		ID:    "exprev-book",
+		Title: "展开版本缓存测试",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "根", Children: []string{"b1", "b2"}},
+			{ID: "b1", Title: "分支一", Children: []string{"c1"}},
+			{ID: "c1", Title: "子项一", Body: "正文"},
+			{ID: "b2", Title: "分支二"},
+		},
+	}
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.setNote("b2")
+	app.setAllExpanded(true)
+
+	// No-op setExpanded must not bump expandedRev.
+	rev0 := app.expandedRev
+	app.setExpanded("b1", true)
+	if app.expandedRev != rev0 {
+		t.Fatalf("no-op setExpanded bumped expandedRev: before=%d after=%d", rev0, app.expandedRev)
+	}
+
+	nodes0, _, _ := app.mapLayout()
+	gen0 := app.layoutCache.gen
+	rows0 := app.outlineRowItems(50)
+	if len(nodes0) != 4 || len(rows0) != 3 {
+		t.Fatalf("unexpected initial counts: nodes=%d rows=%d", len(nodes0), len(rows0))
+	}
+
+	// toggleBranch invalidates mapLayout, outlineRowItems, and branchState.
+	app.toggleBranch("b1")
+	if app.expandedRev <= rev0 {
+		t.Fatal("toggleBranch did not bump expandedRev")
+	}
+	nodes1, _, _ := app.mapLayout()
+	if app.layoutCache.gen <= gen0 || len(nodes1) != 3 {
+		t.Fatalf("expected toggleBranch to rebuild layout without c1: gen=%d->%d nodes=%d", gen0, app.layoutCache.gen, len(nodes1))
+	}
+	rows1 := app.outlineRowItems(50)
+	if len(rows1) != 2 {
+		t.Fatalf("expected outlineRowItems to hide c1 after collapse, got %d", len(rows1))
+	}
+	if _, col := app.branchState(); !col {
+		t.Fatal("expected branchState collapsed=true after toggleBranch")
+	}
+
+	// revealNoteInWorkspace expands ancestor b1 and invalidates caches.
+	app.setNote("b2")
+	app.revealNoteInWorkspace("c1")
+	rows2 := app.outlineRowItems(50)
+	if len(rows2) != 3 {
+		t.Fatalf("expected revealNoteInWorkspace to re-expand b1 in outline, got %d", len(rows2))
+	}
+	if _, col := app.branchState(); col {
+		t.Fatal("expected branchState collapsed=false after revealNoteInWorkspace")
+	}
+
+	// setAllExpanded(false) -> setAllExpanded(true).
+	app.setAllExpanded(false)
+	if len(app.outlineRowItems(50)) != 2 {
+		t.Fatalf("expected setAllExpanded(false) to collapse b1")
+	}
+	if _, col := app.branchState(); !col {
+		t.Fatal("expected branchState collapsed=true after setAllExpanded(false)")
+	}
+	app.setAllExpanded(true)
+	if len(app.outlineRowItems(50)) != 3 {
+		t.Fatalf("expected setAllExpanded(true) to expand b1")
+	}
+
+	// selectScope and resetExpanded.
+	app.selectScope("b1")
+	if len(app.outlineRowItems(50)) != 1 {
+		t.Fatalf("expected selectScope(b1) outline count 1, got %d", len(app.outlineRowItems(50)))
+	}
+	app.selectScope("")
+	revBeforeReset := app.expandedRev
+	app.resetExpanded()
+	if app.expandedRev <= revBeforeReset {
+		t.Fatal("resetExpanded did not bump expandedRev")
+	}
+	if _, col := app.branchState(); col {
+		t.Fatal("expected nil expanded after resetExpanded to report collapsed=false")
+	}
+}
+
+func TestSpatialIndexParityAndWideItems(t *testing.T) {
+	nodes := []mapNode{
+		{id: "neg", x: -1200, y: -640, w: 200, h: 100, parent: -1},
+		{id: "root", x: 0, y: 0, w: 220, h: 80, parent: -1},
+		{id: "c1", x: 300, y: -400, w: 280, h: 140, parent: 1},
+		{id: "c2", x: 300, y: 400, w: 280, h: 140, parent: 1},
+		{id: "grp-leaf", x: 700, y: 0, w: 240, h: 90, parent: 1, inGroup: true},
+		{id: "far", x: 25000, y: -12000, w: 300, h: 120, parent: 2},
+		{id: "wide-node", x: -800, y: 1200, w: 40000, h: 60, parent: -1},
+	}
+	sections := []boardSection{
+		{id: "wide-sec", x: -2000, y: -2000, w: 50000, h: 30000, depth: 0},
+		{id: "nested-sec", x: 200, y: -500, w: 480, h: 1080, depth: 1},
+		{id: "leaf-grp", x: 660, y: -120, w: 320, h: 240, depth: 1, isLeafGroup: true, parentNode: 1},
+		{id: "neg-sec", x: -1400, y: -800, w: 420, h: 300, depth: 0},
+	}
+
+	var sp mindmapSpatialIndex
+	sp.build(nodes, sections)
+
+	queries := []ui.Rect{
+		{X: -1300, Y: -750, W: 300, H: 250},
+		{X: 180, Y: -480, W: 520, H: 960},
+		{X: 5000, Y: 5000, W: 800, H: 600},
+		{X: -3000, Y: -3000, W: 30000, H: 20000},
+		{X: 100, Y: 100, W: 0, H: 0},
+		{X: -50000, Y: -50000, W: 400, H: 400},
+	}
+
+	for qi, q := range queries {
+		var wantNodes []int
+		for i, nd := range nodes {
+			if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, q) {
+				wantNodes = append(wantNodes, i)
+			}
+		}
+		if got := sp.queryNodes(q, nodes); !slices.Equal(got, wantNodes) {
+			t.Fatalf("query %d nodes mismatch: got=%v want=%v", qi, got, wantNodes)
+		}
+
+		var wantSecs []int
+		for i, sec := range sections {
+			if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, q) {
+				wantSecs = append(wantSecs, i)
+			}
+		}
+		if got := sp.querySections(q, sections); !slices.Equal(got, wantSecs) {
+			t.Fatalf("query %d sections mismatch: got=%v want=%v", qi, got, wantSecs)
+		}
+
+		var wantEdges []int
+		for i, e := range sp.edges {
+			if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), q) {
+				wantEdges = append(wantEdges, i)
+			}
+		}
+		if got := sp.queryEdges(q); !slices.Equal(got, wantEdges) {
+			t.Fatalf("query %d edges mismatch: got=%v want=%v", qi, got, wantEdges)
+		}
+	}
+
+	// Steady-state spatial queries must allocate 0 bytes.
+	q := ui.Rect{X: -100, Y: -500, W: 1000, H: 1000}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = sp.queryNodes(q, nodes)
+		_ = sp.querySections(q, sections)
+		_ = sp.queryEdges(q)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs on steady-state spatial queries, got %v", allocs)
+	}
+}
+
+func TestPickedTargetsSelectedBoxParity(t *testing.T) {
+	// 1. Cards mode with shared-DAG node on two trails.
+	dagBook := notebook.Book{
+		ID:    "picked-dag",
+		Title: "选取缓存DAG",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "根", Children: []string{"b1", "b2"}},
+			{ID: "b1", Title: "分支一", Children: []string{"shared"}},
+			{ID: "b2", Title: "分支二", Children: []string{"shared"}},
+			{ID: "shared", Title: "共享节点", Body: "正文"},
+		},
+	}
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{dagBook}}, dagBook.ID)
+	app.setAllExpanded(true)
+	app.setNoteWithTrail("shared", []string{"root", "b1", "shared"})
+	nodes, _, _ := app.mapLayout()
+	ni1 := app.layoutCache.pickedNode
+	if ni1 < 0 || nodes[ni1].id != "shared" || app.layoutCache.nodeTrailKey[ni1] != "root\x00b1\x00shared" {
+		t.Fatalf("expected pickedNode on trail b1, got idx=%d key=%v", ni1, app.layoutCache.nodeTrailKey)
+	}
+	app.setNoteWithTrail("shared", []string{"root", "b2", "shared"})
+	app.mapLayout()
+	ni2 := app.layoutCache.pickedNode
+	if ni2 < 0 || ni2 == ni1 || app.layoutCache.nodeTrailKey[ni2] != "root\x00b2\x00shared" {
+		t.Fatalf("expected pickedNode to switch to trail b2, ni1=%d ni2=%d", ni1, ni2)
+	}
+
+	// 2. Board mode: section with introCard body (isFrameHead) keeps section priority when header is on-screen
+	// at scale >= 0.35, and falls back to isFrameHead node when header is off-screen or scale < 0.35.
+	boardBook := notebook.Book{
+		ID:    "picked-board",
+		Title: "专题框架选取",
+		Roots: []string{"root"},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "根", Children: []string{"fw"}},
+			{ID: "fw", Title: "主框架", Body: "框架导言正文", Children: []string{"c1", "c2"}},
+			{ID: "c1", Title: "子卡1", Body: "正文1"},
+			{ID: "c2", Title: "子卡2", Body: "正文2"},
+		},
+	}
+	bApp := &workspace{store: notebook.NewStore(t.TempDir())}
+	bApp.settings.GraphLayout = notebook.LayoutBoard
+	bApp.setLibrary(notebook.Library{Books: []notebook.Book{boardBook}}, boardBook.ID)
+	bApp.setAllExpanded(true)
+	bApp.setNote("fw")
+	bApp.cardMenuOpen = true
+	tt := ui.NewTester(bApp.view, 1280, 800)
+	tt.Frame()
+
+	si := bApp.layoutCache.pickedSection
+	ni := bApp.layoutCache.pickedNode
+	if si < 0 || bApp.layoutCache.sections[si].id != "fw" {
+		t.Fatalf("expected pickedSection=fw in board mode, got %d", si)
+	}
+	if ni < 0 || !bApp.layoutCache.nodes[ni].isFrameHead || bApp.layoutCache.nodes[ni].id != "fw" {
+		t.Fatalf("expected pickedNode to point to fw isFrameHead node, got %d", ni)
+	}
+	// When scale >= 0.35 and header is visible, action bar aligns with the framework header (wider than or flush to header).
+	bApp.scale, bApp.panX, bApp.panY = 1, 100, 100
+	bApp.cancelCameraAnim()
+	bApp.notifyCanvas()
+	tt.Frame()
+	if !tt.HasText("详情") {
+		t.Fatalf("expected cardActionBar visible for fw section header; texts=%v", tt.Texts())
+	}
+	// When header scrolls just above viewport while introCard body stays on-screen, action bar falls back to isFrameHead node.
+	hdrY := bApp.layoutCache.sections[si].y
+	hdrH := float32(boardHeaderH)
+	bApp.panY = -(hdrY + hdrH + 4)
+	bApp.cancelCameraAnim()
+	bApp.notifyCanvas()
+	tt.Frame()
+	if !tt.HasText("详情") {
+		t.Fatalf("expected cardActionBar fallback to fw isFrameHead node when header is off-screen; texts=%v", tt.Texts())
 	}
 }

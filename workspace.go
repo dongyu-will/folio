@@ -103,6 +103,7 @@ type workspace struct {
 	mediaDims                      map[string]image.Point
 	mediaDimsRev                   uint64
 	layoutCache                    mindmapLayoutCache
+	minimapBuilds                  uint64
 	measureCache                   map[cardMeasureKey]cardMeasure
 	measureCacheTreeID             uint64
 	measureCacheMediaRev           uint64
@@ -143,6 +144,7 @@ type workspace struct {
 	sigShortcuts                                   map[string]*ui.Signal[ui.KeyShortcut]
 	shortcutRev                                    uint64
 	expanded                                       map[string]bool
+	expandedRev                                    uint64
 	scale, panX, panY                              float32
 	lastZoomX, lastZoomY                           float32
 	lastZoomAt                                     time.Time
@@ -897,7 +899,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		sameTopic := bookTopicKey(a.bookID) != "" && bookTopicKey(a.bookID) == bookTopicKey(book.ID)
 		a.bookID = book.ID
 		a.canvasReady = false
-		a.expanded = nil
+		a.resetExpanded()
 		a.clearMediaCache()
 		a.cardMenuOpen = false
 		a.pdfHighlightNoteID = ""
@@ -1111,7 +1113,7 @@ func (a *workspace) revealNoteInWorkspace(id string) {
 	trail := a.tree.trail(id)
 	a.ensureExpanded(trail)
 	for i := 0; i < len(trail)-1; i++ {
-		a.expanded[trail[i]] = true
+		a.setExpanded(trail[i], true)
 	}
 	if a.scope != "" && !slices.Contains(trail, a.scope) {
 		a.scope = ""

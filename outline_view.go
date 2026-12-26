@@ -67,17 +67,18 @@ func (a *workspace) outlineItems() []outlineItem {
 }
 
 func (a *workspace) setAllExpanded(expand bool) {
-	a.expanded = map[string]bool{a.tree.root: true}
+	next := map[string]bool{a.tree.root: true}
 	if a.scope != "" {
-		a.expanded[a.scope] = true
+		next[a.scope] = true
 	}
 	if expand {
 		for _, id := range a.tree.order {
 			if len(a.tree.kids[id]) > 0 {
-				a.expanded[id] = true
+				next[id] = true
 			}
 		}
 	}
+	a.replaceExpanded(next)
 }
 
 type outlineRowItem struct {
@@ -102,19 +103,20 @@ type outlineRowItem struct {
 }
 
 type outlineRowCache struct {
-	valid      bool
-	treeID     uint64
-	scope      string
-	expSig     uint64
-	query      string
-	filterSig  string
-	editing    bool
-	recite     bool
-	revSig     uint64
-	hasDocs    bool
-	emptySelID string
-	threshold  int
-	items      []outlineRowItem
+	valid       bool
+	treeID      uint64
+	scope       string
+	expandedNil bool
+	expandedRev uint64
+	query       string
+	filterSig   string
+	editing     bool
+	recite      bool
+	revSig      uint64
+	hasDocs     bool
+	emptySelID  string
+	threshold   int
+	items       []outlineRowItem
 }
 
 func (a *workspace) revealedSignature() uint64 {
@@ -125,7 +127,8 @@ func (a *workspace) revealedSignature() uint64 {
 }
 
 func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
-	expSig := a.expandedSignature()
+	expNil := a.expanded == nil
+	expRev := a.expandedRev
 	filterSig := a.filterSignature()
 	editing := a.editing()
 	hasDocs := len(a.tree.book.Documents) > 0
@@ -140,7 +143,8 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	if oc.valid &&
 		oc.treeID == a.tree.id &&
 		oc.scope == a.scope &&
-		oc.expSig == expSig &&
+		oc.expandedNil == expNil &&
+		oc.expandedRev == expRev &&
 		oc.query == a.query &&
 		oc.filterSig == filterSig &&
 		oc.editing == editing &&
@@ -153,7 +157,8 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	}
 
 	raw := a.outlineItems()
-	expSig = a.expandedSignature()
+	expNil = a.expanded == nil
+	expRev = a.expandedRev
 	animate := len(raw) <= animateThreshold
 	out := make([]outlineRowItem, 0, len(raw))
 	for _, it := range raw {
@@ -199,19 +204,20 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 		})
 	}
 	*oc = outlineRowCache{
-		valid:      true,
-		treeID:     a.tree.id,
-		scope:      a.scope,
-		expSig:     expSig,
-		query:      a.query,
-		filterSig:  filterSig,
-		editing:    editing,
-		recite:     a.reciteMode,
-		revSig:     revSig,
-		hasDocs:    hasDocs,
-		emptySelID: emptySelID,
-		threshold:  animateThreshold,
-		items:      out,
+		valid:       true,
+		treeID:      a.tree.id,
+		scope:       a.scope,
+		expandedNil: expNil,
+		expandedRev: expRev,
+		query:       a.query,
+		filterSig:   filterSig,
+		editing:     editing,
+		recite:      a.reciteMode,
+		revSig:      revSig,
+		hasDocs:     hasDocs,
+		emptySelID:  emptySelID,
+		threshold:   animateThreshold,
+		items:       out,
 	}
 	return out
 }

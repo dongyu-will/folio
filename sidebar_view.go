@@ -725,7 +725,7 @@ func (a *workspace) selectScope(id string) {
 	}
 	a.recenter = true
 	if id != "" && a.expanded != nil {
-		a.expanded[id] = true
+		a.setExpanded(id, true)
 	}
 	a.setNote(a.firstNote())
 	a.notify()

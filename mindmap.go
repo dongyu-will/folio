@@ -52,23 +52,451 @@ type secTitleKey struct {
 }
 
 type mindmapLayoutCache struct {
-	valid        bool
-	gen          uint64
-	treeID       uint64
-	layoutMode   string
-	scope        string
-	mediaDimsRev uint64
-	hasDocs      bool
-	expandedSig  uint64
-	emptySelID   string
-	selected     string
-	trailSig     string
-	nodes        []mapNode
-	sections     []boardSection
-	nodeTrails   [][]string
-	nodeTrailKey []string
-	worldBase    ui.Rect
-	picked       int
+	valid         bool
+	gen           uint64
+	treeID        uint64
+	layoutMode    string
+	scope         string
+	mediaDimsRev  uint64
+	hasDocs       bool
+	expandedNil   bool
+	expandedRev   uint64
+	emptySelID    string
+	selected      string
+	trailSig      string
+	nodes         []mapNode
+	sections      []boardSection
+	nodeTrails    [][]string
+	nodeTrailKey  []string
+	worldBase     ui.Rect
+	picked        int
+	pickedNode    int
+	pickedSection int
+	activeNodes   []int
+	spatial       mindmapSpatialIndex
+}
+
+const (
+	spatialCellSize      = float32(512)
+	spatialWideThreshold = 64
+)
+
+type spatialCellKey struct {
+	cx, cy int32
+}
+
+type spatialEdge struct {
+	x1, y1, x2, y2 float32
+	nodeIdx        int
+	secIdx         int
+}
+
+type mindmapSpatialIndex struct {
+	valid bool
+
+	nodeCells map[spatialCellKey][]int
+	secCells  map[spatialCellKey][]int
+	edgeCells map[spatialCellKey][]int
+
+	wideNodes []int
+	wideSecs  []int
+	wideEdges []int
+
+	edges []spatialEdge
+
+	hasNodeBounds                              bool
+	minNodeCX, maxNodeCX, minNodeCY, maxNodeCY int32
+	hasSecBounds                               bool
+	minSecCX, maxSecCX, minSecCY, maxSecCY     int32
+	hasEdgeBounds                              bool
+	minEdgeCX, maxEdgeCX, minEdgeCY, maxEdgeCY int32
+
+	nodeStamp []uint32
+	secStamp  []uint32
+	edgeStamp []uint32
+	nodeGen   uint32
+	secGen    uint32
+	edgeGen   uint32
+
+	nodeScratch       []int
+	secScratch        []int
+	edgeScratch       []int
+	activeEdgeScratch []int
+}
+
+func spatialCellCoord(v float32) int32 {
+	return int32(math.Floor(float64(v / spatialCellSize)))
+}
+
+func spatialOverlaps(ax0, ay0, ax1, ay1 float32, r ui.Rect) bool {
+	return ax1 >= r.X && ax0 <= r.X+r.W && ay1 >= r.Y && ay0 <= r.Y+r.H
+}
+
+func spatialCellSpanTooWide(cx0, cx1, cy0, cy1 int32) bool {
+	sx := int64(cx1) - int64(cx0) + 1
+	sy := int64(cy1) - int64(cy0) + 1
+	return sx > spatialWideThreshold || sy > spatialWideThreshold || sx*sy > spatialWideThreshold
+}
+
+func spatialEnsureStamp(stamp []uint32, n int) []uint32 {
+	if cap(stamp) < n {
+		return make([]uint32, n)
+	}
+	stamp = stamp[:n]
+	return stamp
+}
+
+func spatialBumpGen(stamp []uint32, gen *uint32) uint32 {
+	*gen++
+	if *gen == 0 {
+		clear(stamp)
+		*gen = 1
+	}
+	return *gen
+}
+
+func (s *mindmapSpatialIndex) build(nodes []mapNode, sections []boardSection) {
+	if s.nodeCells == nil {
+		s.nodeCells = make(map[spatialCellKey][]int, max(16, len(nodes)/4))
+	} else {
+		clear(s.nodeCells)
+	}
+	if s.secCells == nil {
+		s.secCells = make(map[spatialCellKey][]int, max(8, len(sections)/2))
+	} else {
+		clear(s.secCells)
+	}
+	if s.edgeCells == nil {
+		s.edgeCells = make(map[spatialCellKey][]int, max(16, len(nodes)/4))
+	} else {
+		clear(s.edgeCells)
+	}
+	s.wideNodes = s.wideNodes[:0]
+	s.wideSecs = s.wideSecs[:0]
+	s.wideEdges = s.wideEdges[:0]
+	s.edges = s.edges[:0]
+	s.hasNodeBounds, s.hasSecBounds, s.hasEdgeBounds = false, false, false
+
+	for i, nd := range nodes {
+		x0, y0 := nd.x, nd.y-nd.h/2
+		x1, y1 := x0+nd.w, y0+nd.h
+		cx0, cx1 := spatialCellCoord(x0), spatialCellCoord(x1)
+		cy0, cy1 := spatialCellCoord(y0), spatialCellCoord(y1)
+		if spatialCellSpanTooWide(cx0, cx1, cy0, cy1) {
+			s.wideNodes = append(s.wideNodes, i)
+		} else {
+			if !s.hasNodeBounds {
+				s.hasNodeBounds = true
+				s.minNodeCX, s.maxNodeCX, s.minNodeCY, s.maxNodeCY = cx0, cx1, cy0, cy1
+			} else {
+				s.minNodeCX, s.maxNodeCX = min(s.minNodeCX, cx0), max(s.maxNodeCX, cx1)
+				s.minNodeCY, s.maxNodeCY = min(s.minNodeCY, cy0), max(s.maxNodeCY, cy1)
+			}
+			for cy := cy0; cy <= cy1; cy++ {
+				for cx := cx0; cx <= cx1; cx++ {
+					k := spatialCellKey{cx: cx, cy: cy}
+					s.nodeCells[k] = append(s.nodeCells[k], i)
+				}
+			}
+		}
+		if nd.parent >= 0 && nd.parent < len(nodes) && !nd.inGroup {
+			parent := nodes[nd.parent]
+			s.edges = append(s.edges, spatialEdge{
+				x1: parent.x + parent.w, y1: parent.y,
+				x2: nd.x, y2: nd.y,
+				nodeIdx: i, secIdx: -1,
+			})
+		}
+	}
+
+	for i, sec := range sections {
+		x0, y0 := sec.x, sec.y
+		x1, y1 := x0+sec.w, y0+sec.h
+		cx0, cx1 := spatialCellCoord(x0), spatialCellCoord(x1)
+		cy0, cy1 := spatialCellCoord(y0), spatialCellCoord(y1)
+		if spatialCellSpanTooWide(cx0, cx1, cy0, cy1) {
+			s.wideSecs = append(s.wideSecs, i)
+		} else {
+			if !s.hasSecBounds {
+				s.hasSecBounds = true
+				s.minSecCX, s.maxSecCX, s.minSecCY, s.maxSecCY = cx0, cx1, cy0, cy1
+			} else {
+				s.minSecCX, s.maxSecCX = min(s.minSecCX, cx0), max(s.maxSecCX, cx1)
+				s.minSecCY, s.maxSecCY = min(s.minSecCY, cy0), max(s.maxSecCY, cy1)
+			}
+			for cy := cy0; cy <= cy1; cy++ {
+				for cx := cx0; cx <= cx1; cx++ {
+					k := spatialCellKey{cx: cx, cy: cy}
+					s.secCells[k] = append(s.secCells[k], i)
+				}
+			}
+		}
+		if sec.isLeafGroup && sec.parentNode >= 0 && sec.parentNode < len(nodes) {
+			parent := nodes[sec.parentNode]
+			s.edges = append(s.edges, spatialEdge{
+				x1: parent.x + parent.w, y1: parent.y,
+				x2: sec.x, y2: sec.y + sec.h/2,
+				nodeIdx: -1, secIdx: i,
+			})
+		}
+	}
+
+	for i, e := range s.edges {
+		x0, x1 := min(e.x1, e.x2), max(e.x1, e.x2)
+		y0, y1 := min(e.y1, e.y2), max(e.y1, e.y2)
+		cx0, cx1 := spatialCellCoord(x0), spatialCellCoord(x1)
+		cy0, cy1 := spatialCellCoord(y0), spatialCellCoord(y1)
+		if spatialCellSpanTooWide(cx0, cx1, cy0, cy1) {
+			s.wideEdges = append(s.wideEdges, i)
+			continue
+		}
+		if !s.hasEdgeBounds {
+			s.hasEdgeBounds = true
+			s.minEdgeCX, s.maxEdgeCX, s.minEdgeCY, s.maxEdgeCY = cx0, cx1, cy0, cy1
+		} else {
+			s.minEdgeCX, s.maxEdgeCX = min(s.minEdgeCX, cx0), max(s.maxEdgeCX, cx1)
+			s.minEdgeCY, s.maxEdgeCY = min(s.minEdgeCY, cy0), max(s.maxEdgeCY, cy1)
+		}
+		for cy := cy0; cy <= cy1; cy++ {
+			for cx := cx0; cx <= cx1; cx++ {
+				k := spatialCellKey{cx: cx, cy: cy}
+				s.edgeCells[k] = append(s.edgeCells[k], i)
+			}
+		}
+	}
+
+	s.nodeStamp = spatialEnsureStamp(s.nodeStamp, len(nodes))
+	s.secStamp = spatialEnsureStamp(s.secStamp, len(sections))
+	s.edgeStamp = spatialEnsureStamp(s.edgeStamp, len(s.edges))
+	clear(s.nodeStamp)
+	clear(s.secStamp)
+	clear(s.edgeStamp)
+	s.nodeGen, s.secGen, s.edgeGen = 0, 0, 0
+	s.valid = true
+}
+
+func (s *mindmapSpatialIndex) queryNodes(r ui.Rect, nodes []mapNode) []int {
+	out := s.nodeScratch[:0]
+	if len(nodes) == 0 {
+		s.nodeScratch = out
+		return out
+	}
+	if !s.valid || len(s.nodeStamp) != len(nodes) {
+		for i, nd := range nodes {
+			if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, r) {
+				out = append(out, i)
+			}
+		}
+		s.nodeScratch = out
+		return out
+	}
+	qcx0, qcx1 := spatialCellCoord(r.X), spatialCellCoord(r.X+r.W)
+	qcy0, qcy1 := spatialCellCoord(r.Y), spatialCellCoord(r.Y+r.H)
+	if s.hasNodeBounds {
+		qcx0, qcx1 = max(qcx0, s.minNodeCX), min(qcx1, s.maxNodeCX)
+		qcy0, qcy1 = max(qcy0, s.minNodeCY), min(qcy1, s.maxNodeCY)
+	}
+	var probes int64
+	if s.hasNodeBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
+		probes = (int64(qcx1) - int64(qcx0) + 1) * (int64(qcy1) - int64(qcy0) + 1)
+	}
+	if probes > int64(len(nodes)) {
+		for i, nd := range nodes {
+			if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, r) {
+				out = append(out, i)
+			}
+		}
+		s.nodeScratch = out
+		return out
+	}
+	gen := spatialBumpGen(s.nodeStamp, &s.nodeGen)
+	if s.hasNodeBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
+		for cy := qcy0; cy <= qcy1; cy++ {
+			for cx := qcx0; cx <= qcx1; cx++ {
+				for _, idx := range s.nodeCells[spatialCellKey{cx: cx, cy: cy}] {
+					if s.nodeStamp[idx] == gen {
+						continue
+					}
+					s.nodeStamp[idx] = gen
+					nd := nodes[idx]
+					if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, r) {
+						out = append(out, idx)
+					}
+				}
+			}
+		}
+	}
+	for _, idx := range s.wideNodes {
+		if s.nodeStamp[idx] == gen {
+			continue
+		}
+		s.nodeStamp[idx] = gen
+		nd := nodes[idx]
+		if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, r) {
+			out = append(out, idx)
+		}
+	}
+	slices.Sort(out)
+	s.nodeScratch = out
+	return out
+}
+
+func (s *mindmapSpatialIndex) querySections(r ui.Rect, sections []boardSection) []int {
+	out := s.secScratch[:0]
+	if len(sections) == 0 {
+		s.secScratch = out
+		return out
+	}
+	if !s.valid || len(s.secStamp) != len(sections) {
+		for i, sec := range sections {
+			if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, r) {
+				out = append(out, i)
+			}
+		}
+		s.secScratch = out
+		return out
+	}
+	qcx0, qcx1 := spatialCellCoord(r.X), spatialCellCoord(r.X+r.W)
+	qcy0, qcy1 := spatialCellCoord(r.Y), spatialCellCoord(r.Y+r.H)
+	if s.hasSecBounds {
+		qcx0, qcx1 = max(qcx0, s.minSecCX), min(qcx1, s.maxSecCX)
+		qcy0, qcy1 = max(qcy0, s.minSecCY), min(qcy1, s.maxSecCY)
+	}
+	var probes int64
+	if s.hasSecBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
+		probes = (int64(qcx1) - int64(qcx0) + 1) * (int64(qcy1) - int64(qcy0) + 1)
+	}
+	if probes > int64(len(sections)) {
+		for i, sec := range sections {
+			if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, r) {
+				out = append(out, i)
+			}
+		}
+		s.secScratch = out
+		return out
+	}
+	gen := spatialBumpGen(s.secStamp, &s.secGen)
+	if s.hasSecBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
+		for cy := qcy0; cy <= qcy1; cy++ {
+			for cx := qcx0; cx <= qcx1; cx++ {
+				for _, idx := range s.secCells[spatialCellKey{cx: cx, cy: cy}] {
+					if s.secStamp[idx] == gen {
+						continue
+					}
+					s.secStamp[idx] = gen
+					sec := sections[idx]
+					if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, r) {
+						out = append(out, idx)
+					}
+				}
+			}
+		}
+	}
+	for _, idx := range s.wideSecs {
+		if s.secStamp[idx] == gen {
+			continue
+		}
+		s.secStamp[idx] = gen
+		sec := sections[idx]
+		if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, r) {
+			out = append(out, idx)
+		}
+	}
+	slices.Sort(out)
+	s.secScratch = out
+	return out
+}
+
+func (s *mindmapSpatialIndex) queryEdges(r ui.Rect) []int {
+	out := s.edgeScratch[:0]
+	if len(s.edges) == 0 {
+		s.edgeScratch = out
+		return out
+	}
+	if !s.valid || len(s.edgeStamp) != len(s.edges) {
+		for i, e := range s.edges {
+			if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), r) {
+				out = append(out, i)
+			}
+		}
+		s.edgeScratch = out
+		return out
+	}
+	qcx0, qcx1 := spatialCellCoord(r.X), spatialCellCoord(r.X+r.W)
+	qcy0, qcy1 := spatialCellCoord(r.Y), spatialCellCoord(r.Y+r.H)
+	if s.hasEdgeBounds {
+		qcx0, qcx1 = max(qcx0, s.minEdgeCX), min(qcx1, s.maxEdgeCX)
+		qcy0, qcy1 = max(qcy0, s.minEdgeCY), min(qcy1, s.maxEdgeCY)
+	}
+	var probes int64
+	if s.hasEdgeBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
+		probes = (int64(qcx1) - int64(qcx0) + 1) * (int64(qcy1) - int64(qcy0) + 1)
+	}
+	if probes > int64(len(s.edges)) {
+		for i, e := range s.edges {
+			if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), r) {
+				out = append(out, i)
+			}
+		}
+		s.edgeScratch = out
+		return out
+	}
+	gen := spatialBumpGen(s.edgeStamp, &s.edgeGen)
+	if s.hasEdgeBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
+		for cy := qcy0; cy <= qcy1; cy++ {
+			for cx := qcx0; cx <= qcx1; cx++ {
+				for _, idx := range s.edgeCells[spatialCellKey{cx: cx, cy: cy}] {
+					if s.edgeStamp[idx] == gen {
+						continue
+					}
+					s.edgeStamp[idx] = gen
+					e := s.edges[idx]
+					if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), r) {
+						out = append(out, idx)
+					}
+				}
+			}
+		}
+	}
+	for _, idx := range s.wideEdges {
+		if s.edgeStamp[idx] == gen {
+			continue
+		}
+		s.edgeStamp[idx] = gen
+		e := s.edges[idx]
+		if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), r) {
+			out = append(out, idx)
+		}
+	}
+	slices.Sort(out)
+	s.edgeScratch = out
+	return out
+}
+
+func (a *workspace) setExpanded(id string, expanded bool) {
+	if a.expanded == nil {
+		a.expanded = make(map[string]bool, 1)
+		a.expanded[id] = expanded
+		a.expandedRev++
+		return
+	}
+	if a.expanded[id] == expanded {
+		return
+	}
+	a.expanded[id] = expanded
+	a.expandedRev++
+}
+
+func (a *workspace) resetExpanded() {
+	if a.expanded != nil {
+		a.expanded = nil
+		a.expandedRev++
+	}
+}
+
+func (a *workspace) replaceExpanded(m map[string]bool) {
+	a.expanded = m
+	a.expandedRev++
 }
 
 const (
@@ -134,8 +562,10 @@ func (a *workspace) ensureExpanded(trail []string) {
 		if a.scope != "" {
 			a.expanded[a.scope] = true
 		}
+		a.expandedRev++
+		return
 	}
-	a.expanded[a.tree.root] = true
+	a.setExpanded(a.tree.root, true)
 }
 
 func (a *workspace) activeRootID() string {
@@ -152,7 +582,7 @@ type branchStateCache struct {
 	treeID       uint64
 	scope        string
 	expandedNil  bool
-	expandedSig  uint64
+	expandedRev  uint64
 	emptySelID   string
 	hasExpand    bool
 	hasCollapsed bool
@@ -160,7 +590,7 @@ type branchStateCache struct {
 
 func (a *workspace) branchState() (hasExpand, hasCollapsed bool) {
 	expandedNil := a.expanded == nil
-	expSig := a.expandedSignature()
+	expRev := a.expandedRev
 	emptySelID := ""
 	if a.selected != "" {
 		if n, ok := a.tree.notes[a.selected]; ok && n.Title == "" && !hasNoteContent(n) && len(a.tree.kids[a.selected]) == 0 {
@@ -172,7 +602,7 @@ func (a *workspace) branchState() (hasExpand, hasCollapsed bool) {
 		bc.treeID == a.tree.id &&
 		bc.scope == a.scope &&
 		bc.expandedNil == expandedNil &&
-		bc.expandedSig == expSig &&
+		bc.expandedRev == expRev &&
 		bc.emptySelID == emptySelID {
 		return bc.hasExpand, bc.hasCollapsed
 	}
@@ -211,7 +641,7 @@ func (a *workspace) branchState() (hasExpand, hasCollapsed bool) {
 		treeID:       a.tree.id,
 		scope:        a.scope,
 		expandedNil:  expandedNil,
-		expandedSig:  expSig,
+		expandedRev:  expRev,
 		emptySelID:   emptySelID,
 		hasExpand:    hasExpand,
 		hasCollapsed: hasCollapsed,
@@ -232,7 +662,7 @@ func (a *workspace) hasCollapsedBranches() bool {
 func (a *workspace) toggleBranch(id string) {
 	trail := a.currentTrail()
 	a.ensureExpanded(trail)
-	a.expanded[id] = !a.expanded[id]
+	a.setExpanded(id, !a.expanded[id])
 	a.notify()
 }
 
@@ -761,13 +1191,6 @@ func boolMapSignature(m map[string]bool) uint64 {
 	return h ^ (count * 0xbf58476d1ce4e5b9)
 }
 
-func (a *workspace) expandedSignature() uint64 {
-	if a.expanded == nil {
-		return 0
-	}
-	return boolMapSignature(a.expanded)
-}
-
 func (a *workspace) measureCardCached(n notebook.Note, fixedWidth float32, depth int, hasKids, noHeader bool) cardMeasure {
 	hasDocs := len(a.tree.book.Documents) > 0
 	if a.measureCache == nil || a.measureCacheTreeID != a.tree.id || a.measureCacheMediaRev != a.mediaDimsRev || a.measureCacheHasDocs != hasDocs {
@@ -803,12 +1226,12 @@ func (a *workspace) mapLayout() ([]mapNode, []boardSection, int) {
 	if layoutMode != notebook.LayoutBoard {
 		// Keep every ancestor on the active trail expanded so the active node is always reachable.
 		for i := 0; i < len(fullTrail)-1; i++ {
-			a.expanded[fullTrail[i]] = true
+			a.setExpanded(fullTrail[i], true)
 		}
 	}
 	rootID := a.activeRootID()
 	if a.expanded != nil {
-		a.expanded[rootID] = true
+		a.setExpanded(rootID, true)
 	}
 
 	emptySelID := ""
@@ -818,7 +1241,8 @@ func (a *workspace) mapLayout() ([]mapNode, []boardSection, int) {
 		}
 	}
 	hasDocs := len(a.tree.book.Documents) > 0
-	expSig := a.expandedSignature()
+	expNil := a.expanded == nil
+	expRev := a.expandedRev
 	trailSig := strings.Join(fullTrail, "\x00")
 
 	c := &a.layoutCache
@@ -828,7 +1252,8 @@ func (a *workspace) mapLayout() ([]mapNode, []boardSection, int) {
 		c.scope == a.scope &&
 		c.mediaDimsRev == a.mediaDimsRev &&
 		c.hasDocs == hasDocs &&
-		c.expandedSig == expSig &&
+		c.expandedNil == expNil &&
+		c.expandedRev == expRev &&
 		c.emptySelID == emptySelID {
 		if c.selected != a.selected || c.trailSig != trailSig {
 			a.refreshLayoutSelection(fullTrail, trailSig)
@@ -864,7 +1289,8 @@ func (a *workspace) mapLayout() ([]mapNode, []boardSection, int) {
 	c.scope = a.scope
 	c.mediaDimsRev = a.mediaDimsRev
 	c.hasDocs = hasDocs
-	c.expandedSig = expSig
+	c.expandedNil = a.expanded == nil
+	c.expandedRev = a.expandedRev
 	c.emptySelID = emptySelID
 	c.selected = a.selected
 	c.trailSig = trailSig
@@ -874,7 +1300,31 @@ func (a *workspace) mapLayout() ([]mapNode, []boardSection, int) {
 	c.nodeTrailKey = nodeTrailKey
 	c.worldBase = layoutBounds(nodes, sections)
 	c.picked = picked
+	c.updatePickedAndActive(a.selected, trailSig)
+	c.spatial.build(nodes, sections)
 	return nodes, sections, picked
+}
+
+func (c *mindmapLayoutCache) updatePickedAndActive(selected, trailSig string) {
+	c.pickedNode = -1
+	c.pickedSection = -1
+	c.activeNodes = c.activeNodes[:0]
+	for i, node := range c.nodes {
+		if node.active {
+			c.activeNodes = append(c.activeNodes, i)
+		}
+		if selected != "" && node.id == selected && i < len(c.nodeTrailKey) && c.nodeTrailKey[i] == trailSig {
+			c.pickedNode = i
+		}
+	}
+	if selected != "" && c.layoutMode == notebook.LayoutBoard {
+		for i, sec := range c.sections {
+			if !sec.isLeafGroup && sec.id == selected {
+				c.pickedSection = i
+				break
+			}
+		}
+	}
 }
 
 func (a *workspace) refreshLayoutSelection(fullTrail []string, trailSig string) {
@@ -882,6 +1332,9 @@ func (a *workspace) refreshLayoutSelection(fullTrail []string, trailSig string) 
 	c.selected = a.selected
 	c.trailSig = trailSig
 	c.picked = 0
+	c.pickedNode = -1
+	c.pickedSection = -1
+	c.activeNodes = c.activeNodes[:0]
 	if c.layoutMode == notebook.LayoutBoard {
 		trailSet := make(map[string]bool, len(fullTrail))
 		for _, id := range fullTrail {
@@ -890,31 +1343,48 @@ func (a *workspace) refreshLayoutSelection(fullTrail []string, trailSig string) 
 		for i := range c.nodes {
 			nd := &c.nodes[i]
 			nd.active = trailSet[nd.id]
+			if nd.active {
+				c.activeNodes = append(c.activeNodes, i)
+			}
 			if nd.id == a.selected {
 				c.picked = i
+				if i < len(c.nodeTrailKey) && c.nodeTrailKey[i] == trailSig {
+					c.pickedNode = i
+				}
 			}
 		}
 		for i := range c.sections {
 			sec := &c.sections[i]
 			sec.active = trailSet[sec.id]
+			if c.pickedSection < 0 && a.selected != "" && !sec.isLeafGroup && sec.id == a.selected {
+				c.pickedSection = i
+			}
 		}
 		return
 	}
 
-	scoped := a.scopedTrail(a.activeRootID())
-	scopedSig := strings.Join(scoped, "\x00")
+	activeTrailSig := trailSig
+	if rootID := a.activeRootID(); rootID != a.tree.root && !slices.Contains(fullTrail, rootID) {
+		activeTrailSig = strings.Join(a.tree.resolveTrail([]string{rootID}, rootID), "\x00")
+	}
 	groupActive := make(map[int]bool)
 	for i := range c.nodes {
 		nd := &c.nodes[i]
 		tk := c.nodeTrailKey[i]
-		active := tk != "" && len(tk) <= len(scopedSig) && strings.HasPrefix(scopedSig, tk) &&
-			(len(scopedSig) == len(tk) || scopedSig[len(tk)] == 0)
+		active := tk != "" && len(tk) <= len(activeTrailSig) && strings.HasPrefix(activeTrailSig, tk) &&
+			(len(activeTrailSig) == len(tk) || activeTrailSig[len(tk)] == 0)
 		nd.active = active
+		if active {
+			c.activeNodes = append(c.activeNodes, i)
+		}
 		if nd.inGroup && active {
 			groupActive[nd.parent] = true
 		}
-		if tk == scopedSig {
+		if tk == activeTrailSig {
 			c.picked = i
+		}
+		if a.selected != "" && nd.id == a.selected && tk == trailSig {
+			c.pickedNode = i
 		}
 	}
 	for i := range c.sections {
@@ -958,13 +1428,13 @@ func (a *workspace) cardMapNodes() ([]mapNode, []boardSection, int) {
 	a.ensureExpanded(fullTrail)
 	// Keep every ancestor on the active trail expanded so the active node is always reachable.
 	for i := 0; i < len(fullTrail)-1; i++ {
-		a.expanded[fullTrail[i]] = true
+		a.setExpanded(fullTrail[i], true)
 	}
 
 	rootID := a.activeRootID()
 	trail := a.scopedTrail(rootID)
 	if a.expanded != nil {
-		a.expanded[rootID] = true
+		a.setExpanded(rootID, true)
 	}
 
 	var build func(id string, path []string, depth int) *cardTreeNode
