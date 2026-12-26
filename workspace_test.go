@@ -301,6 +301,9 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		if it.Accelerator != "" {
 			t.Fatalf("customizable menu item %q must not hardcode accelerator %q", it.Label, it.Accelerator)
 		}
+		if it.Icon == nil {
+			t.Fatalf("missing native menu icon for %q", it.Label)
+		}
 	}
 
 	// Initial state: bookNoDocs has notes, no docs, no WebDAV, sidebar visible, canvas mode.
