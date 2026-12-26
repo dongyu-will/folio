@@ -1334,21 +1334,6 @@ func checkPendingAndroidUpdateWith(
 	return info, canInstallNow
 }
 
-// clearPendingAndroidUpdate removes pending.json and cached APK files from
-// Android's update cache directory. It is a no-op on non-Android platforms.
-func clearPendingAndroidUpdate() {
-	if runtime.GOOS != "android" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cacheDir, err := androidUpdateCacheDir(ctx)
-	if err != nil || strings.TrimSpace(cacheDir) == "" {
-		return
-	}
-	clearPendingAndroidUpdateDir(cacheDir)
-}
-
 type androidUpdateCacheInfo struct {
 	Dir         string
 	UsableSpace int64
