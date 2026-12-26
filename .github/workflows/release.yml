@@ -71,6 +71,17 @@ jobs:
     needs: prepare
     runs-on: macos-latest
     steps:
+      - name: Verify macOS signing secret
+        shell: bash
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]; then
+            echo "::error::MYGO_UPDATER_PRIVATE_KEY secret is required for signed macOS release builds." >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -108,14 +119,66 @@ jobs:
           go tool mygo build -version "$VERSION" -platform darwin/arm64
 
       - name: Collect macOS release artifacts
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release-macos
           for pattern in "*.dmg" "*.tar.gz" "*.delta" "update-*.json"; do
             for f in build/darwin-arm64/$pattern build/$pattern; do
-              [ -f "$f" ] && cp "$f" release-macos/
+              if [ -f "$f" ]; then
+                cp "$f" release-macos/
+              fi
             done
           done
           ls -lh release-macos
+
+      - name: Verify macOS release artifacts
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os, sys
+          from urllib.parse import unquote, urlparse
+
+          ver = os.environ["VERSION"]
+          manifest_path = os.path.join("release-macos", "update-darwin-arm64.json")
+          if not os.path.isfile(manifest_path) or os.path.getsize(manifest_path) == 0:
+              sys.exit("Missing or empty release-macos/update-darwin-arm64.json")
+
+          tarballs = sorted(glob.glob(os.path.join("release-macos", "*.tar.gz")))
+          if not tarballs:
+              sys.exit("Missing macOS .tar.gz update archive in release-macos/")
+
+          dmgs = sorted(glob.glob(os.path.join("release-macos", "*.dmg")))
+          if not dmgs:
+              sys.exit("Missing macOS .dmg installer in release-macos/")
+
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          got_version = manifest.get("version")
+          if got_version != ver:
+              sys.exit(f"update-darwin-arm64.json version mismatch: got {got_version!r}, want {ver!r}")
+
+          url = manifest.get("url")
+          if not isinstance(url, str) or not url.strip():
+              sys.exit("update-darwin-arm64.json missing non-empty 'url' field")
+
+          sig = manifest.get("signature")
+          if not isinstance(sig, str) or not sig.strip():
+              sys.exit("update-darwin-arm64.json missing non-empty 'signature' field")
+
+          archive_name = unquote(os.path.basename(urlparse(url).path))
+          if not archive_name.endswith(".tar.gz"):
+              sys.exit(f"update-darwin-arm64.json url does not reference a .tar.gz archive: {url!r}")
+          archive_path = os.path.join("release-macos", archive_name)
+          if not os.path.isfile(archive_path) or os.path.getsize(archive_path) == 0:
+              sys.exit(f"Missing macOS archive referenced by update-darwin-arm64.json: {archive_path}")
+
+          print(f"Verified macOS release artifacts: manifest={manifest_path}, archive={archive_name}, dmg={os.path.basename(dmgs[0])}")
+          PY
 
       - uses: actions/upload-artifact@v7
         with:
@@ -193,6 +256,23 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     steps:
+      - name: Verify Android signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.MYGO_ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.MYGO_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] && missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "${MYGO_ANDROID_KEYSTORE_PASSWORD:-}" ] && missing+=("MYGO_ANDROID_KEYSTORE_PASSWORD")
+          [ -z "${MYGO_ANDROID_KEY_PASSWORD:-}" ] && missing+=("MYGO_ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required Android signing secret(s): ${missing[*]}" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -239,20 +319,28 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/folio-release.jks"
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is required for signed Android release builds." >&2
+            exit 1
+          fi
+          ks_path="$RUNNER_TEMP/folio-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks_path"
+          if [ ! -s "$ks_path" ]; then
+            echo "::error::Decoded Android keystore at $ks_path is empty." >&2
+            exit 1
           fi
           python3 - <<'PY'
-          import json, os
+          import json, os, sys
           with open("mygo.json", "r", encoding="utf-8") as f:
               data = json.load(f)
           data["version"] = os.environ["VERSION"]
           ks_path = os.path.join(os.environ["RUNNER_TEMP"], "folio-release.jks")
-          if os.environ.get("ANDROID_KEYSTORE_BASE64") and os.path.exists(ks_path):
-              android = data.setdefault("android", {})
-              android["keystore"] = ks_path
-              if os.environ.get("ANDROID_KEY_ALIAS"):
-                  android["keyAlias"] = os.environ["ANDROID_KEY_ALIAS"]
+          if not os.path.isfile(ks_path) or os.path.getsize(ks_path) == 0:
+              sys.exit(f"Android release keystore missing or empty: {ks_path}")
+          android = data.setdefault("android", {})
+          android["keystore"] = ks_path
+          if os.environ.get("ANDROID_KEY_ALIAS"):
+              android["keyAlias"] = os.environ["ANDROID_KEY_ALIAS"]
           with open("mygo.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
               f.write("\n")
@@ -311,6 +399,43 @@ jobs:
           PY
           ls -lh release-android
 
+      - name: Verify Android APK release signature
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          apk_path="release-android/folio-${VERSION}-android-arm64.apk"
+          if [ ! -s "$apk_path" ]; then
+            echo "::error::Missing or empty Android APK: $apk_path" >&2
+            exit 1
+          fi
+          apksigner_bin="$(command -v apksigner || true)"
+          if [ -z "$apksigner_bin" ]; then
+            sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+            if [ -n "$sdk" ] && [ -d "$sdk/build-tools" ]; then
+              apksigner_bin="$(ls -1 "$sdk/build-tools"/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+            fi
+          fi
+          if [ -z "$apksigner_bin" ] || [ ! -x "$apksigner_bin" ]; then
+            echo "::error::apksigner not found in PATH or Android SDK build-tools." >&2
+            exit 1
+          fi
+          if ! certs="$("$apksigner_bin" verify --print-certs "$apk_path" 2>&1)"; then
+            echo "$certs" >&2
+            echo "::error::apksigner verify failed for $apk_path" >&2
+            exit 1
+          fi
+          echo "$certs"
+          if ! printf '%s\n' "$certs" | grep -Eiq 'Signer #[0-9]+ certificate DN:'; then
+            echo "::error::apksigner output did not include a signer certificate DN for $apk_path" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$certs" | grep -Eiq 'CN=Android Debug'; then
+            echo "::error::Refusing to publish debug-signed Android APK ($apk_path)" >&2
+            exit 1
+          fi
+
       - uses: actions/upload-artifact@v7
         with:
           name: release-android
@@ -327,6 +452,55 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Verify required release artifacts
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          from urllib.parse import unquote, urlparse
+
+          ver = os.environ["VERSION"]
+
+          darwin_manifest_path = os.path.join("dist", "update-darwin-arm64.json")
+          if not os.path.isfile(darwin_manifest_path) or os.path.getsize(darwin_manifest_path) == 0:
+              sys.exit("Missing or empty dist/update-darwin-arm64.json")
+          with open(darwin_manifest_path, "r", encoding="utf-8") as f:
+              darwin_manifest = json.load(f)
+          if darwin_manifest.get("version") != ver:
+              sys.exit(f"dist/update-darwin-arm64.json version mismatch: got {darwin_manifest.get('version')!r}, want {ver!r}")
+          darwin_url = darwin_manifest.get("url")
+          if not isinstance(darwin_url, str) or not darwin_url.strip():
+              sys.exit("dist/update-darwin-arm64.json missing non-empty 'url' field")
+          darwin_sig = darwin_manifest.get("signature")
+          if not isinstance(darwin_sig, str) or not darwin_sig.strip():
+              sys.exit("dist/update-darwin-arm64.json missing non-empty 'signature' field")
+          darwin_archive = unquote(os.path.basename(urlparse(darwin_url).path))
+          if not darwin_archive.endswith(".tar.gz"):
+              sys.exit(f"dist/update-darwin-arm64.json url does not reference a .tar.gz archive: {darwin_url!r}")
+          darwin_archive_path = os.path.join("dist", darwin_archive)
+          if not os.path.isfile(darwin_archive_path) or os.path.getsize(darwin_archive_path) == 0:
+              sys.exit(f"Missing or empty macOS update archive in dist/: {darwin_archive}")
+
+          android_manifest_path = os.path.join("dist", "update-android.json")
+          if not os.path.isfile(android_manifest_path) or os.path.getsize(android_manifest_path) == 0:
+              sys.exit("Missing or empty dist/update-android.json")
+          with open(android_manifest_path, "r", encoding="utf-8") as f:
+              android_manifest = json.load(f)
+          if android_manifest.get("version") != ver:
+              sys.exit(f"dist/update-android.json version mismatch: got {android_manifest.get('version')!r}, want {ver!r}")
+          apk_name = android_manifest.get("apkName")
+          if not isinstance(apk_name, str) or not apk_name.endswith(".apk"):
+              sys.exit(f"dist/update-android.json missing valid 'apkName': {apk_name!r}")
+          apk_path = os.path.join("dist", apk_name)
+          if not os.path.isfile(apk_path) or os.path.getsize(apk_path) == 0:
+              sys.exit(f"Missing or empty Android APK in dist/: {apk_name}")
+
+          print(f"Verified dist/ artifacts: {darwin_manifest_path}, {darwin_archive_path}, {android_manifest_path}, {apk_path}")
+          PY
 
       - name: Generate SHA256SUMS
         shell: bash
