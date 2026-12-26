@@ -30,6 +30,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      manual_draft: ${{ steps.meta.outputs.manual_draft }}
     steps:
       - id: meta
         shell: bash
@@ -50,9 +51,14 @@ jobs:
           if [[ "${ver%%+*}" == *-* ]]; then
             prerelease="true"
           fi
+          manual_draft="false"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.draft }}" = "true" ]; then
+            manual_draft="true"
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "manual_draft=$manual_draft" >> "$GITHUB_OUTPUT"
 
   test:
     needs: prepare
@@ -70,21 +76,20 @@ jobs:
   build-macos:
     needs: prepare
     runs-on: macos-latest
+    outputs:
+      signing_mode: ${{ steps.signing.outputs.mode }}
     steps:
-      - name: Verify macOS signing secret
-        shell: bash
-        env:
-          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]; then
-            echo "::error::MYGO_UPDATER_PRIVATE_KEY secret is required for signed macOS release builds." >&2
-            exit 1
-          fi
-
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - id: signing
+        name: Verify macOS signing secret
+        shell: bash
+        env:
+          MANUAL_DRAFT: ${{ needs.prepare.outputs.manual_draft }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: python3 scripts/release_gates.py check-macos-signing
 
       - uses: actions/setup-go@v7
         with:
@@ -120,65 +125,34 @@ jobs:
 
       - name: Collect macOS release artifacts
         shell: bash
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           set -euo pipefail
           mkdir -p release-macos
-          for pattern in "*.dmg" "*.tar.gz" "*.delta" "update-*.json"; do
+          if [ "$SIGNING_MODE" = "rehearsal" ]; then
+            patterns=("*.dmg")
+          else
+            patterns=("*.dmg" "*.tar.gz" "*.delta" "update-*.json")
+          fi
+          for pattern in "${patterns[@]}"; do
             for f in build/darwin-arm64/$pattern build/$pattern; do
               if [ -f "$f" ]; then
                 cp "$f" release-macos/
               fi
             done
           done
+          if [ "$SIGNING_MODE" = "rehearsal" ]; then
+            rm -f release-macos/update-*.json
+          fi
           ls -lh release-macos
 
       - name: Verify macOS release artifacts
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import glob, json, os, sys
-          from urllib.parse import unquote, urlparse
-
-          ver = os.environ["VERSION"]
-          manifest_path = os.path.join("release-macos", "update-darwin-arm64.json")
-          if not os.path.isfile(manifest_path) or os.path.getsize(manifest_path) == 0:
-              sys.exit("Missing or empty release-macos/update-darwin-arm64.json")
-
-          tarballs = sorted(glob.glob(os.path.join("release-macos", "*.tar.gz")))
-          if not tarballs:
-              sys.exit("Missing macOS .tar.gz update archive in release-macos/")
-
-          dmgs = sorted(glob.glob(os.path.join("release-macos", "*.dmg")))
-          if not dmgs:
-              sys.exit("Missing macOS .dmg installer in release-macos/")
-
-          with open(manifest_path, "r", encoding="utf-8") as f:
-              manifest = json.load(f)
-
-          got_version = manifest.get("version")
-          if got_version != ver:
-              sys.exit(f"update-darwin-arm64.json version mismatch: got {got_version!r}, want {ver!r}")
-
-          url = manifest.get("url")
-          if not isinstance(url, str) or not url.strip():
-              sys.exit("update-darwin-arm64.json missing non-empty 'url' field")
-
-          sig = manifest.get("signature")
-          if not isinstance(sig, str) or not sig.strip():
-              sys.exit("update-darwin-arm64.json missing non-empty 'signature' field")
-
-          archive_name = unquote(os.path.basename(urlparse(url).path))
-          if not archive_name.endswith(".tar.gz"):
-              sys.exit(f"update-darwin-arm64.json url does not reference a .tar.gz archive: {url!r}")
-          archive_path = os.path.join("release-macos", archive_name)
-          if not os.path.isfile(archive_path) or os.path.getsize(archive_path) == 0:
-              sys.exit(f"Missing macOS archive referenced by update-darwin-arm64.json: {archive_path}")
-
-          print(f"Verified macOS release artifacts: manifest={manifest_path}, archive={archive_name}, dmg={os.path.basename(dmgs[0])}")
-          PY
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: python3 scripts/release_gates.py verify-macos-artifacts --dir release-macos
 
       - uses: actions/upload-artifact@v7
         with:
@@ -255,27 +229,23 @@ jobs:
   build-android:
     needs: prepare
     runs-on: ubuntu-latest
+    outputs:
+      signing_mode: ${{ steps.signing.outputs.mode }}
     steps:
-      - name: Verify Android signing secrets
-        shell: bash
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.MYGO_ANDROID_KEYSTORE_PASSWORD }}
-          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.MYGO_ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          missing=()
-          [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] && missing+=("ANDROID_KEYSTORE_BASE64")
-          [ -z "${MYGO_ANDROID_KEYSTORE_PASSWORD:-}" ] && missing+=("MYGO_ANDROID_KEYSTORE_PASSWORD")
-          [ -z "${MYGO_ANDROID_KEY_PASSWORD:-}" ] && missing+=("MYGO_ANDROID_KEY_PASSWORD")
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "::error::Missing required Android signing secret(s): ${missing[*]}" >&2
-            exit 1
-          fi
-
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - id: signing
+        name: Verify Android signing secrets
+        shell: bash
+        env:
+          MANUAL_DRAFT: ${{ needs.prepare.outputs.manual_draft }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.MYGO_ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.MYGO_ANDROID_KEY_PASSWORD }}
+          ANDROID_RELEASE_CERT_SHA256: ${{ secrets.ANDROID_RELEASE_CERT_SHA256 || vars.ANDROID_RELEASE_CERT_SHA256 }}
+        run: python3 scripts/release_gates.py check-android-signing
 
       - uses: actions/setup-go@v7
         with:
@@ -315,32 +285,36 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            echo "::error::ANDROID_KEYSTORE_BASE64 secret is required for signed Android release builds." >&2
-            exit 1
-          fi
-          ks_path="$RUNNER_TEMP/folio-release.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks_path"
-          if [ ! -s "$ks_path" ]; then
-            echo "::error::Decoded Android keystore at $ks_path is empty." >&2
-            exit 1
+          if [ "$SIGNING_MODE" = "signed" ]; then
+            if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 secret is required for signed Android release builds." >&2
+              exit 1
+            fi
+            ks_path="$RUNNER_TEMP/folio-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks_path"
+            if [ ! -s "$ks_path" ]; then
+              echo "::error::Decoded Android keystore at $ks_path is empty." >&2
+              exit 1
+            fi
           fi
           python3 - <<'PY'
           import json, os, sys
           with open("mygo.json", "r", encoding="utf-8") as f:
               data = json.load(f)
           data["version"] = os.environ["VERSION"]
-          ks_path = os.path.join(os.environ["RUNNER_TEMP"], "folio-release.jks")
-          if not os.path.isfile(ks_path) or os.path.getsize(ks_path) == 0:
-              sys.exit(f"Android release keystore missing or empty: {ks_path}")
-          android = data.setdefault("android", {})
-          android["keystore"] = ks_path
-          if os.environ.get("ANDROID_KEY_ALIAS"):
-              android["keyAlias"] = os.environ["ANDROID_KEY_ALIAS"]
+          if os.environ.get("SIGNING_MODE") == "signed":
+              ks_path = os.path.join(os.environ["RUNNER_TEMP"], "folio-release.jks")
+              if not os.path.isfile(ks_path) or os.path.getsize(ks_path) == 0:
+                  sys.exit(f"Android release keystore missing or empty: {ks_path}")
+              android = data.setdefault("android", {})
+              android["keystore"] = ks_path
+              if os.environ.get("ANDROID_KEY_ALIAS"):
+                  android["keyAlias"] = os.environ["ANDROID_KEY_ALIAS"]
           with open("mygo.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
               f.write("\n")
@@ -359,12 +333,14 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
           REPO: ${{ github.repository }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           set -euo pipefail
           mkdir -p release-android
           apk_name="folio-${VERSION}-android-arm64.apk"
           cp "build/android/folio-${VERSION}.apk" "release-android/${apk_name}"
-          python3 - <<'PY'
+          if [ "$SIGNING_MODE" = "signed" ]; then
+            python3 - <<'PY'
           import hashlib, json, os
           ver = os.environ["VERSION"]
           tag = os.environ["TAG"]
@@ -397,44 +373,16 @@ jobs:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
               f.write("\n")
           PY
+          fi
           ls -lh release-android
 
       - name: Verify Android APK release signature
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          apk_path="release-android/folio-${VERSION}-android-arm64.apk"
-          if [ ! -s "$apk_path" ]; then
-            echo "::error::Missing or empty Android APK: $apk_path" >&2
-            exit 1
-          fi
-          apksigner_bin="$(command -v apksigner || true)"
-          if [ -z "$apksigner_bin" ]; then
-            sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-            if [ -n "$sdk" ] && [ -d "$sdk/build-tools" ]; then
-              apksigner_bin="$(ls -1 "$sdk/build-tools"/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
-            fi
-          fi
-          if [ -z "$apksigner_bin" ] || [ ! -x "$apksigner_bin" ]; then
-            echo "::error::apksigner not found in PATH or Android SDK build-tools." >&2
-            exit 1
-          fi
-          if ! certs="$("$apksigner_bin" verify --print-certs "$apk_path" 2>&1)"; then
-            echo "$certs" >&2
-            echo "::error::apksigner verify failed for $apk_path" >&2
-            exit 1
-          fi
-          echo "$certs"
-          if ! printf '%s\n' "$certs" | grep -Eiq 'Signer #[0-9]+ certificate DN:'; then
-            echo "::error::apksigner output did not include a signer certificate DN for $apk_path" >&2
-            exit 1
-          fi
-          if printf '%s\n' "$certs" | grep -Eiq 'CN=Android Debug'; then
-            echo "::error::Refusing to publish debug-signed Android APK ($apk_path)" >&2
-            exit 1
-          fi
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          ANDROID_RELEASE_CERT_SHA256: ${{ secrets.ANDROID_RELEASE_CERT_SHA256 || vars.ANDROID_RELEASE_CERT_SHA256 }}
+        run: python3 scripts/release_gates.py verify-android-apk --apk "release-android/folio-${VERSION}-android-arm64.apk"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -448,59 +396,44 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - id: mode
+        name: Determine release publish mode
+        shell: bash
+        env:
+          MANUAL_DRAFT: ${{ needs.prepare.outputs.manual_draft }}
+          MACOS_SIGNING_MODE: ${{ needs.build-macos.outputs.signing_mode }}
+          ANDROID_SIGNING_MODE: ${{ needs.build-android.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          rehearsal="false"
+          if [ "$MACOS_SIGNING_MODE" = "rehearsal" ] || [ "$ANDROID_SIGNING_MODE" = "rehearsal" ]; then
+            if [ "$MANUAL_DRAFT" != "true" ]; then
+              echo "::error::Unsigned rehearsal artifacts are only permitted on manual workflow_dispatch runs with draft=true." >&2
+              exit 1
+            fi
+            rehearsal="true"
+          fi
+          echo "rehearsal=$rehearsal" >> "$GITHUB_OUTPUT"
+          echo "Publish rehearsal mode: $rehearsal (macos=$MACOS_SIGNING_MODE, android=$ANDROID_SIGNING_MODE)"
+
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
+      - name: Isolate rehearsal artifacts from update feeds
+        if: steps.mode.outputs.rehearsal == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f dist/update-*.json
+
       - name: Verify required release artifacts
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, sys
-          from urllib.parse import unquote, urlparse
-
-          ver = os.environ["VERSION"]
-
-          darwin_manifest_path = os.path.join("dist", "update-darwin-arm64.json")
-          if not os.path.isfile(darwin_manifest_path) or os.path.getsize(darwin_manifest_path) == 0:
-              sys.exit("Missing or empty dist/update-darwin-arm64.json")
-          with open(darwin_manifest_path, "r", encoding="utf-8") as f:
-              darwin_manifest = json.load(f)
-          if darwin_manifest.get("version") != ver:
-              sys.exit(f"dist/update-darwin-arm64.json version mismatch: got {darwin_manifest.get('version')!r}, want {ver!r}")
-          darwin_url = darwin_manifest.get("url")
-          if not isinstance(darwin_url, str) or not darwin_url.strip():
-              sys.exit("dist/update-darwin-arm64.json missing non-empty 'url' field")
-          darwin_sig = darwin_manifest.get("signature")
-          if not isinstance(darwin_sig, str) or not darwin_sig.strip():
-              sys.exit("dist/update-darwin-arm64.json missing non-empty 'signature' field")
-          darwin_archive = unquote(os.path.basename(urlparse(darwin_url).path))
-          if not darwin_archive.endswith(".tar.gz"):
-              sys.exit(f"dist/update-darwin-arm64.json url does not reference a .tar.gz archive: {darwin_url!r}")
-          darwin_archive_path = os.path.join("dist", darwin_archive)
-          if not os.path.isfile(darwin_archive_path) or os.path.getsize(darwin_archive_path) == 0:
-              sys.exit(f"Missing or empty macOS update archive in dist/: {darwin_archive}")
-
-          android_manifest_path = os.path.join("dist", "update-android.json")
-          if not os.path.isfile(android_manifest_path) or os.path.getsize(android_manifest_path) == 0:
-              sys.exit("Missing or empty dist/update-android.json")
-          with open(android_manifest_path, "r", encoding="utf-8") as f:
-              android_manifest = json.load(f)
-          if android_manifest.get("version") != ver:
-              sys.exit(f"dist/update-android.json version mismatch: got {android_manifest.get('version')!r}, want {ver!r}")
-          apk_name = android_manifest.get("apkName")
-          if not isinstance(apk_name, str) or not apk_name.endswith(".apk"):
-              sys.exit(f"dist/update-android.json missing valid 'apkName': {apk_name!r}")
-          apk_path = os.path.join("dist", apk_name)
-          if not os.path.isfile(apk_path) or os.path.getsize(apk_path) == 0:
-              sys.exit(f"Missing or empty Android APK in dist/: {apk_name}")
-
-          print(f"Verified dist/ artifacts: {darwin_manifest_path}, {darwin_archive_path}, {android_manifest_path}, {apk_path}")
-          PY
+          IS_REHEARSAL: ${{ steps.mode.outputs.rehearsal }}
+        run: python3 scripts/release_gates.py verify-publish-artifacts --dir dist
 
       - name: Generate SHA256SUMS
         shell: bash
@@ -521,6 +454,7 @@ jobs:
           ls -lh
 
       - name: Generate release download notes
+        if: steps.mode.outputs.rehearsal != 'true'
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -567,47 +501,21 @@ jobs:
                   f.write("\n".join(lines))
           PY
 
+      - name: Upload isolated rehearsal bundle
+        if: steps.mode.outputs.rehearsal == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rehearsal-unsigned-${{ needs.prepare.outputs.tag }}-${{ github.run_id }}
+          path: dist/*
+          if-no-files-found: error
+
       - name: Create & upload GitHub Release
+        if: steps.mode.outputs.rehearsal != 'true'
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-          KEEP_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
-        run: |
-          set -euo pipefail
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            flags=(--draft --title "$TAG" --generate-notes)
-            if [ -s release-downloads.md ]; then
-              flags+=(--notes "$(cat release-downloads.md)")
-            fi
-            if [ "$PRERELEASE" = "true" ]; then
-              flags+=(--prerelease)
-            fi
-            gh release create "$TAG" "${flags[@]}"
-          fi
-
-          # Upload binaries, installers, deltas, and checksums before manifests.
-          payloads=()
-          manifests=()
-          for f in dist/*; do
-            [ -f "$f" ] || continue
-            base="$(basename "$f")"
-            if [[ "$base" == update-*.json ]]; then
-              manifests+=("$f")
-            else
-              payloads+=("$f")
-            fi
-          done
-          if [ "${#payloads[@]}" -gt 0 ]; then
-            gh release upload "$TAG" --clobber "${payloads[@]}"
-          fi
-          if [ "${#manifests[@]}" -gt 0 ]; then
-            gh release upload "$TAG" --clobber "${manifests[@]}"
-          fi
-          if [ "$KEEP_DRAFT" != "true" ]; then
-            edit_flags=(--draft=false)
-            if [ "$PRERELEASE" = "true" ]; then
-              edit_flags+=(--prerelease)
-            fi
-            gh release edit "$TAG" "${edit_flags[@]}"
-          fi
+          KEEP_DRAFT: ${{ needs.prepare.outputs.manual_draft }}
+          IS_REHEARSAL: ${{ steps.mode.outputs.rehearsal }}
+        run: python3 scripts/release_gates.py publish-release --dir dist --notes-file release-downloads.md

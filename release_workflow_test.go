@@ -1,0 +1,692 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func runReleaseGate(t *testing.T, extraEnv map[string]string, args ...string) (string, error) {
+	t.Helper()
+	cmdArgs := append([]string{filepath.Join("scripts", "release_gates.py")}, args...)
+	cmd := exec.Command("python3", cmdArgs...)
+	env := append([]string{}, os.Environ()...)
+	for k, v := range extraEnv {
+		env = append(env, k+"="+v)
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func writeFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func writeExecutable(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func readKeyValueFile(t *testing.T, path string) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	res := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("unexpected line in %s: %q", path, line)
+		}
+		res[k] = v
+	}
+	return res
+}
+
+func TestReleaseWorkflowReferencesAllGates(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release.yml: %v", err)
+	}
+	content := string(raw)
+	for _, want := range []string{
+		"scripts/release_gates.py check-macos-signing",
+		"scripts/release_gates.py verify-macos-artifacts",
+		"scripts/release_gates.py check-android-signing",
+		"scripts/release_gates.py verify-android-apk",
+		"scripts/release_gates.py verify-publish-artifacts",
+		"scripts/release_gates.py publish-release",
+		"secrets.ANDROID_RELEASE_CERT_SHA256 || vars.ANDROID_RELEASE_CERT_SHA256",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf(".github/workflows/release.yml missing expected gate reference %q", want)
+		}
+	}
+}
+
+func TestReleaseGatesMissingKeysOnTagAndPublicRelease(t *testing.T) {
+	t.Run("macOS tag/public release fails closed without private key", func(t *testing.T) {
+		out, err := runReleaseGate(t, map[string]string{
+			"MANUAL_DRAFT":             "false",
+			"MYGO_UPDATER_PRIVATE_KEY": "",
+		}, "check-macos-signing")
+		if err == nil {
+			t.Fatalf("expected error, got success: %s", out)
+		}
+		if !strings.Contains(out, "MYGO_UPDATER_PRIVATE_KEY") {
+			t.Fatalf("expected error mentioning MYGO_UPDATER_PRIVATE_KEY, got: %s", out)
+		}
+	})
+
+	t.Run("Android tag/public release fails closed without keystore secrets or expected digest", func(t *testing.T) {
+		out, err := runReleaseGate(t, map[string]string{
+			"MANUAL_DRAFT":                   "false",
+			"ANDROID_KEYSTORE_BASE64":        "",
+			"MYGO_ANDROID_KEYSTORE_PASSWORD": "",
+			"MYGO_ANDROID_KEY_PASSWORD":      "",
+			"ANDROID_RELEASE_CERT_SHA256":    "",
+		}, "check-android-signing")
+		if err == nil {
+			t.Fatalf("expected error, got success: %s", out)
+		}
+		for _, name := range []string{
+			"ANDROID_KEYSTORE_BASE64",
+			"MYGO_ANDROID_KEYSTORE_PASSWORD",
+			"MYGO_ANDROID_KEY_PASSWORD",
+			"ANDROID_RELEASE_CERT_SHA256",
+		} {
+			if !strings.Contains(out, name) {
+				t.Errorf("expected error mentioning %s, got: %s", name, out)
+			}
+		}
+	})
+
+	t.Run("Android tag/public release fails closed when ANDROID_RELEASE_CERT_SHA256 is missing", func(t *testing.T) {
+		out, err := runReleaseGate(t, map[string]string{
+			"MANUAL_DRAFT":                   "false",
+			"ANDROID_KEYSTORE_BASE64":        "ZHVtbXk=",
+			"MYGO_ANDROID_KEYSTORE_PASSWORD": "pw",
+			"MYGO_ANDROID_KEY_PASSWORD":      "pw",
+			"ANDROID_RELEASE_CERT_SHA256":    "",
+		}, "check-android-signing")
+		if err == nil {
+			t.Fatalf("expected error, got success: %s", out)
+		}
+		if !strings.Contains(out, "ANDROID_RELEASE_CERT_SHA256") {
+			t.Fatalf("expected error mentioning ANDROID_RELEASE_CERT_SHA256, got: %s", out)
+		}
+	})
+}
+
+func TestReleaseGatesSecretlessManualDraftAndSignedDraft(t *testing.T) {
+	tmp := t.TempDir()
+
+	t.Run("secretless manual draft enters rehearsal mode for macOS and Android", func(t *testing.T) {
+		macOutFile := filepath.Join(tmp, "mac.out")
+		out, err := runReleaseGate(t, map[string]string{
+			"MANUAL_DRAFT":             "true",
+			"MYGO_UPDATER_PRIVATE_KEY": "",
+			"GITHUB_OUTPUT":            macOutFile,
+		}, "check-macos-signing")
+		if err != nil {
+			t.Fatalf("check-macos-signing failed: %v\n%s", err, out)
+		}
+		if got := readKeyValueFile(t, macOutFile)["mode"]; got != "rehearsal" {
+			t.Fatalf("macOS mode = %q, want rehearsal", got)
+		}
+
+		andOutFile := filepath.Join(tmp, "android.out")
+		out, err = runReleaseGate(t, map[string]string{
+			"MANUAL_DRAFT":                   "true",
+			"ANDROID_KEYSTORE_BASE64":        "",
+			"MYGO_ANDROID_KEYSTORE_PASSWORD": "",
+			"MYGO_ANDROID_KEY_PASSWORD":      "",
+			"ANDROID_RELEASE_CERT_SHA256":    "",
+			"GITHUB_OUTPUT":                  andOutFile,
+		}, "check-android-signing")
+		if err != nil {
+			t.Fatalf("check-android-signing failed: %v\n%s", err, out)
+		}
+		if got := readKeyValueFile(t, andOutFile)["mode"]; got != "rehearsal" {
+			t.Fatalf("Android mode = %q, want rehearsal", got)
+		}
+	})
+
+	t.Run("manual draft with partial Android signing secrets fails closed", func(t *testing.T) {
+		out, err := runReleaseGate(t, map[string]string{
+			"MANUAL_DRAFT":                   "true",
+			"ANDROID_KEYSTORE_BASE64":        "ZHVtbXk=",
+			"MYGO_ANDROID_KEYSTORE_PASSWORD": "",
+			"MYGO_ANDROID_KEY_PASSWORD":      "",
+			"ANDROID_RELEASE_CERT_SHA256":    "",
+		}, "check-android-signing")
+		if err == nil {
+			t.Fatalf("expected partial secrets to fail closed, got: %s", out)
+		}
+	})
+
+	t.Run("manual draft with all secrets configured stays in signed mode", func(t *testing.T) {
+		validDigest := strings.Repeat("ab", 32)
+		macOutFile := filepath.Join(tmp, "mac-signed.out")
+		out, err := runReleaseGate(t, map[string]string{
+			"MANUAL_DRAFT":             "true",
+			"MYGO_UPDATER_PRIVATE_KEY": "secret-key",
+			"GITHUB_OUTPUT":            macOutFile,
+		}, "check-macos-signing")
+		if err != nil {
+			t.Fatalf("signed macOS draft failed: %v\n%s", err, out)
+		}
+		if got := readKeyValueFile(t, macOutFile)["mode"]; got != "signed" {
+			t.Fatalf("macOS mode = %q, want signed", got)
+		}
+
+		andOutFile := filepath.Join(tmp, "android-signed.out")
+		out, err = runReleaseGate(t, map[string]string{
+			"MANUAL_DRAFT":                   "true",
+			"ANDROID_KEYSTORE_BASE64":        "ZHVtbXk=",
+			"MYGO_ANDROID_KEYSTORE_PASSWORD": "pw",
+			"MYGO_ANDROID_KEY_PASSWORD":      "pw",
+			"ANDROID_RELEASE_CERT_SHA256":    validDigest,
+			"GITHUB_OUTPUT":                  andOutFile,
+		}, "check-android-signing")
+		if err != nil {
+			t.Fatalf("signed Android draft failed: %v\n%s", err, out)
+		}
+		if got := readKeyValueFile(t, andOutFile)["mode"]; got != "signed" {
+			t.Fatalf("Android mode = %q, want signed", got)
+		}
+	})
+
+	t.Run("rehearsal artifact verification forbids update feeds and accepts installers", func(t *testing.T) {
+		macDir := filepath.Join(tmp, "rehearsal-macos")
+		writeFile(t, filepath.Join(macDir, "Folio-0.4.0.dmg"), []byte("dmg"))
+		out, err := runReleaseGate(t, map[string]string{
+			"VERSION":      "0.4.0",
+			"SIGNING_MODE": "rehearsal",
+		}, "verify-macos-artifacts", "--dir", macDir)
+		if err != nil {
+			t.Fatalf("rehearsal macOS artifact check failed: %v\n%s", err, out)
+		}
+
+		writeFile(t, filepath.Join(macDir, "update-darwin-arm64.json"), []byte(`{"version":"0.4.0"}`))
+		out, err = runReleaseGate(t, map[string]string{
+			"VERSION":      "0.4.0",
+			"SIGNING_MODE": "rehearsal",
+		}, "verify-macos-artifacts", "--dir", macDir)
+		if err == nil {
+			t.Fatalf("expected rehearsal macOS check to reject update manifest, got: %s", out)
+		}
+
+		distDir := filepath.Join(tmp, "rehearsal-dist")
+		writeFile(t, filepath.Join(distDir, "Folio-0.4.0.dmg"), []byte("dmg"))
+		writeFile(t, filepath.Join(distDir, "folio-0.4.0-android-arm64.apk"), []byte("apk"))
+		out, err = runReleaseGate(t, map[string]string{
+			"VERSION":      "0.4.0",
+			"IS_REHEARSAL": "true",
+		}, "verify-publish-artifacts", "--dir", distDir)
+		if err != nil {
+			t.Fatalf("rehearsal publish artifact check failed: %v\n%s", err, out)
+		}
+
+		writeFile(t, filepath.Join(distDir, "update-android.json"), []byte(`{"version":"0.4.0"}`))
+		out, err = runReleaseGate(t, map[string]string{
+			"VERSION":      "0.4.0",
+			"IS_REHEARSAL": "true",
+		}, "verify-publish-artifacts", "--dir", distDir)
+		if err == nil {
+			t.Fatalf("expected rehearsal publish check to reject update manifest, got: %s", out)
+		}
+	})
+}
+
+func TestReleaseGatesExistingPublishedTagIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	distDir := filepath.Join(tmp, "dist")
+	writeFile(t, filepath.Join(distDir, "Folio-0.4.0.dmg"), []byte("dmg"))
+	writeFile(t, filepath.Join(distDir, "Folio-0.4.0-darwin-arm64.tar.gz"), []byte("tar"))
+	writeFile(t, filepath.Join(distDir, "folio-0.4.0-android-arm64.apk"), []byte("apk"))
+	writeFile(t, filepath.Join(distDir, "update-darwin-arm64.json"), []byte(`{"version":"0.4.0"}`))
+	writeFile(t, filepath.Join(distDir, "update-android.json"), []byte(`{"version":"0.4.0"}`))
+
+	logFile := filepath.Join(tmp, "gh.log")
+	stubGH := filepath.Join(tmp, "gh")
+	writeExecutable(t, stubGH, `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$GH_LOG_FILE"
+if [ "$1" = "release" ] && [ "$2" = "view" ]; then
+  if [ "${GH_RELEASE_EXISTS:-false}" = "true" ]; then
+    printf '{"isDraft":%s}\n' "${GH_RELEASE_IS_DRAFT:-false}"
+    exit 0
+  fi
+  exit 1
+fi
+exit 0
+`)
+
+	t.Run("secretless rehearsal never invokes gh even when requested tag already exists as published release", func(t *testing.T) {
+		_ = os.Remove(logFile)
+		out, err := runReleaseGate(t, map[string]string{
+			"TAG":                 "v0.4.0",
+			"PRERELEASE":          "false",
+			"KEEP_DRAFT":          "true",
+			"IS_REHEARSAL":        "true",
+			"GH_BIN":              stubGH,
+			"GH_LOG_FILE":         logFile,
+			"GH_RELEASE_EXISTS":   "true",
+			"GH_RELEASE_IS_DRAFT": "false",
+		}, "publish-release", "--dir", distDir)
+		if err != nil {
+			t.Fatalf("rehearsal publish-release failed: %v\n%s", err, out)
+		}
+		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+			raw, _ := os.ReadFile(logFile)
+			t.Fatalf("expected rehearsal never to call gh, but saw calls:\n%s", string(raw))
+		}
+	})
+
+	t.Run("signed manual draft refuses to overwrite existing published tag", func(t *testing.T) {
+		_ = os.Remove(logFile)
+		out, err := runReleaseGate(t, map[string]string{
+			"TAG":                 "v0.4.0",
+			"PRERELEASE":          "false",
+			"KEEP_DRAFT":          "true",
+			"IS_REHEARSAL":        "false",
+			"GH_BIN":              stubGH,
+			"GH_LOG_FILE":         logFile,
+			"GH_RELEASE_EXISTS":   "true",
+			"GH_RELEASE_IS_DRAFT": "false",
+		}, "publish-release", "--dir", distDir)
+		if err == nil {
+			t.Fatalf("expected signed draft against published tag to fail closed, got: %s", out)
+		}
+		if !strings.Contains(out, "Refusing to overwrite existing published release v0.4.0") {
+			t.Fatalf("unexpected error output: %s", out)
+		}
+		raw, _ := os.ReadFile(logFile)
+		if strings.Contains(string(raw), "release upload") || strings.Contains(string(raw), "release edit") {
+			t.Fatalf("published release must not be mutated; gh calls:\n%s", string(raw))
+		}
+	})
+
+	t.Run("signed public release uploads payloads before update manifests and publishes", func(t *testing.T) {
+		_ = os.Remove(logFile)
+		out, err := runReleaseGate(t, map[string]string{
+			"TAG":               "v0.4.0",
+			"PRERELEASE":        "false",
+			"KEEP_DRAFT":        "false",
+			"IS_REHEARSAL":      "false",
+			"GH_BIN":            stubGH,
+			"GH_LOG_FILE":       logFile,
+			"GH_RELEASE_EXISTS": "false",
+		}, "publish-release", "--dir", distDir)
+		if err != nil {
+			t.Fatalf("signed public publish-release failed: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read gh log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 5 {
+			t.Fatalf("expected 5 gh calls (view, create, upload payloads, upload manifests, edit), got %d:\n%s", len(lines), string(raw))
+		}
+		if !strings.Contains(lines[2], "folio-0.4.0-android-arm64.apk") || strings.Contains(lines[2], "update-android.json") {
+			t.Errorf("expected payload upload first without manifests, got: %s", lines[2])
+		}
+		if !strings.Contains(lines[3], "update-android.json") || !strings.Contains(lines[3], "update-darwin-arm64.json") {
+			t.Errorf("expected manifest upload second, got: %s", lines[3])
+		}
+		if !strings.Contains(lines[4], "release edit v0.4.0 --draft=false") {
+			t.Errorf("expected final publish edit, got: %s", lines[4])
+		}
+	})
+}
+
+func TestReleaseGatesAndroidSignerPinningMock(t *testing.T) {
+	tmp := t.TempDir()
+	apkPath := filepath.Join(tmp, "folio-0.4.0-android-arm64.apk")
+	writeFile(t, apkPath, []byte("mock-apk"))
+
+	expectedDigest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	expectedColon := "01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF"
+	wrongDigest := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+	makeMockApksigner := func(name, output string) string {
+		bin := filepath.Join(tmp, name)
+		writeExecutable(t, bin, "#!/usr/bin/env bash\ncat <<'EOF'\n"+output+"\nEOF\n")
+		return bin
+	}
+
+	expectedBin := makeMockApksigner("apksigner-expected",
+		"Signer #1 certificate DN: CN=Folio Release, O=Folio\n"+
+			"Signer #1 certificate SHA-256 digest: "+expectedDigest)
+	wrongNonDebugBin := makeMockApksigner("apksigner-wrong",
+		"Signer #1 certificate DN: CN=Other Non-Debug, O=Other\n"+
+			"Signer #1 certificate SHA-256 digest: "+wrongDigest)
+	debugBin := makeMockApksigner("apksigner-debug",
+		"Signer #1 certificate DN: C=US, O=Android, CN=Android Debug\n"+
+			"Signer #1 certificate SHA-256 digest: "+expectedDigest)
+	multiSignerBin := makeMockApksigner("apksigner-multi",
+		"Signer #1 certificate DN: CN=Folio Release, O=Folio\n"+
+			"Signer #1 certificate SHA-256 digest: "+expectedDigest+"\n"+
+			"Signer #2 certificate DN: CN=Unexpected Extra, O=Extra\n"+
+			"Signer #2 certificate SHA-256 digest: "+wrongDigest)
+
+	cases := []struct {
+		name       string
+		bin        string
+		mode       string
+		expected   string
+		wantPass   bool
+		wantSubstr string
+	}{
+		{
+			name:     "expected signer passes (plain hex)",
+			bin:      expectedBin,
+			mode:     "signed",
+			expected: expectedDigest,
+			wantPass: true,
+		},
+		{
+			name:     "expected signer passes (colon-separated uppercase)",
+			bin:      expectedBin,
+			mode:     "signed",
+			expected: expectedColon,
+			wantPass: true,
+		},
+		{
+			name:       "wrong non-debug signer rejected",
+			bin:        wrongNonDebugBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "mismatch",
+		},
+		{
+			name:       "debug signer rejected even if digest matches",
+			bin:        debugBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "debug-signed",
+		},
+		{
+			name:       "missing expected digest rejected",
+			bin:        expectedBin,
+			mode:       "signed",
+			expected:   "",
+			wantPass:   false,
+			wantSubstr: "Missing required ANDROID_RELEASE_CERT_SHA256",
+		},
+		{
+			name:       "malformed expected digest rejected",
+			bin:        expectedBin,
+			mode:       "signed",
+			expected:   "not-a-valid-sha256",
+			wantPass:   false,
+			wantSubstr: "Malformed ANDROID_RELEASE_CERT_SHA256",
+		},
+		{
+			name:       "unexpected extra signer rejected",
+			bin:        multiSignerBin,
+			mode:       "signed",
+			expected:   expectedDigest,
+			wantPass:   false,
+			wantSubstr: "Expected exactly 1 release signer",
+		},
+		{
+			name:     "debug signer allowed in rehearsal mode",
+			bin:      debugBin,
+			mode:     "rehearsal",
+			expected: "",
+			wantPass: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runReleaseGate(t, map[string]string{
+				"SIGNING_MODE":                tc.mode,
+				"ANDROID_RELEASE_CERT_SHA256": tc.expected,
+				"APKSIGNER_BIN":               tc.bin,
+			}, "verify-android-apk", "--apk", apkPath)
+			if tc.wantPass && err != nil {
+				t.Fatalf("expected pass, got error: %v\n%s", err, out)
+			}
+			if !tc.wantPass && err == nil {
+				t.Fatalf("expected failure, got pass:\n%s", out)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(out, tc.wantSubstr) {
+				t.Fatalf("expected output containing %q, got:\n%s", tc.wantSubstr, out)
+			}
+		})
+	}
+}
+
+func findRealAndroidBuildTools() (apksignerBin, aapt2Bin, androidJar string) {
+	if p, err := exec.LookPath("apksigner"); err == nil {
+		apksignerBin = p
+	}
+	roots := []string{os.Getenv("ANDROID_HOME"), os.Getenv("ANDROID_SDK_ROOT"), "/opt/android-sdk"}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		if apksignerBin == "" {
+			matches, _ := filepath.Glob(filepath.Join(root, "build-tools", "*", "apksigner"))
+			if len(matches) > 0 {
+				apksignerBin = matches[len(matches)-1]
+			}
+		}
+		if androidJar == "" {
+			jars, _ := filepath.Glob(filepath.Join(root, "platforms", "android-*", "android.jar"))
+			if len(jars) > 0 {
+				androidJar = jars[len(jars)-1]
+			}
+		}
+	}
+	if apksignerBin != "" {
+		candidate := filepath.Join(filepath.Dir(apksignerBin), "aapt2")
+		if _, err := os.Stat(candidate); err == nil {
+			aapt2Bin = candidate
+		}
+	}
+	if aapt2Bin == "" {
+		if p, err := exec.LookPath("aapt2"); err == nil {
+			aapt2Bin = p
+		}
+	}
+	return apksignerBin, aapt2Bin, androidJar
+}
+
+func createMinimalUnsignedAPK(t *testing.T, aapt2Bin, androidJar, dir, outPath string) {
+	t.Helper()
+	manifestPath := filepath.Join(dir, "AndroidManifest.xml")
+	manifestXML := `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.folio.test"
+    android:versionCode="1"
+    android:versionName="0.4.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <application android:label="FolioTest" />
+</manifest>
+`
+	writeFile(t, manifestPath, []byte(manifestXML))
+	cmd := exec.Command(
+		aapt2Bin,
+		"link",
+		"--manifest", manifestPath,
+		"-I", androidJar,
+		"-o", outPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("aapt2 link failed: %v\n%s", err, string(out))
+	}
+}
+
+func generateKeystoreAndSignAPK(t *testing.T, keytoolBin, apksignerBin, aapt2Bin, androidJar, dir, name, dname string) (apkPath string, sha256Hex string) {
+	t.Helper()
+	ksPath := filepath.Join(dir, name+".jks")
+	cmd := exec.Command(
+		keytoolBin,
+		"-genkeypair",
+		"-v",
+		"-keystore", ksPath,
+		"-storepass", "changeit",
+		"-keypass", "changeit",
+		"-alias", "release",
+		"-keyalg", "RSA",
+		"-keysize", "2048",
+		"-validity", "10",
+		"-dname", dname,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("keytool genkeypair %s failed: %v\n%s", name, err, string(out))
+	}
+
+	unsignedAPK := filepath.Join(dir, name+"-unsigned.apk")
+	createMinimalUnsignedAPK(t, aapt2Bin, androidJar, dir, unsignedAPK)
+	apkPath = filepath.Join(dir, name+".apk")
+
+	signCmd := exec.Command(
+		apksignerBin,
+		"sign",
+		"--ks", ksPath,
+		"--ks-pass", "pass:changeit",
+		"--key-pass", "pass:changeit",
+		"--ks-key-alias", "release",
+		"--out", apkPath,
+		unsignedAPK,
+	)
+	if out, err := signCmd.CombinedOutput(); err != nil {
+		t.Fatalf("apksigner sign %s failed: %v\n%s", name, err, string(out))
+	}
+
+	verifyCmd := exec.Command(apksignerBin, "verify", "--print-certs", apkPath)
+	out, err := verifyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("apksigner verify %s failed: %v\n%s", name, err, string(out))
+	}
+	re := regexp.MustCompile(`(?m)^Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$`)
+	m := re.FindSubmatch(out)
+	if m == nil {
+		t.Fatalf("could not parse SHA-256 digest from apksigner output:\n%s", string(out))
+	}
+	return apkPath, strings.ToLower(string(m[1]))
+}
+
+func TestReleaseGatesAndroidSignerPinningRealApksigner(t *testing.T) {
+	keytoolBin, err := exec.LookPath("keytool")
+	if err != nil {
+		t.Skip("keytool not available")
+	}
+	apksignerBin, aapt2Bin, androidJar := findRealAndroidBuildTools()
+	if apksignerBin == "" || aapt2Bin == "" || androidJar == "" {
+		t.Skip("Android SDK build-tools (apksigner/aapt2/android.jar) not available")
+	}
+
+	tmp := t.TempDir()
+	trustedAPK, trustedSHA := generateKeystoreAndSignAPK(t, keytoolBin, apksignerBin, aapt2Bin, androidJar, tmp, "trusted", "CN=Folio Release, O=Folio")
+	otherAPK, otherSHA := generateKeystoreAndSignAPK(t, keytoolBin, apksignerBin, aapt2Bin, androidJar, tmp, "other-non-debug", "CN=Independent Signer, O=Other")
+	debugAPK, _ := generateKeystoreAndSignAPK(t, keytoolBin, apksignerBin, aapt2Bin, androidJar, tmp, "debug", "CN=Android Debug, O=Android, C=US")
+
+	if trustedSHA == otherSHA {
+		t.Fatalf("expected independent certificates to produce distinct digests")
+	}
+
+	// Format trustedSHA as colon-separated uppercase to test normalization too.
+	var colonParts []string
+	for i := 0; i < len(trustedSHA); i += 2 {
+		colonParts = append(colonParts, strings.ToUpper(trustedSHA[i:i+2]))
+	}
+	trustedColon := strings.Join(colonParts, ":")
+
+	t.Run("real expected signer passes", func(t *testing.T) {
+		out, err := runReleaseGate(t, map[string]string{
+			"SIGNING_MODE":                "signed",
+			"ANDROID_RELEASE_CERT_SHA256": trustedColon,
+			"APKSIGNER_BIN":               apksignerBin,
+		}, "verify-android-apk", "--apk", trustedAPK)
+		if err != nil {
+			t.Fatalf("expected trusted APK to pass: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("real independent non-debug signer rejected", func(t *testing.T) {
+		out, err := runReleaseGate(t, map[string]string{
+			"SIGNING_MODE":                "signed",
+			"ANDROID_RELEASE_CERT_SHA256": trustedSHA,
+			"APKSIGNER_BIN":               apksignerBin,
+		}, "verify-android-apk", "--apk", otherAPK)
+		if err == nil {
+			t.Fatalf("expected independent non-debug APK to be rejected, got:\n%s", out)
+		}
+	})
+
+	t.Run("real debug signer rejected in signed mode", func(t *testing.T) {
+		out, err := runReleaseGate(t, map[string]string{
+			"SIGNING_MODE":                "signed",
+			"ANDROID_RELEASE_CERT_SHA256": trustedSHA,
+			"APKSIGNER_BIN":               apksignerBin,
+		}, "verify-android-apk", "--apk", debugAPK)
+		if err == nil {
+			t.Fatalf("expected debug APK to be rejected, got:\n%s", out)
+		}
+	})
+
+	t.Run("real debug signer allowed in rehearsal mode", func(t *testing.T) {
+		out, err := runReleaseGate(t, map[string]string{
+			"SIGNING_MODE":  "rehearsal",
+			"APKSIGNER_BIN": apksignerBin,
+		}, "verify-android-apk", "--apk", debugAPK)
+		if err != nil {
+			t.Fatalf("expected debug APK to pass in rehearsal mode: %v\n%s", err, out)
+		}
+	})
+
+	// Also verify signed publish artifact gate with valid manifests.
+	t.Run("signed publish artifacts gate passes with complete valid bundle", func(t *testing.T) {
+		distDir := filepath.Join(tmp, "signed-dist")
+		writeFile(t, filepath.Join(distDir, "Folio-0.4.0-darwin-arm64.tar.gz"), []byte("tar"))
+		writeFile(t, filepath.Join(distDir, "folio-0.4.0-android-arm64.apk"), []byte("apk"))
+		darwinManifest, _ := json.Marshal(map[string]string{
+			"version":   "0.4.0",
+			"url":       "https://github.com/dongyu-will/folio/releases/download/v0.4.0/Folio-0.4.0-darwin-arm64.tar.gz",
+			"signature": "sig-base64",
+		})
+		androidManifest, _ := json.Marshal(map[string]string{
+			"version": "0.4.0",
+			"apkName": "folio-0.4.0-android-arm64.apk",
+		})
+		writeFile(t, filepath.Join(distDir, "update-darwin-arm64.json"), darwinManifest)
+		writeFile(t, filepath.Join(distDir, "update-android.json"), androidManifest)
+
+		out, err := runReleaseGate(t, map[string]string{
+			"VERSION":      "0.4.0",
+			"IS_REHEARSAL": "false",
+		}, "verify-publish-artifacts", "--dir", distDir)
+		if err != nil {
+			t.Fatalf("signed publish artifacts check failed: %v\n%s", err, out)
+		}
+	})
+}
