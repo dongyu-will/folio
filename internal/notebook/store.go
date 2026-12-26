@@ -293,16 +293,6 @@ func (s *Store) writeAllShards(library Library, dirty map[string]bool) error {
 	return s.writeIndex(makeIndexWithDeleted(library.Books, deleted))
 }
 
-func (s *Store) Import(path string) (ImportResult, error) {
-	return s.ImportWithOptions(path, ImportOptions{})
-}
-
-// ImportWithPreview publishes a read-only library snapshot for a new notebook
-// before loading its attachments. Only the completed import is saved.
-func (s *Store) ImportWithPreview(path string, preview func(ImportResult)) (ImportResult, error) {
-	return s.ImportWithOptions(path, ImportOptions{Preview: preview})
-}
-
 func (s *Store) ImportWithOptions(path string, opts ImportOptions) (ImportResult, error) {
 	if detectImportFormat(path) == ".pdf" {
 		return s.importPDF(path, opts)
@@ -921,17 +911,9 @@ func isDescendantNote(book Book, rootID, candidateID string) bool {
 	return false
 }
 
-// SaveNote persists edits by rewriting only the single target book shard.
-func (s *Store) SaveNote(bookID, noteID, title, body string) (Library, error) {
-	return s.saveNote(bookID, noteID, title, body, false, nil, nil, nil)
-}
-
-// SaveNoteWithMeta persists title/body plus optional color, tags, and parent move.
+// SaveNoteWithMeta persists title/body plus optional color, tags, and parent move
+// by rewriting only the single target book shard.
 func (s *Store) SaveNoteWithMeta(bookID, noteID, title, body string, color *int, tags []string, newParentID *string) (Library, error) {
-	return s.saveNote(bookID, noteID, title, body, true, color, tags, newParentID)
-}
-
-func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, color *int, tags []string, newParentID *string) (Library, error) {
 	title, err := validateNoteInput(title, body)
 	if err != nil {
 		return Library{}, err
@@ -981,23 +963,15 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 	n.TitleEdited = n.TitleEdited || n.Title != title
 	n.BodyEdited = n.BodyEdited || n.Body != body
 	n.Title, n.Body = title, body
-	if updateMeta {
-		n.Color = cloneColorPtr(color)
-		n.Tags = NormalizeTags(tags)
-		n.MetaEdited = true
-	}
+	n.Color = cloneColorPtr(color)
+	n.Tags = NormalizeTags(tags)
+	n.MetaEdited = true
 	n.UpdatedAt = max(now, n.UpdatedAt)
 	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
 		return Library{}, err
 	}
 	return s.read()
-}
-
-// AddNote appends a new child note under parentID (or root if empty) and
-// rewrites only that book's shard file.
-func (s *Store) AddNote(bookID, parentID, title, body string) (Library, string, error) {
-	return s.AddNoteWithMeta(bookID, parentID, title, body, nil, nil)
 }
 
 // AddNoteWithMeta appends a new child note with optional color and tags.

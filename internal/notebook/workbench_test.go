@@ -30,7 +30,7 @@ func TestWorkbookRenameDeleteAndImageExport(t *testing.T) {
 		{id: "child", title: "保留的子笔记", body: "正文"},
 	}
 	createTestMarginDB(t, db, "topic", "原名", notes, picture)
-	original, err := store.Import(db)
+	original, err := store.ImportWithOptions(db, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestWorkbookRenameDeleteAndImageExport(t *testing.T) {
 	db = filepath.Join(dir, "updated.marginnotes")
 	notes[3].body = "更新的正文"
 	createTestMarginDB(t, db, "topic", "来源的新名称", notes, picture)
-	updated, err := store.Import(db)
+	updated, err := store.ImportWithOptions(db, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestWorkbookRenameDeleteAndImageExport(t *testing.T) {
 	}
 
 	var output bytes.Buffer
-	if err := store.ExportMarkdownZIP(updated.BookID, &output); err != nil {
+	if _, err := store.ExportMarkdownZIPWithStats(updated.BookID, &output); err != nil {
 		t.Fatal(err)
 	}
 	archive, err := zip.NewReader(bytes.NewReader(output.Bytes()), int64(output.Len()))
@@ -125,7 +125,7 @@ func TestPackageAndStandalonePDFShareStorage(t *testing.T) {
 	if err := os.WriteFile(pkg, packageData.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	imported, err := store.Import(pkg)
+	imported, err := store.ImportWithOptions(pkg, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestPackageAndStandalonePDFShareStorage(t *testing.T) {
 	if err := os.WriteFile(pdfPath, pdf, 0600); err != nil {
 		t.Fatal(err)
 	}
-	standalone, err := store.Import(pdfPath)
+	standalone, err := store.ImportWithOptions(pdfPath, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

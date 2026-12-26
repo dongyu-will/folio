@@ -323,7 +323,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 
 		var calls int
 		var lastDownloaded, lastTotal int64
-		err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/folio.apk", dest, validHash, func(downloaded, total int64) {
+		_, _, err := downloadAPKToFileWithDigest(context.Background(), srv.Client(), srv.URL+"/folio.apk", dest, validHash, func(downloaded, total int64) {
 			calls++
 			if downloaded < lastDownloaded {
 				t.Errorf("progress went backwards: %d < %d", downloaded, lastDownloaded)
@@ -332,7 +332,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 			lastTotal = total
 		})
 		if err != nil {
-			t.Fatalf("downloadAPKToFile() error = %v", err)
+			t.Fatalf("downloadAPKToFileWithDigest() error = %v", err)
 		}
 		if calls < 2 {
 			t.Errorf("progress called %d times, want >= 2", calls)
@@ -363,7 +363,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 		dest := filepath.Join(dir, "folio-0.3.0.apk")
 		wrongHash := strings.Repeat("0", 64)
 
-		err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/folio.apk", dest, wrongHash, nil)
+		_, _, err := downloadAPKToFileWithDigest(context.Background(), srv.Client(), srv.URL+"/folio.apk", dest, wrongHash, nil)
 		if err == nil {
 			t.Fatal("expected SHA-256 mismatch error, got nil")
 		}
@@ -382,7 +382,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 	t.Run("non-HTTPS URL rejected", func(t *testing.T) {
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "folio.apk")
-		err := downloadAPKToFile(context.Background(), http.DefaultClient, "http://example.com/folio.apk", dest, "", nil)
+		_, _, err := downloadAPKToFileWithDigest(context.Background(), http.DefaultClient, "http://example.com/folio.apk", dest, "", nil)
 		if err == nil {
 			t.Fatal("expected error for non-HTTPS URL, got nil")
 		}
@@ -405,7 +405,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "folio.apk")
-		err := downloadAPKToFile(context.Background(), tlsSrv.Client(), tlsSrv.URL+"/redirect", dest, validHash, nil)
+		_, _, err := downloadAPKToFileWithDigest(context.Background(), tlsSrv.Client(), tlsSrv.URL+"/redirect", dest, validHash, nil)
 		if err == nil {
 			t.Fatal("expected error on HTTPS->HTTP downgrade redirect, got nil")
 		}
@@ -436,7 +436,7 @@ func TestDownloadAPKToFile(t *testing.T) {
 
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "oversized.apk")
-		err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/big.apk", dest, validHash, nil)
+		_, _, err := downloadAPKToFileWithDigest(context.Background(), srv.Client(), srv.URL+"/big.apk", dest, validHash, nil)
 		if err == nil {
 			t.Fatal("expected oversized download error, got nil")
 		}
@@ -1104,7 +1104,7 @@ func TestDownloadAPKStallTimeoutAndCancel(t *testing.T) {
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "stalled.apk")
 		start := time.Now()
-		err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/stalled.apk", dest, strings.Repeat("a", 64), nil)
+		_, _, err := downloadAPKToFileWithDigest(context.Background(), srv.Client(), srv.URL+"/stalled.apk", dest, strings.Repeat("a", 64), nil)
 		elapsed := time.Since(start)
 		if !errors.Is(err, errDownloadStalled) {
 			t.Fatalf("stalled download err = %v, want errDownloadStalled", err)
@@ -1141,7 +1141,7 @@ func TestDownloadAPKStallTimeoutAndCancel(t *testing.T) {
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "trickle.apk")
 		trickleSum := sha256.Sum256([]byte("chunk-1-chunk-2-chunk-3-chunk-4-chunk-5"))
-		if err := downloadAPKToFile(context.Background(), srv.Client(), srv.URL+"/trickle.apk", dest, hex.EncodeToString(trickleSum[:]), nil); err != nil {
+		if _, _, err := downloadAPKToFileWithDigest(context.Background(), srv.Client(), srv.URL+"/trickle.apk", dest, hex.EncodeToString(trickleSum[:]), nil); err != nil {
 			t.Fatalf("active trickling download failed: %v", err)
 		}
 		got, err := os.ReadFile(dest)
@@ -1181,7 +1181,7 @@ func TestDownloadAPKStallTimeoutAndCancel(t *testing.T) {
 
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "canceled.apk")
-		err := downloadAPKToFile(ctx, srv.Client(), srv.URL+"/canceled.apk", dest, strings.Repeat("a", 64), nil)
+		_, _, err := downloadAPKToFileWithDigest(ctx, srv.Client(), srv.URL+"/canceled.apk", dest, strings.Repeat("a", 64), nil)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled download err = %v, want context.Canceled", err)
 		}

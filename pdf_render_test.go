@@ -51,7 +51,7 @@ printf '{"count":12,"width":595,"height":842}\n'
 		t.Fatal(err)
 	}
 
-	slot := &darwinPDFSlot{idleTTL: time.Minute}
+	slot := &pdfDaemonSlot{idleTTL: time.Minute}
 	defer slot.close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

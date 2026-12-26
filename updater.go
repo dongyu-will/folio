@@ -1675,16 +1675,6 @@ func (p *updateProgressReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-func downloadAPKToFile(
-	ctx context.Context,
-	client *http.Client,
-	apkURL, destPath, expectedSHA256 string,
-	progress func(downloaded, total int64),
-) error {
-	_, _, err := downloadAPKToFileWithDigest(ctx, client, apkURL, destPath, expectedSHA256, progress)
-	return err
-}
-
 func downloadAPKToFileWithDigest(
 	ctx context.Context,
 	client *http.Client,

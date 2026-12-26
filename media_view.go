@@ -49,14 +49,6 @@ func (c *mediaThumbnailCache) getEntry(key mediaThumbnailKey) (mediaThumbnailEnt
 	return entry.Value.(mediaThumbnailEntry), true
 }
 
-func (c *mediaThumbnailCache) get(key mediaThumbnailKey) (*ui.Bitmap, bool) {
-	e, ok := c.getEntry(key)
-	if !ok {
-		return nil, false
-	}
-	return e.bitmap, true
-}
-
 func (c *mediaThumbnailCache) put(key mediaThumbnailKey, bitmap *ui.Bitmap, budget int64) {
 	c.putWithTime(key, bitmap, budget, time.Time{})
 }
@@ -331,11 +323,6 @@ func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string,
 		}
 		p.Fill(rect, pal.quiet.Alpha(alpha), 6)
 	}
-}
-
-func (a *workspace) mediaThumbnail(ref string, tier int) *ui.Bitmap {
-	bitmap, _, _ := a.mediaThumbnailState(ref, tier)
-	return bitmap
 }
 
 func (a *workspace) mediaThumbnailState(ref string, tier int) (*ui.Bitmap, time.Time, bool) {

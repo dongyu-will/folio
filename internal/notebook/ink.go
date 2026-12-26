@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
-	"errors"
 	"image"
 	"image/png"
 	"io"
@@ -18,8 +17,6 @@ const (
 	maxPKPoints       = 500_000
 	maxPooledCovBuf   = 1 << 20
 )
-
-var errInvalidPKDrawing = errors.New("invalid PencilKit drawing")
 
 type pkInk struct {
 	r, g, b, a float64
@@ -45,32 +42,6 @@ func encodeFastPNG(img image.Image) []byte {
 		return nil
 	}
 	return out.Bytes()
-}
-
-// renderPKDrawing parses an Apple PencilKit PKDrawing blob (raw or gzip-wrapped
-// "wrd\xf0" protobuf) and rasterizes all visible strokes into a transparent PNG.
-// This enables handwriting annotations on platforms without Apple PencilKit
-// (such as Android) as well as fallback rendering on desktop.
-func renderPKDrawing(data []byte, width, height, pixels int) []byte {
-	strokes, ok := parsePKDrawing(data)
-	if !ok || len(strokes) == 0 {
-		return nil
-	}
-	return renderPKStrokesPNG(strokes, float64(width), float64(height), pixels)
-}
-
-// renderPKDrawingImage parses an Apple PencilKit PKDrawing blob and rasterizes
-// all visible strokes directly into an *image.RGBA without PNG encoding.
-// Returns (nil, nil) for a valid drawing with zero visible strokes.
-func renderPKDrawingImage(raw []byte, width, height float64, pixels int) (*image.RGBA, error) {
-	strokes, ok := parsePKDrawing(raw)
-	if !ok {
-		return nil, errInvalidPKDrawing
-	}
-	if len(strokes) == 0 {
-		return nil, nil
-	}
-	return rasterizePKStrokes(strokes, width, height, pixels), nil
 }
 
 func pkCanvasLayout(strokes []pkStroke, width, height float64, pixels int) (rectX, rectY, scale float64, outW, outH int, ok bool) {
@@ -118,26 +89,6 @@ func pkCanvasLayout(strokes []pkStroke, width, height float64, pixels int) (rect
 		return 0, 0, 0, 0, 0, false
 	}
 	return rectX, rectY, scale, outW, outH, true
-}
-
-func rasterizePKStrokes(strokes []pkStroke, width, height float64, pixels int) *image.RGBA {
-	rectX, rectY, scale, outW, outH, ok := pkCanvasLayout(strokes, width, height, pixels)
-	if !ok {
-		return nil
-	}
-	canvas := image.NewRGBA(image.Rect(0, 0, outW, outH))
-	rasterizePKStrokesOnto(canvas, strokes, rectX, rectY, scale, outW, outH)
-	return canvas
-}
-
-// renderPKStrokesPNG rasterizes strokes into a fresh RGBA canvas and
-// immediately encodes to PNG using fast compression and a pooled encoder buffer.
-func renderPKStrokesPNG(strokes []pkStroke, width, height float64, pixels int) []byte {
-	canvas := rasterizePKStrokes(strokes, width, height, pixels)
-	if canvas == nil {
-		return nil
-	}
-	return encodeFastPNG(canvas)
 }
 
 // compositePKStrokesOnto rasterizes strokes directly onto an existing

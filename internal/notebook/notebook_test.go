@@ -138,7 +138,17 @@ func buildSyntheticPKDrawing(t *testing.T, gzipped bool) []byte {
 func TestPureGoPKDrawingRendering(t *testing.T) {
 	for _, gzipped := range []bool{false, true} {
 		data := buildSyntheticPKDrawing(t, gzipped)
-		out := renderPKDrawing(data, 100, 100, 100)
+		strokes, ok := parsePKDrawing(data)
+		if !ok || len(strokes) == 0 {
+			t.Fatalf("gzipped=%v: expected parsed strokes, ok=%v count=%d", gzipped, ok, len(strokes))
+		}
+		rectX, rectY, scale, outW, outH, ok := pkCanvasLayout(strokes, 100, 100, 100)
+		if !ok {
+			t.Fatalf("gzipped=%v: pkCanvasLayout failed", gzipped)
+		}
+		canvas := image.NewRGBA(image.Rect(0, 0, outW, outH))
+		rasterizePKStrokesOnto(canvas, strokes, rectX, rectY, scale, outW, outH)
+		out := encodeFastPNG(canvas)
 		if len(out) == 0 {
 			t.Fatalf("gzipped=%v: expected rendered PNG bytes", gzipped)
 		}
@@ -272,7 +282,7 @@ func TestImportMarginNotePaths(t *testing.T) {
 		{"package", pkgPath},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := NewStore(t.TempDir()).Import(tc.path)
+			result, err := NewStore(t.TempDir()).ImportWithOptions(tc.path, ImportOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -330,7 +340,7 @@ func TestShardedStoreMigrationAndSingleShardSave(t *testing.T) {
 	if err := os.Chtimes(book2Path, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
-	updated, err := store.SaveNote("hash1/topic1", "n1", "T1-edited", "B1-edited")
+	updated, err := store.SaveNoteWithMeta("hash1/topic1", "n1", "T1-edited", "B1-edited", nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,27 +373,27 @@ func TestTopicUpdatePreservesEditsAndUserNotes(t *testing.T) {
 	}, makePNG(t, 8, 8, 2))
 
 	store := NewStore(filepath.Join(tmp, "data"))
-	r1, err := store.Import(dbV1)
+	r1, err := store.ImportWithOptions(dbV1, ImportOptions{})
 	if err != nil || r1.Added != 1 {
 		t.Fatalf("v1 import failed: %+v, %v", r1, err)
 	}
 	// Locally edit n2 and add a custom child note under n1.
-	if _, err := store.SaveNote(r1.BookID, "n2", "我的标题2", "我的笔记2"); err != nil {
+	if _, err := store.SaveNoteWithMeta(r1.BookID, "n2", "我的标题2", "我的笔记2", nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	_, userNoteID, err := store.AddNote(r1.BookID, "n1", "自建补充", "手写总结")
+	_, userNoteID, err := store.AddNoteWithMeta(r1.BookID, "n1", "自建补充", "手写总结", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Re-importing the exact same v1 DB should report neither added nor updated.
-	rDup, err := store.Import(dbV1)
+	rDup, err := store.ImportWithOptions(dbV1, ImportOptions{})
 	if err != nil || rDup.Added != 0 || rDup.Updated != 0 {
 		t.Fatalf("duplicate import should be no-op: added=%d updated=%d err=%v", rDup.Added, rDup.Updated, err)
 	}
 
 	// Importing updated v2 DB with same topic UUID must update in place.
-	r2, err := store.Import(dbV2)
+	r2, err := store.ImportWithOptions(dbV2, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,11 +438,11 @@ func TestDeleteBookAndMediaGC(t *testing.T) {
 	createTestMarginDB(t, db2, "T2", "Book2", []struct{ id, title, body, parent, links string }{{id: "n2", title: "N2", body: "B2"}}, exclusiveImg)
 
 	store := NewStore(filepath.Join(tmp, "store"))
-	r1, err := store.Import(db1)
+	r1, err := store.ImportWithOptions(db1, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r2, err := store.Import(db2)
+	r2, err := store.ImportWithOptions(db2, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +489,7 @@ func TestConnectNotesCycleAndZipValidationAndMarkdown(t *testing.T) {
 			{ID: "b", Title: "子节点", Blocks: []ContentBlock{{Text: "块正文"}}},
 		},
 	}
-	md := string(book.Markdown())
+	md := string(book.markdown(nil))
 	for _, want := range []string{"# 测试书", "## 节点[1]", "正文内容", "- [子节点](#note-2)", "块正文"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("markdown missing %q:\n%s", want, md)
@@ -515,9 +525,33 @@ func TestConnectNotesCycleAndZipValidationAndMarkdown(t *testing.T) {
 	_ = zw.Close()
 	_ = f.Close()
 	multiStore := NewStore(filepath.Join(tmp, "multi-store"))
-	multiRes, err := multiStore.Import(multiPkg)
+	multiRes, err := multiStore.ImportWithOptions(multiPkg, ImportOptions{})
 	if err != nil || multiRes.Added != 2 || len(multiRes.Library.Books) != 2 {
 		t.Fatalf("expected 2 books imported from multi-db .marginpkg, got res=%+v err=%v", multiRes, err)
+	}
+}
+
+func TestBookMarkdownPreservesMathAndFigra(t *testing.T) {
+	body := "公式 $e^{i\\pi}+1=0$。\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n\n```figra\nrange x -2..2 y -1..4\nf(x) = x^2\n```"
+	book := Book{
+		ID:    "md-book",
+		Title: "数学导论",
+		Roots: []string{"n1"},
+		Notes: []Note{
+			{ID: "n1", Title: "微积分", Body: body},
+		},
+	}
+
+	md := string(book.markdown(nil))
+	for _, want := range []string{
+		"$e^{i\\pi}+1=0$",
+		"\\int_0^1 x^2\\,dx = \\frac{1}{3}",
+		"```figra",
+		"f(x) = x^2",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("exported markdown missing %q:\n%s", want, md)
+		}
 	}
 }
 
@@ -593,7 +627,7 @@ func TestImportExtensionlessMagicByteFallback(t *testing.T) {
 
 	// Import extensionless .marginpkg -> must import notes AND embedded PDF documents.
 	storePkg := NewStore(filepath.Join(tmp, "store-pkg"))
-	resPkg, err := storePkg.Import(extlessPkg)
+	resPkg, err := storePkg.ImportWithOptions(extlessPkg, ImportOptions{})
 	if err != nil {
 		t.Fatalf("extensionless .marginpkg import failed: %v", err)
 	}
@@ -606,26 +640,26 @@ func TestImportExtensionlessMagicByteFallback(t *testing.T) {
 
 	// Import unrecognized .bin .marginpkg.
 	storeBin := NewStore(filepath.Join(tmp, "store-bin"))
-	resBin, err := storeBin.Import(binPkg)
+	resBin, err := storeBin.ImportWithOptions(binPkg, ImportOptions{})
 	if err != nil || resBin.Added != 1 || len(resBin.Library.Books[0].Documents) != 1 {
 		t.Fatalf(".bin .marginpkg import failed: res=%+v err=%v", resBin, err)
 	}
 
 	// Import extensionless .marginnotes.
 	storeDB := NewStore(filepath.Join(tmp, "store-db"))
-	resDB, err := storeDB.Import(extlessDB)
+	resDB, err := storeDB.ImportWithOptions(extlessDB, ImportOptions{})
 	if err != nil || resDB.Added != 1 || len(resDB.Library.Books[0].Notes) != 1 {
 		t.Fatalf("extensionless .marginnotes import failed: res=%+v err=%v", resDB, err)
 	}
 
 	// Import extensionless .pdf.
-	resPDF, err := storeDB.Import(extlessPDF)
+	resPDF, err := storeDB.ImportWithOptions(extlessPDF, ImportOptions{})
 	if err != nil || resPDF.Added != 1 || !strings.HasPrefix(resPDF.BookID, "pdf-") {
 		t.Fatalf("extensionless .pdf import failed: res=%+v err=%v", resPDF, err)
 	}
 
 	// Invalid extensionless file still fails cleanly.
-	if _, err := storeDB.Import(extlessBad); err == nil || !strings.Contains(err.Error(), ".marginpkg") {
+	if _, err := storeDB.ImportWithOptions(extlessBad, ImportOptions{}); err == nil || !strings.Contains(err.Error(), ".marginpkg") {
 		t.Fatalf("expected clean rejection for invalid extensionless file, got %v", err)
 	}
 }
@@ -639,7 +673,7 @@ func TestReimportSkipsExistingMediaFilesOnDisk(t *testing.T) {
 	}, img)
 
 	store := NewStore(filepath.Join(tmp, "store"))
-	first, err := store.Import(dbPath)
+	first, err := store.ImportWithOptions(dbPath, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +688,7 @@ func TestReimportSkipsExistingMediaFilesOnDisk(t *testing.T) {
 	}
 
 	// 1. No-op re-import must skip rewriting the existing media file.
-	second, err := store.Import(dbPath)
+	second, err := store.ImportWithOptions(dbPath, ImportOptions{})
 	if err != nil || second.Added != 0 || second.Updated != 0 {
 		t.Fatalf("unexpected no-op re-import result: added=%d updated=%d err=%v", second.Added, second.Updated, err)
 	}
@@ -673,7 +707,7 @@ func TestReimportSkipsExistingMediaFilesOnDisk(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	upgraded, err := store.Import(dbPath)
+	upgraded, err := store.ImportWithOptions(dbPath, ImportOptions{})
 	if err != nil || upgraded.Updated != 1 {
 		t.Fatalf("unexpected upgrade re-import result: updated=%d err=%v", upgraded.Updated, err)
 	}

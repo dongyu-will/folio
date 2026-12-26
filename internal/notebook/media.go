@@ -633,12 +633,6 @@ func unarchive(data []byte) any {
 	return decode(archive.Top["root"], 0)
 }
 
-func (m *mediaImport) attach(n *Note, clipData, noteData []byte) bool {
-	clip, _ := unarchive(clipData).(map[string]any)
-	blocks, _ := unarchive(noteData).([]any)
-	return m.attachParsed(n, clip, blocks)
-}
-
 func (m *mediaImport) attachParsed(n *Note, clip map[string]any, blocks []any) bool {
 	return attachNoteContent(n, clip, blocks, m.savePicture)
 }

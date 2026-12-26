@@ -128,21 +128,6 @@ func (a *workspace) takeNextImport() (queuedImport, bool) {
 	return item, true
 }
 
-func (a *workspace) popImportPath() (string, bool) {
-	item, ok := a.popImport()
-	return item.path, ok
-}
-
-func (a *workspace) takeDownloadsPending() bool {
-	a.importMu.Lock()
-	defer a.importMu.Unlock()
-	if !a.downloadsPending {
-		return false
-	}
-	a.downloadsPending = false
-	return true
-}
-
 func (a *workspace) startDownloadPoll() bool {
 	a.importMu.Lock()
 	defer a.importMu.Unlock()

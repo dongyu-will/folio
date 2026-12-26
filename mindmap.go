@@ -1214,11 +1214,6 @@ func (a *workspace) measureCardCached(n notebook.Note, fixedWidth float32, depth
 	return m
 }
 
-func (a *workspace) mapNodes(_ float32) ([]mapNode, int) {
-	nodes, _, picked := a.mapLayout()
-	return nodes, picked
-}
-
 func (a *workspace) mapLayout() ([]mapNode, []boardSection, int) {
 	fullTrail := a.currentTrail()
 	a.ensureExpanded(fullTrail)

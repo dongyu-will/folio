@@ -10,10 +10,6 @@ import (
 	"strings"
 )
 
-func (book Book) Markdown() []byte {
-	return book.markdown(nil)
-}
-
 func (book Book) markdown(imageLink func(string) string) []byte {
 	var text strings.Builder
 	addImage := func(ref string) {
@@ -92,11 +88,6 @@ func SanitizeName(title string) string {
 		return "Folio"
 	}
 	return name
-}
-
-func (s *Store) ExportMarkdownZIP(bookID string, out io.Writer) error {
-	_, err := s.ExportMarkdownZIPWithStats(bookID, out)
-	return err
 }
 
 func (s *Store) ExportMarkdownZIPWithStats(bookID string, out io.Writer) (int, error) {

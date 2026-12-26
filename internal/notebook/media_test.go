@@ -69,7 +69,7 @@ func TestImportRecoversFormulaExcerptWithoutOverwritingEdits(t *testing.T) {
 
 	dir := t.TempDir()
 	store := NewStore(dir)
-	result, err := store.Import(file)
+	result, err := store.ImportWithOptions(file, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestImportRecoversFormulaExcerptWithoutOverwritingEdits(t *testing.T) {
 	if err != nil || !bytes.Equal(saved, original.Bytes()) {
 		t.Fatal("stored image differs from the original")
 	}
-	if _, err := store.SaveNote(result.BookID, "note", "已编辑", "我的笔记"); err != nil {
+	if _, err := store.SaveNoteWithMeta(result.BookID, "note", "已编辑", "我的笔记", nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate the pre-attachment library format before repeating the import.
@@ -94,7 +94,7 @@ func TestImportRecoversFormulaExcerptWithoutOverwritingEdits(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	repeated, err := store.Import(file)
+	repeated, err := store.ImportWithOptions(file, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestImportMarginNoteColorsFoldAndDummyFilter(t *testing.T) {
 	}
 
 	store := NewStore(t.TempDir())
-	res, err := store.Import(file)
+	res, err := store.ImportWithOptions(file, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +430,7 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 
 	storeDir := filepath.Join(tmp, "store")
 	store := NewStore(storeDir)
-	res, err := store.Import(pkgPath)
+	res, err := store.ImportWithOptions(pkgPath, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +522,7 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 	}
 
 	// Simulate v4 -> v5 RecoverMedia upgrade while preserving local edits and cleaning stale ghosts!
-	if _, err := store.SaveNote(res.BookID, "QA-1", "我修改的标题", "我修改的正文"); err != nil {
+	if _, err := store.SaveNoteWithMeta(res.BookID, "QA-1", "我修改的标题", "我修改的正文", qa.Color, qa.Tags, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.update(func(l *Library) (bool, error) {
@@ -657,7 +657,8 @@ func TestMergedLinkNoteAndPicNoteBlocks(t *testing.T) {
 
 	var n Note
 	n.ID = "HOST-1"
-	m.attach(&n, nil, notesBlob)
+	blocks, _ := unarchive(notesBlob).([]any)
+	m.attachParsed(&n, nil, blocks)
 
 	if len(n.Links) != 2 || n.Links[0] != "MERGED-1" || n.Links[1] != "MERGED-2" {
 		t.Fatalf("expected 2 merged links, got %v", n.Links)
@@ -821,14 +822,14 @@ func TestImportDecouplesSQLiteCursorFromSlowInkRendering(t *testing.T) {
 	}
 
 	// Mock ink renderer sleeps 300ms per call (> 120ms sqliteReadTimeout).
-	// If media.attach ran inside the SQLite cursor loop, this would deterministically fail with context deadline exceeded.
+	// If media.attachParsed ran inside the SQLite cursor loop, this would deterministically fail with context deadline exceeded.
 	renderLog := filepath.Join(tmp, "renders.log")
 	mockInk := writeMockInkRenderer(t, tmp, renderLog, "0.3", makePNG(t, 32, 16, 5))
 	store := NewStore(filepath.Join(tmp, "store"))
 	store.SetInkRenderer(mockInk)
 
 	var previewID string
-	res, err := store.ImportWithPreview(dbPath, func(preview ImportResult) {
+	res, err := store.ImportWithOptions(dbPath, ImportOptions{Preview: func(preview ImportResult) {
 		previewID = preview.BookID
 		if len(preview.Library.Books) != 1 || len(preview.Library.Books[0].Notes) != 2 {
 			t.Fatalf("preview lost notes, including the ink-only child: %+v", preview.Library.Books)
@@ -845,7 +846,7 @@ func TestImportDecouplesSQLiteCursorFromSlowInkRendering(t *testing.T) {
 		if library, err := store.Read(); err != nil || len(library.Books) != 0 {
 			t.Fatalf("unfinished preview persisted in library: %+v, %v", library, err)
 		}
-	})
+	}})
 	if err != nil {
 		t.Fatalf("expected import to succeed after SQLite closed before slow ink rendering, got: %v", err)
 	}
@@ -953,7 +954,7 @@ func TestImportMemoizesDuplicatePKDrawingsAndSkipsEmptyDrawings(t *testing.T) {
 	store := NewStore(filepath.Join(tmp, "store"))
 	store.SetInkRenderer(mockInk)
 
-	res, err := store.Import(dbPath)
+	res, err := store.ImportWithOptions(dbPath, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -994,19 +995,24 @@ func TestImportMemoizesDuplicatePKDrawingsAndSkipsEmptyDrawings(t *testing.T) {
 func TestDirectRGBACompositingOverBaseClip(t *testing.T) {
 	pk := buildSyntheticPKDrawing(t, false)
 
-	// 1. Direct renderPKDrawingImage API contract.
-	rgba, err := renderPKDrawingImage(pk, 100, 100, 100)
-	if err != nil || rgba == nil {
-		t.Fatalf("renderPKDrawingImage failed: rgba=%v err=%v", rgba, err)
+	// 1. Direct parsePKDrawing + pkCanvasLayout + compositePKStrokesOnto API contract.
+	strokes, ok := parsePKDrawing(pk)
+	if !ok || len(strokes) == 0 {
+		t.Fatalf("parsePKDrawing failed: ok=%v strokes=%d", ok, len(strokes))
 	}
-	if rgba.Bounds().Dx() != 100 || rgba.Bounds().Dy() != 100 {
-		t.Fatalf("unexpected RGBA bounds: %v", rgba.Bounds())
+	_, _, _, outW, outH, ok := pkCanvasLayout(strokes, 100, 100, 100)
+	if !ok || outW != 100 || outH != 100 {
+		t.Fatalf("unexpected pkCanvasLayout: ok=%v size=%dx%d", ok, outW, outH)
 	}
-	if emptyRGBA, err := renderPKDrawingImage(buildEmptyPKDrawing(t, false, false), 100, 100, 100); err != nil || emptyRGBA != nil {
-		t.Fatalf("expected (nil, nil) for 0-stroke PKDrawing, got rgba=%v err=%v", emptyRGBA, err)
+	rgba := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	if !compositePKStrokesOnto(rgba, strokes, 100, 100, 100) {
+		t.Fatal("compositePKStrokesOnto returned false for valid strokes")
 	}
-	if _, err := renderPKDrawingImage([]byte("not-a-pkdrawing"), 100, 100, 100); err == nil {
-		t.Fatal("expected error for invalid PKDrawing bytes")
+	if emptyStrokes, ok := parsePKDrawing(buildEmptyPKDrawing(t, false, false)); !ok || len(emptyStrokes) != 0 {
+		t.Fatalf("expected (empty, true) for 0-stroke PKDrawing, got len=%d ok=%v", len(emptyStrokes), ok)
+	}
+	if _, ok := parsePKDrawing([]byte("not-a-pkdrawing")); ok {
+		t.Fatal("expected parsePKDrawing to fail for invalid PKDrawing bytes")
 	}
 
 	// 2. Build a solid blue (#0080ff) 100x100 base clip PNG and composite ink directly over it
@@ -1139,7 +1145,7 @@ func TestSharedCompositedDrawingProducesSingleDeterministicMediaHash(t *testing.
 
 	storeDir := filepath.Join(tmp, "store")
 	store := NewStore(storeDir)
-	res, err := store.Import(dbPath)
+	res, err := store.ImportWithOptions(dbPath, ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

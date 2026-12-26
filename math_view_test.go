@@ -192,30 +192,6 @@ func TestInvalidFigraDSLRendersErrorCardSafely(t *testing.T) {
 	})
 }
 
-func TestBookMarkdownPreservesMathAndFigra(t *testing.T) {
-	body := "公式 $e^{i\\pi}+1=0$。\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n\n```figra\nrange x -2..2 y -1..4\nf(x) = x^2\n```"
-	book := notebook.Book{
-		ID:    "md-book",
-		Title: "数学导论",
-		Roots: []string{"n1"},
-		Notes: []notebook.Note{
-			{ID: "n1", Title: "微积分", Body: body},
-		},
-	}
-
-	md := string(book.Markdown())
-	for _, want := range []string{
-		"$e^{i\\pi}+1=0$",
-		"\\int_0^1 x^2\\,dx = \\frac{1}{3}",
-		"```figra",
-		"f(x) = x^2",
-	} {
-		if !strings.Contains(md, want) {
-			t.Fatalf("exported markdown missing %q:\n%s", want, md)
-		}
-	}
-}
-
 func TestCurrencyRichSpansPreserveFormattingAndTallMathMeasure(t *testing.T) {
 	store := notebook.NewStore(t.TempDir())
 	blk := notebook.ContentBlock{

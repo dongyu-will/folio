@@ -384,7 +384,7 @@ func TestBatch2InlineBookRename(t *testing.T) {
 	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
 		t.Fatalf("write sample pdf: %v", err)
 	}
-	res, err := store.Import(tmpPDF)
+	res, err := store.ImportWithOptions(tmpPDF, notebook.ImportOptions{})
 	if err != nil {
 		t.Fatalf("seed book via import: %v", err)
 	}

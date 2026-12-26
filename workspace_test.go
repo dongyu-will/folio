@@ -43,7 +43,7 @@ func TestSharedDAGNodeKeepsClickedBranchTrail(t *testing.T) {
 		t.Fatalf("selecting graph node must not overwrite scope, got %q", app.scope)
 	}
 
-	nodes, picked := app.mapNodes(600)
+	nodes, _, picked := app.mapLayout()
 	if !slices.Equal(mapNodeTrail(nodes, picked), branch2Trail) {
 		t.Fatalf("mindmap jumped branches: picked trail=%v", mapNodeTrail(nodes, picked))
 	}
@@ -122,8 +122,12 @@ func TestImportQueueThreadSafety(t *testing.T) {
 			for range 50 {
 				app.enqueueImport("/tmp/a.marginpkg")
 				app.notifyDownloadsReady()
-				_, _ = app.popImportPath()
-				_ = app.takeDownloadsPending()
+				_, _ = app.popImport()
+				if app.startDownloadPoll() {
+					app.importMu.Lock()
+					app.downloadsPolling = false
+					app.importMu.Unlock()
+				}
 			}
 		}()
 	}
@@ -191,7 +195,7 @@ func TestResolveImportArgsAndEnqueueDedup(t *testing.T) {
 	if len(app.importPaths) != 1 || app.importPaths[0].path != filepath.Clean(bundleDir) {
 		t.Fatalf("expected only bundle directory in manual queue, got %+v", app.importPaths)
 	}
-	_, _ = app.popImportPath()
+	_, _ = app.popImport()
 
 	// Exact trailing spaces must be preserved for filesystem open while Clean dedup still works.
 	trailingSpacePath := filepath.Join(wd, "notes", "deck.pdf ")
@@ -208,7 +212,7 @@ func TestResolveImportArgsAndEnqueueDedup(t *testing.T) {
 	if len(app.importPaths) != 2 {
 		t.Fatalf("expected queued path deduplication to keep 2 distinct items, got %d (%v)", len(app.importPaths), app.importPaths)
 	}
-	_, _ = app.popImportPath() // drain trailingSpacePath
+	_, _ = app.popImport() // drain trailingSpacePath
 
 	item, ok := app.takeNextImport()
 	if !ok || item.path != dupPath {

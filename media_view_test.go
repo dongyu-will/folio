@@ -19,13 +19,13 @@ func TestThumbnailCacheEvictsLeastRecentlyUsedByBytes(t *testing.T) {
 	const budget = 1100
 	cache.put(keys[0], bitmap, budget)
 	cache.put(keys[1], bitmap, budget)
-	cache.get(keys[0])
+	cache.getEntry(keys[0])
 	cache.put(keys[2], bitmap, budget)
-	if _, ok := cache.get(keys[1]); ok {
+	if _, ok := cache.getEntry(keys[1]); ok {
 		t.Fatal("least recently used thumbnail was kept")
 	}
 	for _, key := range []mediaThumbnailKey{keys[0], keys[2]} {
-		if got, ok := cache.get(key); !ok || got != bitmap {
+		if got, ok := cache.getEntry(key); !ok || got.bitmap != bitmap {
 			t.Fatalf("recent thumbnail %v was evicted", key)
 		}
 	}
@@ -52,7 +52,7 @@ func TestMediaThumbnailAndOriginalUseSeparateSizes(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	thumbnail := app.mediaThumbnail(ref, 0)
+	thumbnail, _, _ := app.mediaThumbnailState(ref, 0)
 	if thumbnail == nil {
 		t.Fatal("thumbnail failed to load")
 	}
@@ -66,7 +66,7 @@ func TestMediaThumbnailAndOriginalUseSeparateSizes(t *testing.T) {
 	if w, h := original.Size(); w != 1200 || h != 600 {
 		t.Fatalf("original dimensions = %dx%d", w, h)
 	}
-	if got := app.mediaThumbnail(ref, 0); got != thumbnail {
+	if got, _, _ := app.mediaThumbnailState(ref, 0); got != thumbnail {
 		t.Fatal("opening the original replaced the thumbnail")
 	}
 }

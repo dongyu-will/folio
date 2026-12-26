@@ -71,8 +71,6 @@ type pdfDaemonRequest struct {
 
 const pdfBackgroundPoolSize = 3
 
-type darwinPDFSlot = pdfDaemonSlot
-
 type pdfDaemonSlot struct {
 	mu           sync.Mutex
 	rendererPath string
