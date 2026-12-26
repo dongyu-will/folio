@@ -787,11 +787,10 @@ func TestMergeBooksForSyncKeepsReimportedLocalMetadataEdit(t *testing.T) {
 	remote := seededBook
 
 	editedCol := 5
-	lib, err := store.SaveNoteWithMeta(seededBook.ID, "n1", "牛顿第二定律", "F = ma", &editedCol, []string{"重点", "同步"}, nil)
+	local, err := store.SaveNoteWithMeta(seededBook.ID, "n1", "牛顿第二定律", "F = ma", &editedCol, []string{"重点", "同步"}, nil)
 	if err != nil {
 		t.Fatalf("SaveNoteWithMeta failed: %v", err)
 	}
-	local := lib.Books[0]
 
 	incomingCol := 3
 	incoming := Book{

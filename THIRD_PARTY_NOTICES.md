@@ -116,3 +116,11 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE FONT SOFTWARE.
+
+---
+
+## 5. Studia icons
+- Source: [studia-ui/icons, d18aa42](https://github.com/dongyu-will/studia/tree/d18aa42eef7e05271609ad2f3fa2ce1a52a3baaf/src/icons)
+- Adapted for native SVG rendering in `theme.go` from `content.tsx` (file-text, toc, image), `workflow.tsx` (split-view, stack-view), `practice.tsx` (scratchpad, note), `workspace.tsx` (layout-grid, shortcut), `core.tsx` (copy), `navigation.tsx` (filter), `utility.tsx` (sun, moon, database), `ui.tsx` (link), `study.tsx` (target) and `status.tsx` (info). The monitor is adapted from `playground/src/ChromeIcons.tsx`.
+- Copyright (c) 2026 Studia Contributors
+- License: [MIT](resources/THIRD_PARTY_NOTICES.txt)
