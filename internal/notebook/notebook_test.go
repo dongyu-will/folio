@@ -344,8 +344,8 @@ func TestShardedStoreMigrationAndSingleShardSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.Books[0].Notes[0].Title != "T1-edited" || !updated.Books[0].Notes[0].TitleEdited {
-		t.Fatalf("save did not persist edited title: %+v", updated.Books[0].Notes[0])
+	if updated.Notes[0].Title != "T1-edited" || !updated.Notes[0].TitleEdited {
+		t.Fatalf("save did not persist edited title: %+v", updated.Notes[0])
 	}
 	info, err := os.Stat(book2Path)
 	if err != nil {

@@ -383,11 +383,10 @@ func TestSaveAndAddNoteWithMetaAndReparent(t *testing.T) {
 	// Move c1 under p2 with updated color 7 and tags.
 	c7 := 7
 	newParent := "p2"
-	lib, err := store.SaveNoteWithMeta(book.ID, "c1", "子节点-改", "正文-改", &c7, []string{"#重点", "高数", "重点"}, &newParent)
+	b, err := store.SaveNoteWithMeta(book.ID, "c1", "子节点-改", "正文-改", &c7, []string{"#重点", "高数", "重点"}, &newParent)
 	if err != nil {
 		t.Fatalf("SaveNoteWithMeta failed: %v", err)
 	}
-	b := lib.Books[0]
 	n := b.Notes[indexNote(&b, "c1")]
 	if !n.MetaEdited || n.Color == nil || *n.Color != 7 || !slices.Equal(n.Tags, []string{"重点", "高数"}) {
 		t.Fatalf("unexpected note meta: %+v", n)
@@ -401,11 +400,10 @@ func TestSaveAndAddNoteWithMetaAndReparent(t *testing.T) {
 
 	// Add child with meta under p2.
 	c3 := 3
-	lib2, newID, err := store.AddNoteWithMeta(book.ID, "p2", "新增卡片", "内容", &c3, []string{"新增"})
+	b2, newID, err := store.AddNoteWithMeta(book.ID, "p2", "新增卡片", "内容", &c3, []string{"新增"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b2 := lib2.Books[0]
 	added := b2.Notes[indexNote(&b2, newID)]
 	if added.Color == nil || *added.Color != 3 || !slices.Equal(added.Tags, []string{"新增"}) {
 		t.Fatalf("unexpected added note meta: %+v", added)
@@ -429,7 +427,7 @@ func TestAddExcerptNotePersistsClipAndGCCleansUp(t *testing.T) {
 
 	clipPNG := makePNG(t, 24, 16, 2)
 	rect := HighlightRect{Page: 3, X: 0.15, Y: 0.25, W: 0.4, H: 0.2}
-	lib, noteID, err := store.AddExcerptNote(book.ID, ExcerptNoteInput{
+	b, noteID, err := store.AddExcerptNote(book.ID, ExcerptNoteInput{
 		ParentID:  "p1",
 		BookMD5:   "doc-hash-1",
 		BookTitle: "高等数学",
@@ -443,7 +441,6 @@ func TestAddExcerptNotePersistsClipAndGCCleansUp(t *testing.T) {
 	if !strings.HasPrefix(noteID, userNotePrefix) {
 		t.Fatalf("expected user- prefix, got %q", noteID)
 	}
-	b := lib.Books[0]
 	n := b.Notes[indexNote(&b, noteID)]
 	if n.Title != "第 3 页摘录" || n.Page == nil || *n.Page != 3 || n.Clip == "" || n.BookMD5 != "doc-hash-1" || n.BookTitle != "高等数学" {
 		t.Fatalf("unexpected excerpt note fields: %+v", n)

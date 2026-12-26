@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo"
 )
 
 func TestCompareSemver(t *testing.T) {
@@ -1637,4 +1638,192 @@ func TestAndroidKotlinBridgeContracts(t *testing.T) {
 	if !(actIdx < guardIdx && guardIdx < surfIdx) {
 		t.Fatalf("expected EVENT_ACTIVITY_RESUMED before !surfaceLost guard and EVENT_SURFACE_RESUMED after it (act=%d guard=%d surf=%d)", actIdx, guardIdx, surfIdx)
 	}
+}
+
+func TestCheckAppUpdateDarwinMyGoErrorDoesNotFallback(t *testing.T) {
+	t.Run("darwin with mygo enabled returns mygo error without GitHub fallback", func(t *testing.T) {
+		wantErr := errors.New(`mygo: checking for updates: Get "https://github.com/dongyu-will/folio/releases/latest/download/update-darwin-arm64.json": HTTP 503`)
+		githubCalls := 0
+		androidCalls := 0
+
+		info, err := checkAppUpdateWith(
+			context.Background(),
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				return nil, wantErr
+			},
+			func(context.Context) (*updateInfo, error) {
+				androidCalls++
+				return &updateInfo{Version: "9.9.9"}, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return &updateInfo{Version: "0.9.0", ReleaseURL: folioReleasesURL}, nil
+			},
+		)
+		if info != nil {
+			t.Fatalf("expected nil updateInfo on mygo error, got %+v", info)
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
+		}
+		if githubCalls != 0 {
+			t.Fatalf("expected checkGitHubRelease not to be called, got %d calls", githubCalls)
+		}
+		if androidCalls != 0 {
+			t.Fatalf("expected checkAndroidUpdate not to be called, got %d calls", androidCalls)
+		}
+	})
+
+	t.Run("darwin with mygo enabled returns ctx error on cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		githubCalls := 0
+
+		info, err := checkAppUpdateWith(
+			ctx,
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				return nil, errors.New("wrapped cancel")
+			},
+			func(context.Context) (*updateInfo, error) {
+				t.Fatal("androidCheck must not be called on darwin")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return nil, nil
+			},
+		)
+		if info != nil {
+			t.Fatalf("expected nil updateInfo, got %+v", info)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if githubCalls != 0 {
+			t.Fatalf("expected 0 github fallback calls, got %d", githubCalls)
+		}
+	})
+
+	t.Run("darwin with mygo enabled returns signed update and up-to-date nil", func(t *testing.T) {
+		githubCalls := 0
+		info, err := checkAppUpdateWith(
+			context.Background(),
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				return &mygo.Update{Version: "v0.5.0", Notes: "  Signed release  "}, nil
+			},
+			func(context.Context) (*updateInfo, error) { return nil, nil },
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return nil, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if info == nil || !info.UsingMyGo || info.Version != "0.5.0" || info.Notes != "Signed release" || info.mygoUpdate == nil {
+			t.Fatalf("unexpected updateInfo: %+v", info)
+		}
+		if githubCalls != 0 {
+			t.Fatalf("expected 0 github calls, got %d", githubCalls)
+		}
+
+		upToDate, err := checkAppUpdateWith(
+			context.Background(),
+			"darwin",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) { return nil, nil },
+			func(context.Context) (*updateInfo, error) { return nil, nil },
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return &updateInfo{Version: "0.5.0"}, nil
+			},
+		)
+		if err != nil || upToDate != nil || githubCalls != 0 {
+			t.Fatalf("up-to-date check got (%+v, %v, githubCalls=%d), want (nil, nil, 0)", upToDate, err, githubCalls)
+		}
+	})
+
+	t.Run("darwin dev build with mygo disabled falls through to GitHub release check", func(t *testing.T) {
+		mygoCalls := 0
+		githubCalls := 0
+		want := &updateInfo{Version: "0.5.0", ReleaseURL: folioReleasesURL}
+
+		info, err := checkAppUpdateWith(
+			context.Background(),
+			"darwin",
+			func() bool { return false },
+			func(context.Context) (*mygo.Update, error) {
+				mygoCalls++
+				return nil, errors.New("should not be called")
+			},
+			func(context.Context) (*updateInfo, error) {
+				t.Fatal("androidCheck must not be called on darwin")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return want, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if info != want || mygoCalls != 0 || githubCalls != 1 {
+			t.Fatalf("got info=%+v mygoCalls=%d githubCalls=%d", info, mygoCalls, githubCalls)
+		}
+	})
+
+	t.Run("android and windows dispatch remain unchanged", func(t *testing.T) {
+		androidCalls := 0
+		githubCalls := 0
+		wantAndroid := &updateInfo{Version: "0.5.0", APKName: "folio-0.5.0-android-arm64.apk"}
+		info, err := checkAppUpdateWith(
+			context.Background(),
+			"android",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				t.Fatal("mygoCheck must not be called on android")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				androidCalls++
+				return wantAndroid, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return nil, nil
+			},
+		)
+		if err != nil || info != wantAndroid || androidCalls != 1 || githubCalls != 0 {
+			t.Fatalf("android dispatch got (%+v, %v, android=%d, github=%d)", info, err, androidCalls, githubCalls)
+		}
+
+		wantWin := &updateInfo{Version: "0.5.0", ReleaseURL: folioReleasesURL}
+		info, err = checkAppUpdateWith(
+			context.Background(),
+			"windows",
+			func() bool { return true },
+			func(context.Context) (*mygo.Update, error) {
+				t.Fatal("mygoCheck must not be called on windows")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				t.Fatal("androidCheck must not be called on windows")
+				return nil, nil
+			},
+			func(context.Context) (*updateInfo, error) {
+				githubCalls++
+				return wantWin, nil
+			},
+		)
+		if err != nil || info != wantWin || githubCalls != 1 {
+			t.Fatalf("windows dispatch got (%+v, %v, github=%d)", info, err, githubCalls)
+		}
+	})
 }

@@ -93,16 +93,15 @@ func SanitizeName(title string) string {
 func (s *Store) ExportMarkdownZIPWithStats(bookID string, out io.Writer) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	library, err := s.read()
+	book, found, err := s.readBookShard(bookID)
 	if err != nil {
 		return 0, err
 	}
-	i := indexBook(&library, bookID)
-	if i < 0 {
+	if !found {
 		return 0, errors.New("找不到此笔记本")
 	}
 	archive := zip.NewWriter(out)
-	missing, err := s.writeMarkdownZIP(archive, library.Books[i])
+	missing, err := s.writeMarkdownZIP(archive, book)
 	return missing, errors.Join(err, archive.Close())
 }
 
