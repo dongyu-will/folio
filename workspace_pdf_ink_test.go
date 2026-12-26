@@ -2086,7 +2086,7 @@ func TestPDFDocumentSwitchStaleThumbnailReschedulesNewDoc(t *testing.T) {
 
 	// Fill both ordinary background slots with delayed document A thumbnail requests.
 	slots := max(1, pdfBackgroundPoolSize-1)
-	for i := 0; i < slots; i++ {
+	for i := range slots {
 		if err := app.loadPDFPage(pageRef{docA, i + 2}, pdfThumbnail, false, 160); err != nil {
 			t.Fatalf("loadPDFPage docA page %d: %v", i+2, err)
 		}
@@ -2094,7 +2094,7 @@ func TestPDFDocumentSwitchStaleThumbnailReschedulesNewDoc(t *testing.T) {
 	if len(app.pdf.background) != slots {
 		t.Fatalf("expected %d background slots occupied by docA, got %d", slots, len(app.pdf.background))
 	}
-	for i := 0; i < slots; i++ {
+	for i := range slots {
 		select {
 		case <-startedA:
 		case <-time.After(time.Second):
@@ -2123,7 +2123,7 @@ func TestPDFDocumentSwitchStaleThumbnailReschedulesNewDoc(t *testing.T) {
 
 	// Complete document A's delayed thumbnails and drain both postUI completions without any further user interaction.
 	close(releaseA)
-	for i := 0; i < slots; i++ {
+	for i := range slots {
 		select {
 		case fn := <-posted:
 			fn()
@@ -2134,7 +2134,7 @@ func TestPDFDocumentSwitchStaleThumbnailReschedulesNewDoc(t *testing.T) {
 	}
 
 	// Stale docA thumbnails must not pollute the thumbs cache.
-	for i := 0; i < slots; i++ {
+	for i := range slots {
 		if _, leaked := app.pdf.thumbs[pageRef{docA, i + 2}]; leaked {
 			t.Fatalf("stale docA thumbnail page %d leaked into thumbs cache", i+2)
 		}

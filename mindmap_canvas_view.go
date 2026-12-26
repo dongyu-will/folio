@@ -598,6 +598,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 		type actionBarKey struct {
 			showBar    bool
 			showLasso  bool
+			showRehide bool
 			selectedID string
 			selectedX  float32
 			selectedY  float32
@@ -620,6 +621,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 			k.showLasso = showLasso
 			k.busy = a.busy
 			if showBar {
+				k.showRehide = a.reciteMode && a.revealedNotes[st.selectedNode.id]
 				k.selectedID = st.selectedNode.id
 				k.selectedX = st.selectedBox.X
 				k.selectedY = st.selectedBox.Y
@@ -950,8 +952,7 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 					len(sections) == len(a.layoutCache.sections)
 				if useSpatial {
 					nodeIDs := a.layoutCache.spatial.queryNodes(ui.Rect{X: point.X, Y: point.Y}, nodes)
-					for k := len(nodeIDs) - 1; k >= 0; k-- {
-						i := nodeIDs[k]
+					for _, i := range slices.Backward(nodeIDs) {
 						n := nodes[i]
 						if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(pt) {
 							var path []string
@@ -965,8 +966,8 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 						}
 					}
 					secIDs := a.layoutCache.spatial.querySections(ui.Rect{X: point.X, Y: point.Y}, sections)
-					for k := len(secIDs) - 1; k >= 0; k-- {
-						sec := sections[secIDs[k]]
+					for _, secID := range slices.Backward(secIDs) {
+						sec := sections[secID]
 						if sec.isLeafGroup || sec.id == "" {
 							continue
 						}
@@ -980,8 +981,7 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 						}
 					}
 				} else {
-					for i := len(nodes) - 1; i >= 0; i-- {
-						n := nodes[i]
+					for i, n := range slices.Backward(nodes) {
 						if (ui.Rect{X: n.x, Y: n.y - n.h/2, W: n.w, H: n.h}).Contains(pt) {
 							var path []string
 							if i < len(a.layoutCache.nodeTrails) {
@@ -993,8 +993,7 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 							return
 						}
 					}
-					for i := len(sections) - 1; i >= 0; i-- {
-						sec := sections[i]
+					for _, sec := range slices.Backward(sections) {
 						if sec.isLeafGroup || sec.id == "" {
 							continue
 						}
@@ -1303,7 +1302,7 @@ func (a *workspace) drawOverviewNodes(paint *ui.Painter, rect ui.Rect, p palette
 				barX := box.X + max(2, 8*scale)
 				barMaxW := max(3, box.W-max(4, 16*scale))
 				barCol := p.ink.Alpha(.18)
-				for li := 0; li < maxLines; li++ {
+				for li := range maxLines {
 					wFrac := float32(0.88)
 					if li == maxLines-1 && maxLines > 1 {
 						wFrac = 0.56

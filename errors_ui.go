@@ -112,6 +112,12 @@ func friendlyError(err error) string {
 			return "设备存储空间不足，无法导入该文件"
 		}
 		return "设备存储空间不足，请清理空间后重试"
+	case strings.Contains(raw, "压缩包内的单个文件体积超出安全上限"):
+		return "压缩包内的单个文件体积超出安全上限，已取消导入"
+	case strings.Contains(raw, "压缩包解压后的总大小超出安全上限"):
+		return "压缩包解压后的总大小超出安全上限，已取消导入"
+	case strings.Contains(raw, "压缩包文件大小声明异常"):
+		return "压缩包文件大小声明异常或已损坏，请重新导出后再试"
 	case strings.Contains(low, "pending.json") || strings.Contains(raw, "超过最大大小限制") || strings.Contains(low, "mib"):
 		return "更新信息异常，请稍后重新检查更新"
 	case strings.Contains(raw, "更新目录") || strings.Contains(raw, "无效的 APK"):

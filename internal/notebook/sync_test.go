@@ -435,7 +435,7 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 			},
 		)
 
-		doc, _, err := store.saveDocument(context.Background(), bytes.NewReader(pdfBytes), "Test PDF", int64(len(pdfBytes)), nil)
+		doc, _, _, err := store.saveDocument(context.Background(), bytes.NewReader(pdfBytes), "Test PDF", int64(len(pdfBytes)), nil)
 		if err != nil {
 			t.Fatalf("saveDocument failed: %v", err)
 		}
@@ -449,7 +449,7 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 
 		// Duplicate PDF does not rename or re-sync documents/.
 		events = nil
-		if _, _, err := store.saveDocument(context.Background(), bytes.NewReader(pdfBytes), "Test PDF", int64(len(pdfBytes)), nil); err != nil {
+		if _, _, _, err := store.saveDocument(context.Background(), bytes.NewReader(pdfBytes), "Test PDF", int64(len(pdfBytes)), nil); err != nil {
 			t.Fatalf("duplicate saveDocument failed: %v", err)
 		}
 		if slices.Contains(events, "dir:"+docsDir) {
@@ -486,7 +486,7 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 			},
 		)
 
-		doc, _, err := store.saveDocumentFromPath(context.Background(), src1, "Moved PDF", true, nil)
+		doc, _, _, err := store.saveDocumentFromPath(context.Background(), src1, "Moved PDF", true, nil)
 		if err != nil {
 			t.Fatalf("saveDocumentFromPath(canMove=true) failed: %v", err)
 		}
@@ -510,7 +510,7 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 			t.Fatal(err)
 		}
 		events = nil
-		if _, _, err := store.saveDocumentFromPath(context.Background(), src2, "Moved PDF", true, nil); err != nil {
+		if _, _, _, err := store.saveDocumentFromPath(context.Background(), src2, "Moved PDF", true, nil); err != nil {
 			t.Fatalf("duplicate saveDocumentFromPath(canMove=true) failed: %v", err)
 		}
 		if len(events) != 0 {
@@ -539,7 +539,7 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 			},
 		)
 
-		if _, _, err := store.saveDocumentFromPath(context.Background(), src, "Fail PDF", true, nil); !errors.Is(err, boom) {
+		if _, _, _, err := store.saveDocumentFromPath(context.Background(), src, "Fail PDF", true, nil); !errors.Is(err, boom) {
 			t.Fatalf("saveDocumentFromPath error = %v, want %v", err, boom)
 		}
 		if dirSynced {

@@ -32,8 +32,8 @@ func CheckAvailableSpace(dir string, needed int64) error {
 }
 
 func checkAvailableSpace(dir string, needed int64) error {
-	if needed <= 0 {
-		return nil
+	if needed < 0 {
+		needed = 0
 	}
 	avail, err := availableSpaceFn(dir)
 	if err != nil {

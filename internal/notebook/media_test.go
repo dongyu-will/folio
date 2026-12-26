@@ -1024,8 +1024,8 @@ func TestDirectRGBACompositingOverBaseClip(t *testing.T) {
 	// 2. Build a solid blue (#0080ff) 100x100 base clip PNG and composite ink directly over it
 	//    via BOTH unshared in-place path and shared memoized path.
 	base := image.NewNRGBA(image.Rect(0, 0, 100, 100))
-	for y := 0; y < 100; y++ {
-		for x := 0; x < 100; x++ {
+	for y := range 100 {
+		for x := range 100 {
 			base.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0x80, B: 0xff, A: 0xff})
 		}
 	}
@@ -1116,8 +1116,8 @@ func TestSharedCompositedDrawingProducesSingleDeterministicMediaHash(t *testing.
 	// marker and antialiased pen edges that previously split hashes between
 	// Consumer 1 (premul RGBA) and Consumers 2..N (decoded PNG NRGBA).
 	base := image.NewNRGBA(image.Rect(0, 0, 100, 100))
-	for y := 0; y < 100; y++ {
-		for x := 0; x < 100; x++ {
+	for y := range 100 {
+		for x := range 100 {
 			base.SetNRGBA(x, y, color.NRGBA{R: 0x20, G: 0x70, B: 0xe0, A: 0xff})
 		}
 	}
@@ -1307,7 +1307,7 @@ func TestSourceRefCountingAndDynamicTimeout(t *testing.T) {
 	if media.sources["shared-img"].rem.Load() != 2 || media.sources["unique-img"].rem.Load() != 1 {
 		t.Fatalf("unexpected refcounts: shared=%d unique=%d", media.sources["shared-img"].rem.Load(), media.sources["unique-img"].rem.Load())
 	}
-	attachNotesParallel(notes, media)
+	attachNotesParallel(context.Background(), notes, media)
 	if media.err() != nil {
 		t.Fatal(media.err())
 	}

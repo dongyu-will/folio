@@ -52,7 +52,7 @@ func readKeyValueFile(t *testing.T, path string) map[string]string {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	res := map[string]string{}
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
 		if line == "" {
 			continue
 		}
