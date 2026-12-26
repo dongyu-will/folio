@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"net/url"
 	"os"
@@ -136,7 +137,7 @@ func main() {
 		startupErr = err
 	}
 	app.settings = settings
-	library, err := store.Read()
+	library, err := store.ReconcileStartup()
 	if err != nil && startupErr == nil {
 		startupErr = err
 	}
@@ -216,7 +217,8 @@ func main() {
 						log.Print(err)
 						return
 					}
-					if updated, readErr := store.Read(); readErr == nil {
+					var partialErr *notebook.PartialReadError
+					if updated, readErr := store.Read(); readErr == nil || errors.As(readErr, &partialErr) {
 						app.updateUI(func() {
 							if !app.busy && !app.editing() {
 								app.setLibrary(updated, app.bookID)

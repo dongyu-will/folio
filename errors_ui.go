@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/dongyu-will/folio/internal/notebook"
 )
 
 var (
@@ -53,6 +55,10 @@ func looksTechnicalError(raw string) bool {
 func friendlyError(err error) string {
 	if err == nil {
 		return ""
+	}
+	var partialRead *notebook.PartialReadError
+	if errors.As(err, &partialRead) {
+		return partialRead.Error()
 	}
 	if errors.Is(err, context.Canceled) {
 		return "已取消操作"
