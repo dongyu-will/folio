@@ -307,6 +307,41 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Disabled: editing || !hasDocs || a.mode == canvasMode,
 		},
 		{
+			ID:       "cmd:pdf-search",
+			Title:    "搜索 PDF 全文",
+			Detail:   "开启或关闭当前 PDF 全文关键词检索",
+			Keywords: "pdf search find text 搜索 全文 检索 查找",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
+		},
+		{
+			ID:       "cmd:pdf-thumbs",
+			Title:    "切换 PDF 缩略图",
+			Detail:   "打开或关闭 PDF 页面缩略图列表",
+			Keywords: "pdf thumbs thumbnail pages 缩略图 页码 预览",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "" || a.pdfPageCount() == 0,
+		},
+		{
+			ID:       "cmd:pdf-zoom-in",
+			Title:    "放大 PDF",
+			Detail:   "放大当前 PDF 页面显示比例",
+			Keywords: "pdf zoom in enlarge scale 放大 缩放",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
+		},
+		{
+			ID:       "cmd:pdf-zoom-out",
+			Title:    "缩小 PDF",
+			Detail:   "缩小当前 PDF 页面显示比例",
+			Keywords: "pdf zoom out shrink scale 缩小 缩放",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
+		},
+		{
+			ID:       "cmd:pdf-zoom-fit",
+			Title:    "PDF 适应页宽",
+			Detail:   "将 PDF 恢复至适应页宽（100%）",
+			Keywords: "pdf zoom fit width reset 100 适应 页宽 重置 缩放",
+			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
+		},
+		{
 			ID:       "cmd:zoom-fit",
 			Title:    "适应视图缩放",
 			Detail:   "自动缩放以适应当前画布全图或 PDF 页宽",
@@ -572,6 +607,24 @@ func (a *workspace) runCommandPaletteItem(id string) {
 		a.togglePDFMargin()
 	case "cmd:pdf-night":
 		a.togglePDFNight()
+	case "cmd:pdf-search":
+		if a.mode != canvasMode && a.pdf.document != "" {
+			a.togglePDFSearch()
+		}
+	case "cmd:pdf-thumbs":
+		a.togglePDFThumbs()
+	case "cmd:pdf-zoom-in":
+		if a.mode != canvasMode && a.pdf.document != "" {
+			a.zoomPDF(1.18)
+		}
+	case "cmd:pdf-zoom-out":
+		if a.mode != canvasMode && a.pdf.document != "" {
+			a.zoomPDF(1 / 1.18)
+		}
+	case "cmd:pdf-zoom-fit":
+		if a.mode != canvasMode && a.pdf.document != "" {
+			a.zoomPDF(0)
+		}
 	case "cmd:zoom-fit":
 		if a.bookID != "" {
 			if a.mode == pdfMode {
