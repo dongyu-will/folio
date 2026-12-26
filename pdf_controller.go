@@ -1155,7 +1155,7 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 		raster = a.pdf.displayed.page.raster
 	}
 
-	run := func() (notebook.Library, string, error) {
+	run := func() (notebook.Book, string, error) {
 		if raster == nil {
 			if docPath := a.store.DocumentPath(docID); docPath != "" {
 				if pg, err := renderPDF(docPath, pageIdx, 1600, true); err == nil {
@@ -1173,14 +1173,13 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 			ClipPNG:   clipPNG,
 		})
 	}
-	finish := func(lib notebook.Library, newID string, err error) {
+	finish := func(book notebook.Book, newID string, err error) {
 		if err != nil {
 			a.showError(err)
 			a.notify()
 			return
 		}
-		a.setLibrary(lib, bookID)
-		a.invalidateSearch()
+		a.replaceBook(book)
 		if parentID != "" {
 			a.setExpanded(parentID, true)
 		}
@@ -1201,11 +1200,11 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 	}
 	if a.hasUI() {
 		a.work(func() func() {
-			lib, newID, err := run()
-			return func() { finish(lib, newID, err) }
+			book, newID, err := run()
+			return func() { finish(book, newID, err) }
 		})
 		return
 	}
-	lib, newID, err := run()
-	finish(lib, newID, err)
+	book, newID, err := run()
+	finish(book, newID, err)
 }
