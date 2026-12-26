@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
@@ -41,7 +42,7 @@ type pdfState struct {
 	thumbs         map[pageRef]renderedPDFPage
 	thumbRecent    []pageRef
 	foreground     *pageRef
-	background     *pdfBackground
+	background     map[pdfBackgroundKey]struct{}
 	nightWork      bool
 	prefetchRef    pageRef
 	prefetchAt     time.Time
@@ -77,6 +78,7 @@ type pdfState struct {
 	searchDone      bool
 	searchErr       string
 	searchSeq       uint64
+	searchCancel    context.CancelFunc
 	searchScroll    *ui.ScrollState
 	now             time.Time
 }
@@ -109,6 +111,7 @@ func (a *workspace) setPDFTOC(open bool) {
 }
 
 func (a *workspace) resetPDF(documents []notebook.Document) {
+	a.cancelPDFSearch()
 	if a.pdf.prefetchCancel != nil {
 		a.pdf.prefetchCancel()
 	}
@@ -117,6 +120,7 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 	}
 	a.pdf = pdfState{
 		serial:       a.pdf.serial + 1,
+		searchSeq:    a.pdf.searchSeq,
 		marginOpen:   a.settings.PDFMarginOpen,
 		margin:       a.settings.PDFMargin,
 		scroll:       ui.NewScrollState(),
@@ -152,6 +156,9 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 // releaseMemoryCaches drops in-memory PDF bitmaps, renderer handles, ink layers,
 // and image thumbnails without touching on-disk files or showing a toast.
 func (a *workspace) releaseMemoryCaches() {
+	a.cancelPDFSearch()
+	a.pdf.searchBusy = false
+	a.pdf.searchSeq++
 	closePDFRendererCache()
 	if a.pdf.prefetchCancel != nil {
 		a.pdf.prefetchCancel()
@@ -189,7 +196,7 @@ const (
 	pdfUpgrade
 )
 
-type pdfBackground struct {
+type pdfBackgroundKey struct {
 	ref     pageRef
 	request pdfRequest
 }
@@ -221,38 +228,72 @@ func (a *workspace) requestPDF(ref pageRef, request pdfRequest, dark bool, side 
 
 func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side int) error {
 	p := &a.pdf
-	win := a.window()
-	if win == nil || a.store == nil || p.foreground != nil {
+	if (a.window() == nil && a.renderPDFFn == nil) || !a.hasUI() || a.store == nil {
 		return nil
 	}
-	if p.background != nil && (request != pdfVisible || p.background.ref == ref && p.background.request == pdfPrefetch) {
-		return nil
+	background := request != pdfVisible
+	bgKey := pdfBackgroundKey{ref: ref, request: request}
+	if background {
+		if request == pdfPrefetch && p.foreground != nil && *p.foreground == ref {
+			return nil
+		}
+		if _, ok := p.background[bgKey]; ok {
+			return nil
+		}
+		if len(p.background) >= pdfBackgroundPoolSize {
+			return nil
+		}
+		if request != pdfUpgrade {
+			nonUpgrade := 0
+			for k := range p.background {
+				if k.request != pdfUpgrade {
+					nonUpgrade++
+				}
+			}
+			if nonUpgrade >= max(1, pdfBackgroundPoolSize-1) {
+				return nil
+			}
+		}
+	} else {
+		if p.foreground != nil {
+			return nil
+		}
+		if _, ok := p.background[pdfBackgroundKey{ref: ref, request: pdfPrefetch}]; ok {
+			return nil
+		}
 	}
 	path := a.store.DocumentPath(ref.document)
 	if path == "" {
 		return fmt.Errorf("找不到所选 PDF")
 	}
-	background := request != pdfVisible
 	if background {
-		p.background = &pdfBackground{ref: ref, request: request}
+		if p.background == nil {
+			p.background = make(map[pdfBackgroundKey]struct{}, pdfBackgroundPoolSize)
+		}
+		p.background[bgKey] = struct{}{}
 	} else {
-		p.foreground = &ref
+		refCopy := ref
+		p.foreground = &refCopy
 	}
 	serial := p.serial
+	renderFn := a.renderPDFFn
+	if renderFn == nil {
+		renderFn = renderPDFWithContext
+	}
 	go func() {
-		item, err := renderPDF(path, ref.page, side, background)
+		item, err := renderFn(context.Background(), path, ref.page, side, background)
 		item.err = err
 		if err == nil && dark && (request == pdfVisible || request == pdfUpgrade) {
 			item.night = ui.NewBitmap(nightPDF(item.raster))
 		}
-		win.Update(func() {
+		a.postUIUpdate(func() {
 			if serial != a.pdf.serial {
 				return
 			}
 			p := &a.pdf
 			if background {
-				p.background = nil
-			} else {
+				delete(p.background, bgKey)
+			} else if p.foreground != nil && *p.foreground == ref {
 				p.foreground = nil
 			}
 			if item.count > 0 {
@@ -276,9 +317,15 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 				if err != nil {
 					old.failedSide = max(old.failedSide, side)
 					(*cache)[ref] = old
+					if background {
+						a.notifyPDF()
+					}
 					return
 				}
 				if old.side >= item.side {
+					if background {
+						a.notifyPDF()
+					}
 					return
 				}
 			}
@@ -723,7 +770,15 @@ func (a *workspace) pdfResolution(ref pageRef, width, height float32) (fitSide, 
 	return fitSide, side
 }
 
+func (a *workspace) cancelPDFSearch() {
+	if a.pdf.searchCancel != nil {
+		a.pdf.searchCancel()
+		a.pdf.searchCancel = nil
+	}
+}
+
 func (a *workspace) clearPDFSearch() {
+	a.cancelPDFSearch()
 	a.pdf.searchSeq++
 	a.pdf.searchHits = nil
 	a.pdf.searchTruncated = false
@@ -739,6 +794,7 @@ func (a *workspace) clearPDFSearch() {
 func (a *workspace) togglePDFSearch() {
 	a.pdf.searchOpen = !a.pdf.searchOpen
 	if !a.pdf.searchOpen {
+		a.cancelPDFSearch()
 		a.pdf.searchBusy = false
 		a.pdf.searchSeq++
 	}
@@ -746,6 +802,7 @@ func (a *workspace) togglePDFSearch() {
 }
 
 func (a *workspace) startPDFSearch() {
+	a.cancelPDFSearch()
 	query := a.pdf.searchQuery
 	if a.sigPDFSearch != nil {
 		query = a.sigPDFSearch.Get()
@@ -774,6 +831,9 @@ func (a *workspace) startPDFSearch() {
 	}
 	a.pdf.searchSeq++
 	seq := a.pdf.searchSeq
+	serial := a.pdf.serial
+	ctx, cancel := context.WithCancel(context.Background())
+	a.pdf.searchCancel = cancel
 	a.pdf.searchBusy = true
 	a.pdf.searchDone = false
 	a.pdf.searchErr = ""
@@ -784,15 +844,27 @@ func (a *workspace) startPDFSearch() {
 	ensurePDFScroll(&a.pdf.searchScroll).ScrollTo(0, 0)
 	a.notifyPDF()
 
-	win := a.window()
-	if win == nil {
-		hits, truncated, err := searchPDFText(docPath, query, 200)
+	searchFn := a.searchPDFFn
+	if searchFn == nil {
+		searchFn = searchPDFTextContext
+	}
+	if (a.window() == nil && a.searchPDFFn == nil) || !a.hasUI() {
+		hits, truncated, err := searchFn(ctx, docPath, query, 200)
+		cancel()
+		if a.pdf.searchSeq == seq {
+			a.pdf.searchCancel = nil
+		}
 		a.applyPDFSearchResult(seq, docID, hits, truncated, err)
 		return
 	}
 	go func() {
-		hits, truncated, err := searchPDFText(docPath, query, 200)
-		win.Update(func() {
+		hits, truncated, err := searchFn(ctx, docPath, query, 200)
+		cancel()
+		a.postUIUpdate(func() {
+			if serial != a.pdf.serial || a.pdf.searchSeq != seq {
+				return
+			}
+			a.pdf.searchCancel = nil
 			a.applyPDFSearchResult(seq, docID, hits, truncated, err)
 		})
 	}()

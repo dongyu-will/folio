@@ -18,22 +18,27 @@ import (
 
 var (
 	windowsPDFForeground = &pdfDaemonSlot{idleTTL: 60 * time.Second}
-	windowsPDFBackground = &pdfDaemonSlot{idleTTL: 60 * time.Second}
+	windowsPDFBackground = newPDFDaemonPool(pdfBackgroundPoolSize, 60*time.Second)
+	windowsPDFSearch     = &pdfDaemonSlot{idleTTL: 60 * time.Second}
 )
 
 func closePDFRendererCachePlatform() {
 	windowsPDFForeground.close()
 	windowsPDFBackground.close()
+	windowsPDFSearch.close()
 }
 
 func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, output string, background bool) (pdfRenderResult, error) {
 	// 1. Prefer bundled WinRT C# helper daemon when packaged alongside the app.
 	if helper := windowsPDFHelperPath(); helper != "" {
-		slot := windowsPDFForeground
+		var res pdfRenderResult
+		var err error
 		if background {
-			slot = windowsPDFBackground
+			res, err = windowsPDFBackground.render(ctx, helper, path, page, maxSide, output)
+		} else {
+			res, err = windowsPDFForeground.render(ctx, helper, path, page, maxSide, output)
 		}
-		if res, err := slot.render(ctx, helper, path, page, maxSide, output); err == nil && res.Error == "" {
+		if err == nil && res.Error == "" {
 			return res, nil
 		}
 	}
@@ -55,11 +60,11 @@ func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, outp
 	if err != nil {
 		return pdfRenderResult{}, errors.New("找不到可用 PDF 渲染器（请确认系统支持 Windows WinRT PDF 或安装 MuPDF/Poppler）")
 	}
-	slot := windowsPDFForeground
 	if background {
-		slot = windowsPDFBackground
+		return windowsPDFBackground.render(ctx, ps, path, page, maxSide, output,
+			"-NoProfile", "-NonInteractive", "-NoLogo", "-WindowStyle", "Hidden", "-Command", winrtPowerShellDaemonScript)
 	}
-	return slot.render(ctx, ps, path, page, maxSide, output,
+	return windowsPDFForeground.render(ctx, ps, path, page, maxSide, output,
 		"-NoProfile", "-NonInteractive", "-NoLogo", "-WindowStyle", "Hidden", "-Command", winrtPowerShellDaemonScript)
 }
 
@@ -68,7 +73,7 @@ func searchPDFPlatform(ctx context.Context, docPath, query string, maxHits int) 
 	if helper == "" {
 		return nil, false
 	}
-	hits, err := windowsPDFBackground.search(ctx, helper, docPath, query, maxHits)
+	hits, err := windowsPDFSearch.search(ctx, helper, docPath, query, maxHits)
 	if err != nil {
 		return nil, false
 	}

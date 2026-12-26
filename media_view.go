@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"container/list"
 	"errors"
 	"image"
@@ -24,10 +25,13 @@ type mediaThumbnailKey struct {
 }
 
 type mediaThumbnailEntry struct {
-	key       mediaThumbnailKey
-	bitmap    *ui.Bitmap
-	size      int64
-	decodedAt time.Time
+	key        mediaThumbnailKey
+	bitmap     *ui.Bitmap
+	size       int64
+	decodedAt  time.Time
+	path       string
+	canRelease bool
+	released   bool
 }
 
 type mediaThumbnailCache struct {
@@ -58,6 +62,10 @@ func (c *mediaThumbnailCache) put(key mediaThumbnailKey, bitmap *ui.Bitmap, budg
 }
 
 func (c *mediaThumbnailCache) putWithTime(key mediaThumbnailKey, bitmap *ui.Bitmap, budget int64, decodedAt time.Time) {
+	c.putMeta(key, bitmap, budget, decodedAt, "", false)
+}
+
+func (c *mediaThumbnailCache) putMeta(key mediaThumbnailKey, bitmap *ui.Bitmap, budget int64, decodedAt time.Time, path string, canRelease bool) {
 	// Bound failed entries too, so missing images do not restart background work
 	// on every frame or grow the cache without limit.
 	size := int64(128 + len(key.ref))
@@ -74,10 +82,25 @@ func (c *mediaThumbnailCache) putWithTime(key mediaThumbnailKey, bitmap *ui.Bitm
 	if c.entries == nil {
 		c.entries = make(map[mediaThumbnailKey]*list.Element)
 	}
-	c.entries[key] = c.recent.PushFront(mediaThumbnailEntry{key, bitmap, size, decodedAt})
+	c.entries[key] = c.recent.PushFront(mediaThumbnailEntry{
+		key:        key,
+		bitmap:     bitmap,
+		size:       size,
+		decodedAt:  decodedAt,
+		path:       path,
+		canRelease: canRelease,
+	})
 	c.bytes += size
 	for c.bytes > budget {
 		c.remove(c.recent.Back())
+	}
+}
+
+func (c *mediaThumbnailCache) markReleased(key mediaThumbnailKey) {
+	if el := c.entries[key]; el != nil {
+		entry := el.Value.(mediaThumbnailEntry)
+		entry.released = true
+		el.Value = entry
 	}
 }
 
@@ -262,8 +285,14 @@ func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string,
 			break
 		}
 	}
-	bitmap, decodedAt, settled := a.mediaThumbnailState(ref, tier)
+	entry, settled := a.mediaThumbnailEntryState(ref, tier)
+	bitmap, decodedAt := entry.bitmap, entry.decodedAt
 	if bitmap != nil {
+		if a.window() != nil && a.uiCtx != nil && entry.canRelease && !entry.released && entry.path != "" {
+			a.media.thumbnails.markReleased(entry.key)
+			bmp, pth := bitmap, entry.path
+			a.uiCtx.Post(func() { releaseMediaThumbnailPixels(bmp, pth) })
+		}
 		if !decodedAt.IsZero() {
 			fadeDur := animFade.Duration
 			elapsed := p.Now().Sub(decodedAt)
@@ -310,11 +339,16 @@ func (a *workspace) mediaThumbnail(ref string, tier int) *ui.Bitmap {
 }
 
 func (a *workspace) mediaThumbnailState(ref string, tier int) (*ui.Bitmap, time.Time, bool) {
+	entry, settled := a.mediaThumbnailEntryState(ref, tier)
+	return entry.bitmap, entry.decodedAt, settled
+}
+
+func (a *workspace) mediaThumbnailEntryState(ref string, tier int) (mediaThumbnailEntry, bool) {
 	m := &a.media
 	// A sharper cached thumbnail can also serve a smaller view.
 	for _, side := range mediaThumbnailSizes[tier:] {
 		if entry, ok := m.thumbnails.getEntry(mediaThumbnailKey{ref, side}); ok {
-			return entry.bitmap, entry.decodedAt, true
+			return entry, true
 		}
 	}
 	key := mediaThumbnailKey{ref, mediaThumbnailSizes[tier]}
@@ -322,14 +356,14 @@ func (a *workspace) mediaThumbnailState(ref string, tier int) (*ui.Bitmap, time.
 		path := a.store.MediaPath(ref)
 		if path == "" {
 			a.setMediaFail(ref, mediaFailMissing)
-			return nil, time.Time{}, true
+			return mediaThumbnailEntry{}, true
 		}
 		if !a.hasAsyncMediaUI() {
-			bitmap, fail := decodeMediaBitmapWithKind(path, key.side)
+			bitmap, fail, canRelease := decodeMediaBitmapMeta(path, key.side)
 			a.setMediaFail(ref, fail)
 			a.updateMediaOrientation(ref, bitmap)
-			m.thumbnails.put(key, bitmap, thumbnailBudget)
-			return bitmap, time.Time{}, true
+			m.thumbnails.putMeta(key, bitmap, thumbnailBudget, time.Time{}, path, canRelease)
+			return mediaThumbnailEntry{key: key, bitmap: bitmap, path: path, canRelease: canRelease}, true
 		}
 		if m.pending == nil {
 			m.pending = make(map[mediaThumbnailKey]bool)
@@ -338,14 +372,14 @@ func (a *workspace) mediaThumbnailState(ref string, tier int) (*ui.Bitmap, time.
 		m.decoding++
 		generation := m.generation
 		go func() {
-			bitmap, fail := decodeMediaBitmapWithKind(path, key.side)
+			bitmap, fail, canRelease := decodeMediaBitmapMeta(path, key.side)
 			a.postMediaUI(func() {
 				m.decoding--
 				if m.generation == generation {
 					delete(m.pending, key)
 					a.setMediaFail(ref, fail)
 					orientChanged := a.updateMediaOrientation(ref, bitmap)
-					m.thumbnails.putWithTime(key, bitmap, thumbnailBudget, time.Now())
+					m.thumbnails.putMeta(key, bitmap, thumbnailBudget, time.Now(), path, canRelease)
 					a.notify()
 					if orientChanged {
 						a.notifyCanvas()
@@ -356,10 +390,10 @@ func (a *workspace) mediaThumbnailState(ref string, tier int) (*ui.Bitmap, time.
 	}
 	for i := tier - 1; i >= 0; i-- {
 		if entry, _ := m.thumbnails.getEntry(mediaThumbnailKey{ref, mediaThumbnailSizes[i]}); entry.bitmap != nil {
-			return entry.bitmap, entry.decodedAt, true
+			return entry, true
 		}
 	}
-	return nil, time.Time{}, false
+	return mediaThumbnailEntry{}, false
 }
 
 func (a *workspace) updateMediaOrientation(ref string, bitmap *ui.Bitmap) bool {
@@ -420,29 +454,54 @@ func (a *workspace) originalMedia(ref string) (*ui.Bitmap, bool) {
 	return nil, false
 }
 
-func decodeMediaBitmapWithKind(path string, maxSide int) (*ui.Bitmap, mediaFailKind) {
+func isSafeReleaseMediaFormat(data []byte) bool {
+	return bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) ||
+		bytes.HasPrefix(data, []byte("GIF8"))
+}
+
+func releaseMediaThumbnailPixels(bitmap *ui.Bitmap, path string) {
+	if bitmap == nil || path == "" {
+		return
+	}
+	bitmap.ReleasePixelsWith(func() (image.Image, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		img, _, err := image.Decode(f)
+		return img, err
+	})
+}
+
+func decodeMediaBitmapMeta(path string, maxSide int) (*ui.Bitmap, mediaFailKind, bool) {
 	if path == "" {
-		return nil, mediaFailMissing
+		return nil, mediaFailMissing, false
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, mediaFailMissing
+			return nil, mediaFailMissing, false
 		}
-		return nil, mediaFailDecode
+		return nil, mediaFailDecode, false
 	}
 	if maxSide > 0 {
 		bitmap, err := ui.DecodeBitmapScaled(data, maxSide)
 		if err != nil || bitmap == nil {
-			return nil, mediaFailDecode
+			return nil, mediaFailDecode, false
 		}
-		return bitmap, mediaFailNone
+		return bitmap, mediaFailNone, isSafeReleaseMediaFormat(data)
 	}
 	bitmap, err := ui.DecodeBitmap(data)
 	if err != nil || bitmap == nil {
-		return nil, mediaFailDecode
+		return nil, mediaFailDecode, false
 	}
-	return bitmap, mediaFailNone
+	return bitmap, mediaFailNone, false
+}
+
+func decodeMediaBitmapWithKind(path string, maxSide int) (*ui.Bitmap, mediaFailKind) {
+	bitmap, fail, _ := decodeMediaBitmapMeta(path, maxSide)
+	return bitmap, fail
 }
 
 func decodeMediaBitmap(path string, maxSide int) *ui.Bitmap {

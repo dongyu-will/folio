@@ -1176,6 +1176,17 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 	if p.dark && a.settings.PDFNight && page.night != nil {
 		image = page.night
 		paper, marginPaper = p.pdfNightPaper, p.elevated
+		if !pending && page.raster != nil && !page.nightReleased && a.window() != nil {
+			if cur, ok := d.cache[ref]; ok && cur.night == page.night {
+				cur.nightReleased = true
+				d.cache[ref] = cur
+			}
+			if d.displayed.ref == ref && d.displayed.page.night == page.night {
+				d.displayed.page.nightReleased = true
+			}
+			pageCopy := page
+			c.Post(func() { releasePDFNightPixels(pageCopy) })
+		}
 	}
 	aspect := page.aspectRatio()
 	marginAnim := ui.NewAnimated(d.marginRatio(), animLayout)

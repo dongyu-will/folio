@@ -1,13 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestDarwinPDFSlotDaemonReuseCrashRecoveryAndClose(t *testing.T) {
@@ -136,4 +145,613 @@ func TestWindowsPDFCLIParsing(t *testing.T) {
 	if mCount != 18 || mw != 612 || mh != 792 {
 		t.Fatalf("unexpected mutool parse: count=%d w=%g h=%g", mCount, mw, mh)
 	}
+}
+
+func TestPDFSearchSlotIsolationAndCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock daemon not supported on Windows")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "mock-iso-pdf")
+	src := `#!/bin/sh
+if [ "$1" = "--daemon" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *slow-search*)
+        sleep 0.45
+        printf '{"count":10,"hits":[{"page":1,"snippet":"slow"}]}\n'
+        ;;
+      *\"action\":\"search\"*)
+        printf '{"count":10,"hits":[{"page":3,"snippet":"fast"}]}\n'
+        ;;
+      *)
+        printf '{"count":10,"width":595,"height":842}\n'
+        ;;
+    esac
+  done
+fi
+`
+	if err := os.WriteFile(script, []byte(src), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	searchSlot := &pdfDaemonSlot{idleTTL: time.Minute}
+	pool := newPDFDaemonPool(pdfBackgroundPoolSize, time.Minute)
+	defer searchSlot.close()
+	defer pool.close()
+
+	// Warm daemons so macOS script spawn overhead does not skew concurrency timings.
+	if _, err := searchSlot.search(context.Background(), script, "/tmp/doc.pdf", "warm", 50); err != nil {
+		t.Fatalf("search daemon warmup failed: %v", err)
+	}
+	if _, err := pool.render(context.Background(), script, "/tmp/doc.pdf", 0, 160, "/tmp/out.png"); err != nil {
+		t.Fatalf("pool daemon warmup failed: %v", err)
+	}
+
+	// 1. Slow search on searchSlot must not block background pool renders.
+	searchStarted := make(chan struct{})
+	searchDone := make(chan error, 1)
+	go func() {
+		close(searchStarted)
+		_, err := searchSlot.search(context.Background(), script, "/tmp/doc.pdf", "slow-search", 50)
+		searchDone <- err
+	}()
+	<-searchStarted
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	if res, err := pool.render(context.Background(), script, "/tmp/doc.pdf", 0, 160, "/tmp/out.png"); err != nil || res.Count != 10 {
+		t.Fatalf("background render failed during search: res=%+v err=%v", res, err)
+	}
+	if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+		t.Fatalf("expected render to finish without waiting for 450ms search, took %v", elapsed)
+	}
+	if err := <-searchDone; err != nil {
+		t.Fatalf("slow search failed: %v", err)
+	}
+
+	// 2. Cancelling search context returns promptly and allows an immediate follow-up search.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelStart := time.Now()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := searchSlot.search(cancelCtx, script, "/tmp/doc.pdf", "slow-search", 50)
+		errCh <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	cancel()
+	if err := <-errCh; err == nil {
+		t.Fatal("expected canceled search to return error")
+	}
+	if elapsed := time.Since(cancelStart); elapsed >= 250*time.Millisecond {
+		t.Fatalf("expected canceled search to unblock quickly, took %v", elapsed)
+	}
+	hits, err := searchSlot.search(context.Background(), script, "/tmp/doc.pdf", "fast", 50)
+	if err != nil || len(hits) != 1 || hits[0].Snippet != "fast" {
+		t.Fatalf("expected follow-up search to succeed after cancel, hits=%+v err=%v", hits, err)
+	}
+
+	// 3. Verify all workspace lifecycle hooks cancel the active search context.
+	dataDir := t.TempDir()
+	store := notebook.NewStore(dataDir)
+	docID := strings.Repeat("a", 64)
+	if err := os.MkdirAll(filepath.Join(dataDir, "documents"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "documents", docID+".pdf"), []byte("%PDF-1.4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	newSearchApp := func(t *testing.T, hookName string) (*workspace, <-chan struct{}, chan func()) {
+		t.Helper()
+		app := &workspace{store: store}
+		book := notebook.Book{
+			ID:        "b-" + hookName,
+			Title:     "搜索取消",
+			Documents: []notebook.Document{{ID: docID, Title: "sample.pdf", LastPage: 1}},
+			Roots:     []string{"n1"},
+			Notes:     []notebook.Note{{ID: "n1", Title: "笔记"}},
+		}
+		app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+		posted := make(chan func(), 8)
+		app.postUI = func(fn func()) { posted <- fn }
+		canceled := make(chan struct{})
+		started := make(chan struct{})
+		app.searchPDFFn = func(ctx context.Context, _, _ string, _ int) ([]pdfSearchHit, bool, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return nil, false, ctx.Err()
+		}
+		app.pdf.searchOpen = true
+		app.pdf.searchQuery = "first"
+		app.startPDFSearch()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatalf("%s: search goroutine did not start", hookName)
+		}
+		return app, canceled, posted
+	}
+
+	hooks := []struct {
+		name string
+		run  func(*workspace)
+	}{
+		{"startPDFSearch", func(a *workspace) {
+			a.searchPDFFn = func(context.Context, string, string, int) ([]pdfSearchHit, bool, error) {
+				return nil, false, nil
+			}
+			a.pdf.searchQuery = "second"
+			a.startPDFSearch()
+		}},
+		{"clearPDFSearch", func(a *workspace) { a.clearPDFSearch() }},
+		{"togglePDFSearch", func(a *workspace) { a.togglePDFSearch() }},
+		{"resetPDF", func(a *workspace) { a.resetPDF(nil) }},
+		{"releaseMemoryCaches", func(a *workspace) { a.releaseMemoryCaches() }},
+	}
+	for _, h := range hooks {
+		app, canceled, posted := newSearchApp(t, h.name)
+		h.run(app)
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatalf("hook %s did not cancel active search context", h.name)
+		}
+		// Drain posted callbacks cleanly.
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				goto drained
+			}
+		}
+	drained:
+	}
+
+	// 4. Verify stale pre-reset search callback cannot overwrite a post-reset search on the same docID.
+	app, canceled, posted := newSearchApp(t, "stale-reset")
+	oldSeq := app.pdf.searchSeq
+	app.resetPDF([]notebook.Document{{ID: docID, Title: "sample.pdf", LastPage: 1}})
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("resetPDF did not cancel active search context")
+	}
+	newStarted := make(chan struct{})
+	newRelease := make(chan struct{})
+	app.searchPDFFn = func(ctx context.Context, _, _ string, _ int) ([]pdfSearchHit, bool, error) {
+		close(newStarted)
+		<-newRelease
+		return []pdfSearchHit{{Page: 1, Snippet: "fresh"}}, false, nil
+	}
+	app.pdf.searchOpen = true
+	app.pdf.searchQuery = "second"
+	app.startPDFSearch()
+	<-newStarted
+	if app.pdf.searchSeq <= oldSeq {
+		t.Fatalf("expected searchSeq to increase monotonically across resetPDF: old=%d new=%d", oldSeq, app.pdf.searchSeq)
+	}
+	// Drain old search callback first; it must not clear searchCancel or overwrite busy state.
+	oldCB := <-posted
+	oldCB()
+	if !app.pdf.searchBusy || app.pdf.searchCancel == nil || app.pdf.searchErr != "" {
+		t.Fatalf("stale pre-reset callback clobbered new search: busy=%v cancelNil=%v err=%q",
+			app.pdf.searchBusy, app.pdf.searchCancel == nil, app.pdf.searchErr)
+	}
+	close(newRelease)
+	newCB := <-posted
+	newCB()
+	if app.pdf.searchBusy || len(app.pdf.searchHits) != 1 || app.pdf.searchHits[0].Snippet != "fresh" {
+		t.Fatalf("expected fresh post-reset search result, busy=%v hits=%+v", app.pdf.searchBusy, app.pdf.searchHits)
+	}
+}
+
+func TestPDFBackgroundPoolAndControllerParallelThumbnails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock daemon not supported on Windows")
+	}
+	// 1. Verify pdfDaemonPool runs 3 mock daemon renders concurrently across distinct PIDs.
+	dir := t.TempDir()
+	pidLog := filepath.Join(dir, "pool-pids.log")
+	script := filepath.Join(dir, "mock-pool-pdf")
+	src := `#!/bin/sh
+if [ "$1" = "--daemon" ]; then
+  while IFS= read -r line; do
+    echo "$$" >> "` + pidLog + `"
+    case "$line" in
+      *\"page\":99*)
+        printf '{"count":12,"width":595,"height":842}\n'
+        ;;
+      *)
+        sleep 0.15
+        printf '{"count":12,"width":595,"height":842}\n'
+        ;;
+    esac
+  done
+fi
+`
+	if err := os.WriteFile(script, []byte(src), 0700); err != nil {
+		t.Fatal(err)
+	}
+	pool := newPDFDaemonPool(pdfBackgroundPoolSize, time.Minute)
+	defer pool.close()
+
+	// Pre-warm all 3 pool slots so macOS shell spawn latency is excluded from timing.
+	for _, slot := range pool.slots {
+		if _, err := slot.render(context.Background(), script, "/tmp/doc.pdf", 99, 160, "/tmp/out.png"); err != nil {
+			t.Fatalf("pool warmup failed: %v", err)
+		}
+	}
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	wg.Add(3)
+	for i := 0; i < 3; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			if _, err := pool.render(context.Background(), script, "/tmp/doc.pdf", i, 160, "/tmp/out.png"); err != nil {
+				t.Errorf("pool render %d failed: %v", i, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed >= 340*time.Millisecond {
+		t.Fatalf("expected 3 x 150ms pool renders to run concurrently, took %v", elapsed)
+	}
+	pidBytes, err := os.ReadFile(pidLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uniq := make(map[string]bool)
+	for _, pid := range strings.Split(strings.TrimSpace(string(pidBytes)), "\n") {
+		if pid != "" {
+			uniq[pid] = true
+		}
+	}
+	if len(uniq) < 2 {
+		t.Fatalf("expected multiple daemon worker PIDs in pool, got %v", uniq)
+	}
+
+	// 2. Deterministic controller test: 2 non-upgrade slots + 1 reserved pdfUpgrade slot.
+	dataDir := t.TempDir()
+	store := notebook.NewStore(dataDir)
+	docID := strings.Repeat("b", 64)
+	if err := os.MkdirAll(filepath.Join(dataDir, "documents"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "documents", docID+".pdf"), []byte("%PDF-1.4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc := notebook.Document{ID: docID, Title: "pool.pdf", LastPage: 1}
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:        "b-pool",
+		Title:     "并发缩略图",
+		Documents: []notebook.Document{{ID: doc.ID, Title: "pool.pdf", LastPage: 1}},
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "笔记"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	posted := make(chan func(), 16)
+	app.postUI = func(fn func()) { posted <- fn }
+
+	startedCh := make(chan int, 8)
+	release := make(chan struct{})
+	app.renderPDFFn = func(_ context.Context, _ string, page, side int, _ bool) (renderedPDFPage, error) {
+		startedCh <- page
+		<-release
+		return renderedPDFPage{
+			light:  ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 16, 20))),
+			count:  30,
+			side:   side,
+			aspect: 1.25,
+		}, nil
+	}
+
+	for page := 0; page < 4; page++ {
+		if err := app.loadPDFPage(pageRef{doc.ID, page}, pdfThumbnail, false, 160); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(app.pdf.background) != pdfBackgroundPoolSize-1 {
+		t.Fatalf("expected %d non-upgrade background slots claimed, got %d", pdfBackgroundPoolSize-1, len(app.pdf.background))
+	}
+	for i := 0; i < pdfBackgroundPoolSize-1; i++ {
+		select {
+		case <-startedCh:
+		case <-time.After(time.Second):
+			t.Fatalf("expected thumbnail %d to start concurrently", i)
+		}
+	}
+	// Reserved 3rd slot must accept pdfUpgrade immediately while thumbnails are blocked.
+	if err := app.loadPDFPage(pageRef{doc.ID, 10}, pdfUpgrade, false, 1600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case page := <-startedCh:
+		if page != 10 {
+			t.Fatalf("expected reserved slot to start upgrade page 10, got %d", page)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected pdfUpgrade to start immediately in reserved background slot")
+	}
+	// A 4th job must wait while all 3 slots are occupied.
+	if err := app.loadPDFPage(pageRef{doc.ID, 11}, pdfUpgrade, false, 1600); err != nil {
+		t.Fatal(err)
+	}
+	if len(app.pdf.background) != pdfBackgroundPoolSize {
+		t.Fatalf("expected background map capped at %d, got %d", pdfBackgroundPoolSize, len(app.pdf.background))
+	}
+	close(release)
+	for i := 0; i < 3; i++ {
+		select {
+		case fn := <-posted:
+			fn()
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for render completion callback %d", i)
+		}
+	}
+	if len(app.pdf.background) != 0 {
+		t.Fatalf("expected background slots cleared after completion, got %d", len(app.pdf.background))
+	}
+}
+
+func TestPDFForegroundIndependentFromBackground(t *testing.T) {
+	dataDir := t.TempDir()
+	store := notebook.NewStore(dataDir)
+	docID := strings.Repeat("c", 64)
+	if err := os.MkdirAll(filepath.Join(dataDir, "documents"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "documents", docID+".pdf"), []byte("%PDF-1.4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc := notebook.Document{ID: docID, Title: "fg-bg.pdf", LastPage: 1}
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:        "b-fg-bg",
+		Title:     "前后台解耦",
+		Documents: []notebook.Document{{ID: doc.ID, Title: "fg-bg.pdf", LastPage: 1}},
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "笔记"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	posted := make(chan func(), 64)
+	app.postUI = func(fn func()) { posted <- fn }
+
+	fgStarted := make(chan struct{})
+	fgRelease := make(chan struct{})
+	var bgStarted atomic.Int32
+	bgDone := make(chan int, 2)
+	app.renderPDFFn = func(_ context.Context, _ string, page, side int, background bool) (renderedPDFPage, error) {
+		if !background {
+			close(fgStarted)
+			<-fgRelease
+		} else {
+			bgStarted.Add(1)
+			bgDone <- page
+		}
+		return renderedPDFPage{
+			light:  ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 16, 20))),
+			count:  40,
+			side:   side,
+			aspect: 1.25,
+		}, nil
+	}
+
+	if err := app.loadPDFPage(pageRef{doc.ID, 0}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	<-fgStarted
+	// Duplicate foreground render must remain gated.
+	if err := app.loadPDFPage(pageRef{doc.ID, 1}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	// Background thumbnail and upgrade must start & finish while foreground is blocked.
+	if err := app.loadPDFPage(pageRef{doc.ID, 2}, pdfThumbnail, false, 160); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.loadPDFPage(pageRef{doc.ID, 3}, pdfUpgrade, false, 1600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-bgDone:
+		case <-time.After(time.Second):
+			t.Fatal("background render stalled waiting for foreground render")
+		}
+	}
+	if bgStarted.Load() != 2 {
+		t.Fatalf("expected both background renders to start while foreground active, got %d", bgStarted.Load())
+	}
+	close(fgRelease)
+	for i := 0; i < 3; i++ {
+		fn := <-posted
+		fn()
+	}
+
+	// Verify eviction limits remain 3 for full pages and 24 for thumbnails.
+	app.renderPDFFn = func(_ context.Context, _ string, page, side int, _ bool) (renderedPDFPage, error) {
+		return renderedPDFPage{
+			light:  ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 8, 10))),
+			count:  40,
+			side:   side,
+			aspect: 1.25,
+		}, nil
+	}
+	app.pdf.page = 0
+	for p := 0; p < 5; p++ {
+		if err := app.loadPDFPage(pageRef{doc.ID, p}, pdfUpgrade, false, 1024); err != nil {
+			t.Fatal(err)
+		}
+		fn := <-posted
+		fn()
+	}
+	if len(app.pdf.cache) != 3 {
+		t.Fatalf("expected full-page cache limit 3, got %d", len(app.pdf.cache))
+	}
+	for p := 0; p < 28; p++ {
+		if err := app.loadPDFPage(pageRef{doc.ID, p}, pdfThumbnail, false, 160); err != nil {
+			t.Fatal(err)
+		}
+		fn := <-posted
+		fn()
+	}
+	if len(app.pdf.thumbs) != 24 {
+		t.Fatalf("expected thumbnail cache limit 24, got %d", len(app.pdf.thumbs))
+	}
+}
+
+func TestBitmapReleasePixelsWithPNGAndPDFNight(t *testing.T) {
+	if !isSafeReleaseMediaFormat([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0}) {
+		t.Fatal("expected PNG signature to be safe for ReleasePixelsWith")
+	}
+	if !isSafeReleaseMediaFormat([]byte("GIF89a")) {
+		t.Fatal("expected GIF signature to be safe for ReleasePixelsWith")
+	}
+	if isSafeReleaseMediaFormat([]byte{0xFF, 0xD8, 0xFF, 0xE0}) {
+		t.Fatal("expected JPEG signature not to use ReleasePixelsWith")
+	}
+
+	// 1. PNG thumbnail ReleasePixelsWith draws identical pixels.
+	srcImg := image.NewRGBA(image.Rect(0, 0, 180, 120))
+	for y := 0; y < 120; y++ {
+		for x := 0; x < 180; x++ {
+			srcImg.SetRGBA(x, y, color.RGBA{R: uint8(x), G: uint8(y * 2), B: 140, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatal(err)
+	}
+	pngPath := filepath.Join(t.TempDir(), "thumb.png")
+	if err := os.WriteFile(pngPath, pngBuf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	thumb, fail, canRelease := decodeMediaBitmapMeta(pngPath, 128)
+	if fail != mediaFailNone || !canRelease || thumb == nil {
+		t.Fatalf("unexpected decodeMediaBitmapMeta: fail=%v canRelease=%v thumb=%v", fail, canRelease, thumb)
+	}
+	renderBmp := func(bm *ui.Bitmap) []byte {
+		tt := ui.NewTester(func() { ui.Image(bm) }, 160, 120)
+		return append([]byte(nil), tt.Image().Pix...)
+	}
+	wantThumb := renderBmp(thumb)
+	releaseMediaThumbnailPixels(thumb, pngPath)
+	gotThumb := renderBmp(thumb)
+	if !bytes.Equal(wantThumb, gotThumb) {
+		t.Fatal("released PNG thumbnail rendered different pixels")
+	}
+
+	// 2. PDF night bitmap ReleasePixelsWith draws identical pixels.
+	page := renderedPDFPage{
+		raster: srcImg,
+		night:  ui.NewBitmap(nightPDF(srcImg)),
+	}
+	wantNight := renderBmp(page.night)
+	releasePDFNightPixels(page)
+	gotNight := renderBmp(page.night)
+	if !bytes.Equal(wantNight, gotNight) {
+		t.Fatal("released PDF night bitmap rendered different pixels")
+	}
+}
+
+func makeBenchSearchAndRenderScript(b *testing.B) string {
+	b.Helper()
+	if runtime.GOOS == "windows" {
+		b.Skip("POSIX shell mock daemon not supported on Windows")
+	}
+	script := filepath.Join(b.TempDir(), "bench-pdf")
+	src := `#!/bin/sh
+if [ "$1" = "--daemon" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *\"action\":\"search\"*)
+        sleep 0.30
+        printf '{"count":16,"hits":[{"page":1,"snippet":"bench"}]}\n'
+        ;;
+      *)
+        sleep 0.03
+        printf '{"count":16,"width":595,"height":842}\n'
+        ;;
+    esac
+  done
+fi
+`
+	if err := os.WriteFile(script, []byte(src), 0700); err != nil {
+		b.Fatal(err)
+	}
+	return script
+}
+
+func BenchmarkPDFSearchAndThumbsSerialBaseline(b *testing.B) {
+	script := makeBenchSearchAndRenderScript(b)
+	shared := &pdfDaemonSlot{idleTTL: time.Minute}
+	defer shared.close()
+	b.ResetTimer()
+	var totalRenders time.Duration
+	for i := 0; i < b.N; i++ {
+		searchDone := make(chan struct{})
+		go func() {
+			defer close(searchDone)
+			if _, err := shared.search(context.Background(), script, "/tmp/doc.pdf", "bench", 50); err != nil {
+				b.Error(err)
+			}
+		}()
+		time.Sleep(10 * time.Millisecond)
+		renderStart := time.Now()
+		var wg sync.WaitGroup
+		wg.Add(8)
+		for p := 0; p < 8; p++ {
+			p := p
+			go func() {
+				defer wg.Done()
+				if _, err := shared.render(context.Background(), script, "/tmp/doc.pdf", p, 160, "/tmp/out.png"); err != nil {
+					b.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		totalRenders += time.Since(renderStart)
+		<-searchDone
+	}
+	b.ReportMetric(float64(totalRenders.Milliseconds())/float64(b.N), "renders_ms/op")
+}
+
+func BenchmarkPDFSearchAndThumbsIsolatedPool(b *testing.B) {
+	script := makeBenchSearchAndRenderScript(b)
+	searchSlot := &pdfDaemonSlot{idleTTL: time.Minute}
+	pool := newPDFDaemonPool(pdfBackgroundPoolSize, time.Minute)
+	defer searchSlot.close()
+	defer pool.close()
+	b.ResetTimer()
+	var totalRenders time.Duration
+	for i := 0; i < b.N; i++ {
+		searchDone := make(chan struct{})
+		go func() {
+			defer close(searchDone)
+			if _, err := searchSlot.search(context.Background(), script, "/tmp/doc.pdf", "bench", 50); err != nil {
+				b.Error(err)
+			}
+		}()
+		time.Sleep(10 * time.Millisecond)
+		renderStart := time.Now()
+		var wg sync.WaitGroup
+		wg.Add(8)
+		for p := 0; p < 8; p++ {
+			p := p
+			go func() {
+				defer wg.Done()
+				if _, err := pool.render(context.Background(), script, "/tmp/doc.pdf", p, 160, "/tmp/out.png"); err != nil {
+					b.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		totalRenders += time.Since(renderStart)
+		<-searchDone
+	}
+	b.ReportMetric(float64(totalRenders.Milliseconds())/float64(b.N), "renders_ms/op")
 }

@@ -19,23 +19,33 @@ type pdfSearchHit struct {
 }
 
 func searchPDFText(docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
+	return searchPDFTextContext(context.Background(), docPath, query, maxHits)
+}
+
+func searchPDFTextContext(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || docPath == "" {
 		return nil, false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	if maxHits <= 0 {
 		maxHits = 200
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	hits, ok := searchPDFPlatform(ctx, docPath, query, maxHits+1)
-	cancel()
+	searchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	hits, ok := searchPDFPlatform(searchCtx, docPath, query, maxHits+1)
 	if ok {
 		if len(hits) > maxHits {
 			return hits[:maxHits], true, nil
 		}
 		return hits, false, nil
 	}
-	return searchPDFTextPureGo(docPath, query, maxHits)
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return searchPDFTextPureGoContext(searchCtx, docPath, query, maxHits)
 }
 
 var (
@@ -46,9 +56,16 @@ var (
 // searchPDFTextPureGo scans raw and FlateDecode PDF content streams for text
 // literals and hex strings as a zero-CGO fallback when native PDFKit is unavailable.
 func searchPDFTextPureGo(docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
+	return searchPDFTextPureGoContext(context.Background(), docPath, query, maxHits)
+}
+
+func searchPDFTextPureGoContext(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	if maxHits <= 0 {
 		maxHits = 200
@@ -74,6 +91,9 @@ func searchPDFTextPureGo(docPath, query string, maxHits int) ([]pdfSearchHit, bo
 	var hits []pdfSearchHit
 	queryLower := strings.ToLower(query)
 	for idx, loc := range matches {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		if len(hits) >= limit {
 			break
 		}

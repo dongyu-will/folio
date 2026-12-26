@@ -30,13 +30,14 @@ type pageRef struct {
 }
 
 type renderedPDFPage struct {
-	light, night *ui.Bitmap
-	raster       *image.RGBA
-	count        int
-	side         int
-	failedSide   int
-	aspect       float32
-	err          error
+	light, night  *ui.Bitmap
+	nightReleased bool
+	raster        *image.RGBA
+	count         int
+	side          int
+	failedSide    int
+	aspect        float32
+	err           error
 }
 
 func (p renderedPDFPage) aspectRatio() float32 {
@@ -68,6 +69,8 @@ type pdfDaemonRequest struct {
 	MaxHits int    `json:"maxHits,omitempty"`
 }
 
+const pdfBackgroundPoolSize = 3
+
 type darwinPDFSlot = pdfDaemonSlot
 
 type pdfDaemonSlot struct {
@@ -83,7 +86,9 @@ type pdfDaemonSlot struct {
 	idleTTL      time.Duration
 }
 
-func (s *pdfDaemonSlot) stopLocked() {
+// detachLocked closes pipes and kills the child process without waiting for exit
+// while holding s.mu, so unrelated workers and close/cancel callers never stall.
+func (s *pdfDaemonSlot) detachLocked() chan struct{} {
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
@@ -102,15 +107,16 @@ func (s *pdfDaemonSlot) stopLocked() {
 	s.done = nil
 	s.rendererPath = ""
 	s.rendererArgs = ""
-	if done != nil {
-		<-done
-	}
+	return done
 }
 
 func (s *pdfDaemonSlot) close() {
 	s.mu.Lock()
-	s.stopLocked()
+	done := s.detachLocked()
 	s.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (s *pdfDaemonSlot) startLocked(renderer string, args []string) error {
@@ -121,12 +127,12 @@ func (s *pdfDaemonSlot) startLocked(renderer string, args []string) error {
 	if s.cmd != nil && s.rendererPath == renderer && s.rendererArgs == argsKey {
 		select {
 		case <-s.done:
-			s.stopLocked()
+			s.detachLocked()
 		default:
 			return nil
 		}
 	} else if s.cmd != nil {
-		s.stopLocked()
+		s.detachLocked()
 	}
 
 	cmd := exec.Command(renderer, args...)
@@ -168,10 +174,14 @@ func (s *pdfDaemonSlot) scheduleIdleLocked() {
 	}
 	gen := s.gen
 	s.timer = time.AfterFunc(ttl, func() {
+		var done chan struct{}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		if s.gen == gen {
-			s.stopLocked()
+			done = s.detachLocked()
+		}
+		s.mu.Unlock()
+		if done != nil {
+			<-done
 		}
 	})
 }
@@ -199,7 +209,7 @@ func (s *pdfDaemonSlot) request(ctx context.Context, renderer string, args []str
 			break
 		}
 		if _, err := s.stdin.Write(payload); err != nil {
-			s.stopLocked()
+			s.detachLocked()
 			continue
 		}
 		type lineResult struct {
@@ -215,24 +225,82 @@ func (s *pdfDaemonSlot) request(ctx context.Context, renderer string, args []str
 		select {
 		case res := <-ch:
 			if res.err != nil {
-				s.stopLocked()
+				s.detachLocked()
 				continue
 			}
 			var out pdfRenderResult
 			if err := json.Unmarshal(bytes.TrimSpace(res.line), &out); err != nil {
-				s.stopLocked()
+				s.detachLocked()
 				return pdfRenderResult{}, err
 			}
 			s.scheduleIdleLocked()
 			return out, nil
 		case <-ctx.Done():
-			s.stopLocked()
-			<-ch
+			// ch is buffered and cmd.Wait() reaps the detached process asynchronously.
+			s.detachLocked()
 			return pdfRenderResult{}, ctx.Err()
 		}
 	}
 
 	return pdfRenderResult{}, errors.New("PDF 渲染进程无响应")
+}
+
+type pdfDaemonPool struct {
+	slots   []*pdfDaemonSlot
+	free    chan *pdfDaemonSlot
+	idleTTL time.Duration
+}
+
+func newPDFDaemonPool(size int, idleTTL time.Duration) *pdfDaemonPool {
+	if size < 1 {
+		size = 1
+	}
+	p := &pdfDaemonPool{
+		slots:   make([]*pdfDaemonSlot, size),
+		free:    make(chan *pdfDaemonSlot, size),
+		idleTTL: idleTTL,
+	}
+	for i := range p.slots {
+		slot := &pdfDaemonSlot{idleTTL: idleTTL}
+		p.slots[i] = slot
+		p.free <- slot
+	}
+	return p
+}
+
+func (p *pdfDaemonPool) acquire(ctx context.Context) (*pdfDaemonSlot, error) {
+	select {
+	case slot := <-p.free:
+		return slot, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (p *pdfDaemonPool) release(slot *pdfDaemonSlot) {
+	p.free <- slot
+}
+
+func (p *pdfDaemonPool) render(ctx context.Context, renderer, path string, page, maxSide int, output string, args ...string) (pdfRenderResult, error) {
+	slot, err := p.acquire(ctx)
+	if err != nil {
+		return pdfRenderResult{}, err
+	}
+	defer p.release(slot)
+	return slot.render(ctx, renderer, path, page, maxSide, output, args...)
+}
+
+func (p *pdfDaemonPool) close() {
+	var wg sync.WaitGroup
+	wg.Add(len(p.slots))
+	for _, slot := range p.slots {
+		slot := slot
+		go func() {
+			defer wg.Done()
+			slot.close()
+		}()
+	}
+	wg.Wait()
 }
 
 func (s *pdfDaemonSlot) render(ctx context.Context, renderer, path string, page, maxSide int, output string, args ...string) (pdfRenderResult, error) {
@@ -284,6 +352,10 @@ func closePDFRendererCache() {
 }
 
 func renderPDF(path string, page, maxSide int, background bool) (renderedPDFPage, error) {
+	return renderPDFWithContext(context.Background(), path, page, maxSide, background)
+}
+
+func renderPDFWithContext(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error) {
 	f, err := os.CreateTemp("", "mgnote-pdf-*.png")
 	if err != nil {
 		return renderedPDFPage{}, err
@@ -293,7 +365,7 @@ func renderPDF(path string, page, maxSide int, background bool) (renderedPDFPage
 	if err := f.Close(); err != nil {
 		return renderedPDFPage{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	result, err := renderPDFPlatform(ctx, path, page, maxSide, output, background)
 	if err != nil {
@@ -384,4 +456,14 @@ func nightPDF(src *image.RGBA) *image.RGBA {
 		dst.Pix[i+3] = 255
 	}
 	return dst
+}
+
+func releasePDFNightPixels(page renderedPDFPage) {
+	if page.night == nil || page.raster == nil {
+		return
+	}
+	raster := page.raster
+	page.night.ReleasePixelsWith(func() (image.Image, error) {
+		return nightPDF(raster), nil
+	})
 }

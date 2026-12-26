@@ -191,6 +191,8 @@ type workspace struct {
 	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
 	writeClipboardFn    func(string)
 	onSearchSubtitle    func(id string)
+	renderPDFFn         func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
+	searchPDFFn         func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
 
 	updateMu                    sync.Mutex
 	update                      updateUIState
@@ -1587,6 +1589,22 @@ func (a *workspace) trackInk() uint64 {
 		return a.inkRev.Get()
 	}
 	return 0
+}
+
+func (a *workspace) postUIUpdate(fn func()) bool {
+	a.importMu.Lock()
+	win := a.win
+	post := a.postUI
+	a.importMu.Unlock()
+	if win != nil {
+		win.Update(fn)
+		return true
+	}
+	if post != nil {
+		post(fn)
+		return true
+	}
+	return false
 }
 
 func (a *workspace) updateUI(fn func()) {

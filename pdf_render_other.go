@@ -16,12 +16,14 @@ import (
 
 var (
 	darwinPDFForeground = &pdfDaemonSlot{idleTTL: 60 * time.Second}
-	darwinPDFBackground = &pdfDaemonSlot{idleTTL: 60 * time.Second}
+	darwinPDFBackground = newPDFDaemonPool(pdfBackgroundPoolSize, 60*time.Second)
+	darwinPDFSearch     = &pdfDaemonSlot{idleTTL: 60 * time.Second}
 )
 
 func closePDFRendererCachePlatform() {
 	darwinPDFForeground.close()
 	darwinPDFBackground.close()
+	darwinPDFSearch.close()
 	if runtime.GOOS == "android" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = mygo.Native(androidopen.PluginID).Call(ctx, "closePDFCache", nil, nil)
@@ -41,11 +43,10 @@ func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, outp
 		if renderer == "" {
 			return pdfRenderResult{}, errors.New("找不到 PDFKit 渲染器")
 		}
-		slot := darwinPDFForeground
 		if background {
-			slot = darwinPDFBackground
+			return darwinPDFBackground.render(ctx, renderer, path, page, maxSide, output)
 		}
-		return slot.render(ctx, renderer, path, page, maxSide, output)
+		return darwinPDFForeground.render(ctx, renderer, path, page, maxSide, output)
 	default:
 		return pdfRenderResult{}, errors.New("PDF 渲染支持 Android、macOS 和 Windows")
 	}
@@ -59,7 +60,7 @@ func searchPDFPlatform(ctx context.Context, docPath, query string, maxHits int) 
 	if renderer == "" {
 		return nil, false
 	}
-	hits, err := darwinPDFBackground.search(ctx, renderer, docPath, query, maxHits)
+	hits, err := darwinPDFSearch.search(ctx, renderer, docPath, query, maxHits)
 	if err != nil {
 		return nil, false
 	}
