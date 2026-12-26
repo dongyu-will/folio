@@ -143,7 +143,7 @@ func TestImportPDFAndPackagePDFsConcurrentWithGCDocuments(t *testing.T) {
 			"a.pdf": pdfA,
 			"b.pdf": pdfB,
 		})
-		docs, err := store.importPackagePDFs(context.Background(), pkgPath, nil, nil)
+		docs, _, err := store.importPackagePDFs(context.Background(), pkgPath, nil, nil)
 		if err != nil {
 			stop.Store(true)
 			wg.Wait()
