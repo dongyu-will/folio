@@ -352,6 +352,9 @@ func (a *workspace) workspaceToolbar(p palette, width, barH float32) {
 				}
 			}
 			if k.showPrefs {
+				designToolbarButton(p, icCommand, "命令面板", btnSize, true, k.editing, a.openCommandPalette).
+					Key("toolbar-command-palette").
+					Style(touchHitSlop(touch, btnSize, btnSize))
 				ui.Box().Style(s.NoShrink(true)).Children(func() {
 					designToolbarButton(p, icSettings, "设置", btnSize, true, k.editing, a.openPreferences)
 					if k.hasBadge {

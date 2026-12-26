@@ -1100,10 +1100,29 @@ func (a *workspace) mobileHeader(p palette, side bool) {
 			brandMark(p, 22)
 			ui.Text("Folio").Style(s.FontSize(15), s.FontWeight(700), s.LetterSpacing(-0.3), s.TextColor(p.ink), s.SingleLine(true))
 		})
+		a.mobileCommandPaletteButton(p)
 		a.transferButton(p)
 		a.mobileSettingsButton(p)
 	})
 	horizontalRule(p)
+}
+
+func (a *workspace) mobileCommandPaletteButton(p palette) {
+	ui.Dynamic(func() {
+		a.trackUI()
+		disabled := a.editing()
+		ui.ButtonBase().Key("mobile-command-palette").Label("命令面板").Tooltip("命令面板").Style(
+			s.Width(34), s.Height(34), s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.TextColor(p.quiet),
+			s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+			s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+			s.Disabled(s.TextColor(p.quiet.Alpha(.4))),
+			touchHitSlop(a.touchUI(), 34, 34),
+			pressPoseAttr(disabled),
+		).Disabled(disabled).FocusRingColor(p.accent).OnClick(a.openCommandPalette).Children(func() {
+			ui.Icon(icCommand).Style(s.Width(15), s.Height(15))
+		})
+	})
 }
 
 func (a *workspace) mobileSettingsButton(p palette) {

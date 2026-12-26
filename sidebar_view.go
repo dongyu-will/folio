@@ -85,6 +85,33 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 			})
 		})
 
+		shortcutMemo := ui.NewMemo(func() string {
+			a.trackUI()
+			return shortcutDisplayText(a.shortcutFor(scCommandPalette))
+		})
+		ui.ButtonBase().Key("sidebar-command-palette").Style(
+			s.Height(36), s.Width(s.Fill), s.NoShrink(true), s.Padding(0, 10, 0, 10), s.Gap(8), s.Align(s.Center), s.Radius(99),
+			s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.rule), s.TextColor(p.secondary),
+			s.Hover(s.Background(p.hover), s.BorderColor(p.border), s.TextColor(p.ink)),
+			s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+			s.Disabled(s.TextColor(p.quiet.Alpha(.45))),
+			touchHitSlop(a.touchUI(), 44, 36),
+			pressPoseAttr(false),
+		).Label("命令面板").Tooltip("命令面板").Disabled(func() bool { a.trackUI(); return a.editing() }).FocusRingColor(p.accent).OnClick(a.openCommandPalette).Children(func() {
+			ui.Icon(icCommand).Style(s.Width(14), s.Height(14), s.TextColor(p.quiet), s.NoShrink(true))
+			ui.Text("命令面板").Style(s.FontSize(12.5), s.FontWeight(550), s.LetterSpacing(-0.1), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+			ui.Show(func() bool {
+				return !a.touchUI() && shortcutMemo.Get() != ""
+			}, func() {
+				ui.Row().Key("sidebar-command-shortcut").Style(
+					s.Height(20), s.Padding(0, 6), s.Radius(5), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Background(p.badgeBg), s.BorderWidth(1), s.BorderColor(p.rule),
+				).Children(func() {
+					ui.Text(shortcutMemo).Style(s.FontSize(11), s.FontWeight(550), s.TextColor(p.quiet), s.SingleLine(true))
+				})
+			})
+		})
+
 		// Recessed Apple/Linear search field + filter popover button
 		ui.Watch(a.sigQuery.Get, func(q, _ string) {
 			if a.query != q {
