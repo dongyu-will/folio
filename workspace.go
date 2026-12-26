@@ -44,32 +44,20 @@ const (
 )
 
 type workspace struct {
-	store                 *notebook.Store
-	win                   *mygo.Window
-	books                 []notebook.Book
-	tree                  noteTree
-	settings              notebook.Settings
-	preferencesOpen       bool
-	commandPaletteOpen    bool
-	activeOverlayDepth    int
-	storageBytes          int64
-	webdavURL             string
-	webdavUser            string
-	webdavPassword        string
-	webdavPasswordLoaded  bool
-	webdavPasswordScope   string
-	webdavPasswordBound   string
-	webdavBusy            bool
-	webdavStatus          string
-	webdavSessionPassword string
-	webdavSessionKey      string
-	webdavSessionNotice   string
-	webdavSecrets         webdavSecretStore
+	store              *notebook.Store
+	win                *mygo.Window
+	books              []notebook.Book
+	tree               noteTree
+	settings           notebook.Settings
+	preferencesOpen    bool
+	commandPaletteOpen bool
+	activeOverlayDepth int
+	storageBytes       int64
 
 	bookID, scope, selected, query string
 	bookChoice                     string
 	activeTrail                    []string
-	page, prevPage                 screen
+	page                           screen
 	editMode                       editorMode
 	draftTitle, draftBody          string
 	origTitle, origBody            string
@@ -141,9 +129,6 @@ type workspace struct {
 	sigPDFTOC                                      *ui.Signal[bool]
 	sigPDFJump                                     *ui.Signal[string]
 	sigPDFSearch                                   *ui.Signal[string]
-	sigWebDAVURL                                   *ui.Signal[string]
-	sigWebDAVUser                                  *ui.Signal[string]
-	sigWebDAVPass                                  *ui.Signal[string]
 	sigShortcuts                                   map[string]*ui.Signal[ui.KeyShortcut]
 	shortcutRev                                    uint64
 	expanded                                       map[string]bool
@@ -221,7 +206,6 @@ type workspace struct {
 	toastGen         uint64
 
 	camAnim          cameraSpring
-	pageDir          int8
 	previewDir       int8
 	outlineFocusID   string
 	outlineFocusRev  uint64
@@ -233,8 +217,6 @@ type workspace struct {
 	discardShakeRun  uint64
 	pdfPageShakeRun  uint64
 	maskFades        fadeTracker
-	shapeSnapAt      time.Time
-	shapeSnapKey     string
 
 	pdfPageSaveMu    sync.Mutex
 	pdfPageSaveTimer *time.Timer
@@ -661,7 +643,7 @@ func (a *workspace) touchUI() bool {
 func (a *workspace) enterSplitMode() {
 	a.mode = splitMode
 	a.drawing.dockOpen = true
-	if a.lastViewW > 0 && a.lastViewW < 1040 && !a.settings.SidebarCollapsed {
+	if a.lastViewW > 0 && a.lastViewW < 1160 && !a.settings.SidebarCollapsed {
 		a.sidebarHiddenForSplit = true
 	}
 }
@@ -877,6 +859,11 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		preferred = a.bookID
 	}
 	i := slices.IndexFunc(a.books, func(b notebook.Book) bool { return b.ID == preferred })
+	if i < 0 {
+		if preferredTopic := notebook.BookTopicID(preferred); preferredTopic != "" {
+			i = slices.IndexFunc(a.books, func(b notebook.Book) bool { return notebook.BookTopicID(b.ID) == preferredTopic })
+		}
+	}
 	if i < 0 && len(a.books) > 0 {
 		i = 0
 	}
@@ -902,7 +889,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 	if a.bookID != book.ID {
 		prevSelected := a.selected
 		prevTrail := a.activeTrail
-		sameTopic := bookTopicKey(a.bookID) != "" && bookTopicKey(a.bookID) == bookTopicKey(book.ID)
+		sameTopic := notebook.BookTopicID(a.bookID) != "" && notebook.BookTopicID(a.bookID) == notebook.BookTopicID(book.ID)
 		a.bookID = book.ID
 		a.canvasReady = false
 		a.resetExpanded()
@@ -959,14 +946,6 @@ func (a *workspace) replaceBook(book notebook.Book) {
 		a.bookChoice = book.ID
 		a.tree = buildTree(book)
 	}
-}
-
-func bookTopicKey(id string) string {
-	_, topic, ok := strings.Cut(id, "/")
-	if !ok {
-		return ""
-	}
-	return topic
 }
 
 func (a *workspace) firstNote() string {
@@ -1146,9 +1125,6 @@ func (a *workspace) openNoteWithTrail(id string, trail []string) {
 	if a.scope != "" && !slices.Contains(useTrail, a.scope) {
 		a.scope = ""
 	}
-	if a.page != detail {
-		a.prevPage = a.page
-	}
 	a.setNoteWithTrail(id, useTrail)
 	a.focusSelected = true
 	a.page = detail
@@ -1261,9 +1237,6 @@ func (a *workspace) openChildNote(id string) {
 		if !slices.Contains(check, a.scope) {
 			a.scope = ""
 		}
-	}
-	if a.page != detail {
-		a.prevPage = a.page
 	}
 	a.setNoteWithTrail(id, nextTrail)
 	a.focusSelected = true
@@ -1424,19 +1397,6 @@ func (a *workspace) ensureReactive() {
 	a.sigPDFTOC = bindBool(a.pdfTOCOpen, func() bool { return a.pdfTOCOpen }, func(v bool) { a.pdfTOCOpen = v })
 	a.sigPDFJump = bindStr(a.pdf.jumpPageText, func() string { return a.pdf.jumpPageText }, func(v string) { a.pdf.jumpPageText = v })
 	a.sigPDFSearch = bindStr(a.pdf.searchQuery, func() string { return a.pdf.searchQuery }, func(v string) { a.pdf.searchQuery = v })
-	a.sigWebDAVURL = bindStr(a.webdavURL, func() string { return a.webdavURL }, func(v string) {
-		a.webdavURL = v
-		a.onWebDAVEndpointDraftChanged()
-	})
-	a.sigWebDAVUser = bindStr(a.webdavUser, func() string { return a.webdavUser }, func(v string) {
-		a.webdavUser = v
-		a.onWebDAVEndpointDraftChanged()
-	})
-	a.sigWebDAVPass = bindStr(a.webdavPassword, func() string { return a.webdavPassword }, func(v string) {
-		a.webdavPassword = v
-		a.webdavPasswordScope = webdavSecretKeyFor(a.webdavURL, a.webdavUser)
-		a.webdavPasswordBound = ""
-	})
 	a.sigShortcuts = make(map[string]*ui.Signal[ui.KeyShortcut], len(shortcutCatalog))
 	for _, spec := range shortcutCatalog {
 		id := spec.ID
@@ -1479,9 +1439,6 @@ func (a *workspace) syncSignals() {
 	syncBool(a.sigPDFTOC, a.pdfTOCOpen)
 	syncStr(a.sigPDFJump, a.pdf.jumpPageText)
 	syncStr(a.sigPDFSearch, a.pdf.searchQuery)
-	syncStr(a.sigWebDAVURL, a.webdavURL)
-	syncStr(a.sigWebDAVUser, a.webdavUser)
-	syncStr(a.sigWebDAVPass, a.webdavPassword)
 	for _, spec := range shortcutCatalog {
 		if sig := a.sigShortcuts[spec.ID]; sig != nil {
 			want := a.shortcutFor(spec.ID)

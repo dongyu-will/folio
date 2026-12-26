@@ -563,7 +563,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 									ui.Text(fmt.Sprint(secCount)).Style(
 										style.FontSize(10), style.FontWeight(650), style.FontFeatures("tnum"),
 										style.TextColor(ct.headerInk.Alpha(.75)), style.SingleLine(true),
-									).ContentTransition(ctNumeric(false))
+									).ContentTransition(ctNumeric)
 								})
 							})
 						}

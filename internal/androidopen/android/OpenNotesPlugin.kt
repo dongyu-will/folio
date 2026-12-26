@@ -130,8 +130,7 @@ class OpenNotesPlugin : MyGoPlugin {
     }
 
     private fun canInstallAPK(context: Context): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-            context.packageManager.canRequestPackageInstalls()
+        context.packageManager.canRequestPackageInstalls()
 
     private fun systemProxyUrl(context: Context): String {
         val defaultProxy = try {

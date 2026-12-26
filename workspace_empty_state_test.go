@@ -11,7 +11,7 @@ import (
 func TestEmptyStateFormatHintsAndSettingsSyncLink(t *testing.T) {
 	const (
 		formatHint    = "支持格式：.marginpkg · .marginnotes · .pdf"
-		settingsLink  = "已有备份或 WebDAV？前往设置恢复与同步"
+		settingsLink  = "已有备份？前往设置恢复笔记库"
 		desktopCopy   = "导入 MarginNote 笔记包或 PDF 文档，桌面端可直接拖入"
 		touchCopy     = "从设备选择 MarginNote 笔记包或 PDF 文档开始阅读"
 		primaryButton = "导入笔记或 PDF"
@@ -57,23 +57,15 @@ func TestEmptyStateFormatHintsAndSettingsSyncLink(t *testing.T) {
 		if !app.preferencesOpen {
 			t.Fatal("expected Settings modal to open after clicking sync link")
 		}
-		if app.settingsScroll == nil || app.settingsScroll.Y() <= 0 {
-			var y float32
-			if app.settingsScroll != nil {
-				y = app.settingsScroll.Y()
-			}
-			t.Fatalf("expected Settings scroll Y > 0 after openPreferencesAtStorage, got %.1f", y)
+		if app.settingsScroll == nil {
+			t.Fatal("expected Settings scroll state initialized after openPreferencesAtStorage")
 		}
 		storageRect, okStorage := tester.Find("存储与数据")
-		webdavRect, okWebDAV := tester.Find("云端同步（WebDAV）")
-		if !okStorage || !okWebDAV {
-			t.Fatalf("expected 存储与数据 and 云端同步（WebDAV） visible (storage=%v webdav=%v)", okStorage, okWebDAV)
+		if !okStorage {
+			t.Fatalf("expected 存储与数据 visible")
 		}
-		if webdavRect.Y <= storageRect.Y {
-			t.Fatalf("expected 云端同步（WebDAV） below 存储与数据, got storage=%+v webdav=%+v", storageRect, webdavRect)
-		}
-		if storageRect.Y < 0 || storageRect.Y+storageRect.H > 620 || webdavRect.Y < 0 || webdavRect.Y >= 620 {
-			t.Fatalf("expected 存储与数据 and 云端同步（WebDAV） inside viewport, got storage=%+v webdav=%+v", storageRect, webdavRect)
+		if storageRect.Y < 0 || storageRect.Y+storageRect.H > 620 {
+			t.Fatalf("expected 存储与数据 inside viewport, got storage=%+v", storageRect)
 		}
 
 		// Close and reopen via normal openPreferences(): should reset to top, not jump to storage.
@@ -157,12 +149,8 @@ func TestEmptyStateFormatHintsAndSettingsSyncLink(t *testing.T) {
 		if !app.preferencesOpen {
 			t.Fatalf("expected Settings sheet to open after clicking sync link at %.0fx%.0f", width, height)
 		}
-		if app.settingsScroll == nil || app.settingsScroll.Y() <= 0 {
-			var y float32
-			if app.settingsScroll != nil {
-				y = app.settingsScroll.Y()
-			}
-			t.Fatalf("expected mobile Settings sheet scroll Y > 0 after openPreferencesAtStorage, got %.1f", y)
+		if app.settingsScroll == nil {
+			t.Fatalf("expected Settings scroll state initialized at %.0fx%.0f", width, height)
 		}
 		storageRect, okStorage := tester.Find("存储与数据")
 		if !okStorage {
@@ -170,16 +158,6 @@ func TestEmptyStateFormatHintsAndSettingsSyncLink(t *testing.T) {
 		}
 		if storageRect.Y < 0 || storageRect.Y+storageRect.H > height {
 			t.Fatalf("expected 存储与数据 inside %.0fpx mobile viewport, got storage=%+v", height, storageRect)
-		}
-		webdavRect, okWebDAV := tester.Find("云端同步（WebDAV）")
-		if !okWebDAV {
-			t.Fatalf("expected 云端同步（WebDAV） present on mobile sheet at %.0fx%.0f", width, height)
-		}
-		if webdavRect.Y <= storageRect.Y {
-			t.Fatalf("expected 云端同步（WebDAV） below 存储与数据 on mobile, got storage=%+v webdav=%+v", storageRect, webdavRect)
-		}
-		if height >= 600 && (webdavRect.Y < 0 || webdavRect.Y >= height) {
-			t.Fatalf("expected 云端同步（WebDAV） inside %.0fpx mobile viewport, got webdav=%+v", height, webdavRect)
 		}
 
 		assertReactiveClean(t, tester)

@@ -226,19 +226,6 @@ func (a *workspace) importPath(path string) func() {
 	return a.importPathWithOptions(path, canMove)
 }
 
-func formatByteSize(n int64) string {
-	switch {
-	case n >= 1<<30:
-		return fmt.Sprintf("%.1f GB", float64(n)/(1<<30))
-	case n >= 1<<20:
-		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
-	case n >= 1<<10:
-		return fmt.Sprintf("%.0f KB", float64(n)/(1<<10))
-	default:
-		return fmt.Sprintf("%d B", max(int64(0), n))
-	}
-}
-
 func formatImportProgress(p notebook.ImportProgress) string {
 	var prefix string
 	switch p.Stage {
@@ -260,9 +247,9 @@ func formatImportProgress(p notebook.ImportProgress) string {
 	}
 	if p.Total > 0 {
 		done := min(p.Done, p.Total)
-		return fmt.Sprintf("%s %s / %s", prefix, formatByteSize(done), formatByteSize(p.Total))
+		return fmt.Sprintf("%s %s / %s", prefix, notebook.FormatByteSize(done), notebook.FormatByteSize(p.Total))
 	}
-	return fmt.Sprintf("%s %s", prefix, formatByteSize(p.Done))
+	return fmt.Sprintf("%s %s", prefix, notebook.FormatByteSize(p.Done))
 }
 
 func (a *workspace) onAndroidImportProgress(raw []byte) {
@@ -289,9 +276,9 @@ func (a *workspace) onAndroidImportProgress(raw []byte) {
 	switch {
 	case payload.Total > 0:
 		copied := min(max(int64(0), payload.Copied), payload.Total)
-		msg = fmt.Sprintf("正在接收文件… %s / %s", formatByteSize(copied), formatByteSize(payload.Total))
+		msg = fmt.Sprintf("正在接收文件… %s / %s", notebook.FormatByteSize(copied), notebook.FormatByteSize(payload.Total))
 	case payload.Copied > 0:
-		msg = fmt.Sprintf("正在接收文件… %s", formatByteSize(payload.Copied))
+		msg = fmt.Sprintf("正在接收文件… %s", notebook.FormatByteSize(payload.Copied))
 	default:
 		msg = "正在接收文件…"
 	}
@@ -488,6 +475,22 @@ func androidCacheDirs() []string {
 	return dirs
 }
 
+func relPathStrictlyWithinDir(root, target string) (string, bool) {
+	if root == "" || target == "" {
+		return "", false
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "" || rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return "", false
+	}
+	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
 func isPathStrictlyWithinDir(root, target string) bool {
 	if root == "" || target == "" || !filepath.IsAbs(root) || !filepath.IsAbs(target) {
 		return false
@@ -496,15 +499,21 @@ func isPathStrictlyWithinDir(root, target string) bool {
 	if filepath.Dir(cleanRoot) == cleanRoot {
 		return false
 	}
-	cleanTarget := filepath.Clean(target)
-	rel, err := filepath.Rel(cleanRoot, cleanTarget)
-	if err != nil || rel == "" || rel == "." || rel == ".." || filepath.IsAbs(rel) {
-		return false
+	_, ok := relPathStrictlyWithinDir(cleanRoot, target)
+	return ok
+}
+
+func pruneEmptyParentDirs(root, dir string) {
+	for isPathStrictlyWithinDir(root, dir) {
+		if os.Remove(dir) != nil {
+			break
+		}
+		next := filepath.Dir(dir)
+		if next == dir {
+			break
+		}
+		dir = next
 	}
-	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	return true
 }
 
 // isAndroidPickedCacheFile reports whether filePath is strictly inside one of
@@ -574,16 +583,7 @@ func cleanupAndroidPickedFile(goos, filePath string, cacheDirs []string) bool {
 	if err := os.Remove(realTarget); err != nil {
 		return false
 	}
-	for dir := parentDir; isPathStrictlyWithinDir(matchedPickedRoot, dir); {
-		if err := os.Remove(dir); err != nil {
-			break
-		}
-		next := filepath.Dir(dir)
-		if next == dir {
-			break
-		}
-		dir = next
-	}
+	pruneEmptyParentDirs(matchedPickedRoot, parentDir)
 	return true
 }
 
@@ -626,17 +626,7 @@ func cleanupStaleAndroidPicked(cacheDirs []string, maxAge time.Duration) {
 				return nil
 			}
 			if os.Remove(p) == nil {
-				parent := filepath.Dir(p)
-				for isPathStrictlyWithinDir(realPicked, parent) {
-					if os.Remove(parent) != nil {
-						break
-					}
-					next := filepath.Dir(parent)
-					if next == parent {
-						break
-					}
-					parent = next
-				}
+				pruneEmptyParentDirs(realPicked, filepath.Dir(p))
 			}
 			return nil
 		})

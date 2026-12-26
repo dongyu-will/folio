@@ -234,7 +234,6 @@ func (a *workspace) view() {
 				ui.Shortcut(0, ui.KeyEscape, closeTOC)
 			case k.page != browse:
 				back := func() {
-					a.pageDir = -1
 					a.page = browse
 					a.notify()
 				}
@@ -473,7 +472,6 @@ func (a *workspace) view() {
 		})
 		ui.Watch(narrowDrawerOpen.Get, func(open, prev bool) {
 			if !open && prev && a.page == libraryScreen {
-				a.pageDir = -1
 				a.page = browse
 				a.notify()
 			}
@@ -537,7 +535,6 @@ func (a *workspace) view() {
 		})
 		ui.Watch(narrowDetailOpen.Get, func(open, prev bool) {
 			if !open && prev && !isCurrentlyWide() && a.page == detail && !a.editing() && !a.preferencesOpen {
-				a.pageDir = -1
 				a.page = browse
 				a.notify()
 			}
@@ -1105,8 +1102,8 @@ func (a *workspace) emptyState(p palette, availableH float32) {
 					s.Hover(s.Background(p.hover)),
 					s.Pressed(s.Background(p.pressed)),
 					pressPoseAttr(false),
-				).Label("已有备份或 WebDAV？前往设置恢复与同步").FocusRingColor(p.accent).OnClick(a.openPreferencesAtStorage).Children(func() {
-					ui.Text("已有备份或 WebDAV？前往设置恢复与同步").Style(s.FontSize(12.5), s.FontWeight(550), s.TextAlign(s.Center))
+				).Label("已有备份？前往设置恢复笔记库").FocusRingColor(p.accent).OnClick(a.openPreferencesAtStorage).Children(func() {
+					ui.Text("已有备份？前往设置恢复笔记库").Style(s.FontSize(12.5), s.FontWeight(550), s.TextAlign(s.Center))
 					ui.Icon(icChevronRight).Style(s.Width(13), s.Height(13), s.NoShrink(true))
 				})
 			})
@@ -1126,7 +1123,6 @@ func (a *workspace) mobileHeader(p palette, side bool) {
 					}).Style(touchHitSlop(a.touchUI(), 44, 38))
 				} else {
 					pillButton(p, "笔记库", icSidebar, false, a.editing(), func() {
-						a.pageDir = 1
 						a.page = libraryScreen
 						a.notify()
 					}).Label("笔记本与搜索").Style(touchHitSlop(a.touchUI(), 44, 38))

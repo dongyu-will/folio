@@ -74,7 +74,6 @@ type pdfState struct {
 	searchTruncated bool
 	searchIndex     int
 	searchBusy      bool
-	searchDoc       string
 	searchDone      bool
 	searchErr       string
 	searchSeq       uint64
@@ -307,6 +306,10 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 					return
 				}
 			}
+			if request == pdfThumbnail && ref.document != p.document {
+				a.notifyPDF()
+				return
+			}
 			cache, recent, limit := &p.cache, &p.recent, 3
 			if request == pdfThumbnail {
 				cache, recent, limit = &p.thumbs, &p.thumbRecent, 24
@@ -536,6 +539,8 @@ func (a *workspace) setPDFDocument(id string) {
 	a.flushPendingPDFPageSave()
 	if a.pdf.document != id {
 		a.pdf.displayed = pdfDisplay{scroll: ui.NewScrollState()}
+		a.pdf.thumbsOpen = false
+		ensurePDFScroll(&a.pdf.thumbScroll).ScrollTo(0, 0)
 		a.clearPDFSearch()
 	}
 	a.pdf.document = id
@@ -548,6 +553,33 @@ func (a *workspace) setPDFDocument(id string) {
 		}
 	}
 	a.setPDFPage(initialPage)
+}
+
+func (a *workspace) pdfPageCount() int {
+	if a.pdf.document == "" {
+		return 0
+	}
+	cnt := a.pdf.counts[a.pdf.document]
+	if pg, ok := a.pdf.cache[pageRef{a.pdf.document, a.pdf.page}]; ok && pg.count > cnt {
+		cnt = pg.count
+	}
+	return cnt
+}
+
+func (a *workspace) togglePDFThumbs() {
+	if a.editing() || a.mode == canvasMode || a.pdf.document == "" || a.pdfPageCount() == 0 {
+		return
+	}
+	a.pdf.thumbsOpen = !a.pdf.thumbsOpen
+	a.notifyPDF()
+}
+
+func (a *workspace) setPDFThumbsOpen(open bool) {
+	if a.pdf.thumbsOpen == open {
+		return
+	}
+	a.pdf.thumbsOpen = open
+	a.notifyPDF()
 }
 
 func (a *workspace) activePDFDocument() (notebook.Document, bool) {
@@ -785,7 +817,6 @@ func (a *workspace) clearPDFSearch() {
 	a.pdf.searchTruncated = false
 	a.pdf.searchIndex = 0
 	a.pdf.searchBusy = false
-	a.pdf.searchDoc = ""
 	a.pdf.searchDone = false
 	a.pdf.searchErr = ""
 	ensurePDFScroll(&a.pdf.searchScroll).ScrollTo(0, 0)
@@ -838,7 +869,6 @@ func (a *workspace) startPDFSearch() {
 	a.pdf.searchBusy = true
 	a.pdf.searchDone = false
 	a.pdf.searchErr = ""
-	a.pdf.searchDoc = docID
 	a.pdf.searchHits = nil
 	a.pdf.searchTruncated = false
 	a.pdf.searchIndex = 0

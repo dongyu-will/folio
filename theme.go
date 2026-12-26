@@ -141,6 +141,7 @@ func svgIcon(body string) *ui.SVG {
 var (
 	icImport        = svgIcon(`<path d="M12 4v11m-4-3.5 4 4 4-4"/><path d="M4.5 16.5v2a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-2"/>`)
 	icBook          = svgIcon(`<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a2.5 2.5 0 0 1 0-5H20"/>`)
+	icChevronUp     = svgIcon(`<path d="m6.5 14.5 5.5-5.5 5.5 5.5"/>`)
 	icChevronDown   = svgIcon(`<path d="m6.5 9.5 5.5 5.5 5.5-5.5"/>`)
 	icChevronLeft   = svgIcon(`<path d="m14.5 6.5-5.5 5.5 5.5 5.5"/>`)
 	icChevronRight  = svgIcon(`<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>`)
@@ -160,6 +161,7 @@ var (
 	icPDFSearch     = svgIcon(`<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>`)
 	icUpdateRefresh = svgIcon(`<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>`)
 	icExternalLink  = svgIcon(`<path d="M14 5h5v5"/><path d="M10 14 19 5"/><path d="M19 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/>`)
+	icMore          = svgIcon(`<circle cx="6" cy="12" r="1.25" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.25" fill="currentColor" stroke="none"/>`)
 )
 
 // Studia's workspace glyphs, simplified for Folio's small native controls.
@@ -191,7 +193,6 @@ var (
 	icContrast    = svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/>`)
 	icShortcut    = svgIcon(`<path d="M9 9H6.3A2.7 2.7 0 1 1 9 6.3v11.4A2.7 2.7 0 1 1 6.3 15h11.4a2.7 2.7 0 1 1-2.7 2.7V6.3A2.7 2.7 0 1 1 17.7 9Z"/>`)
 	icStorage     = svgIcon(`<path d="M5 6v12a7 3 0 0 0 14 0V6M5 12a7 3 0 0 0 14 0"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="currentColor" fill-opacity=".12"/>`)
-	icCloud       = svgIcon(`<path d="M7 18.5a4.75 4.75 0 0 1-1-9.4A6.45 6.45 0 0 1 18.4 10a4.3 4.3 0 0 1-.9 8.5Z"/>`)
 	icInfo        = svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r="1.2" fill="currentColor" stroke="none"/>`)
 	icThumbnails  = svgIcon(`<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M10 3v18M6 8h1m-1 4h1m-1 4h1"/><path d="M10 3h8a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3h-8Z" fill="currentColor" fill-opacity=".12" stroke="none"/>`)
 	icEraseStroke = svgIcon(`<path d="M3 17c3-9 5-13 7-7s4 9 11-4" stroke-width="2.2"/><path d="M4 4l16 16"/>`)
@@ -273,7 +274,7 @@ func badgePill[V ui.StringValue](p palette, text V) {
 	ui.Row().Style(style.Height(20), style.Padding(0, 7), style.Radius(99), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.Background(p.badgeBg), style.BorderWidth(1), style.BorderColor(p.rule)).Children(func() {
 		t := ui.Text(text).Style(style.FontSize(11), style.FontWeight(550), style.FontFeatures("tnum"), style.TextColor(p.quiet), style.SingleLine(true))
 		if s, ok := any(text).(string); !ok || hasDigit(s) {
-			t.ContentTransition(ctNumeric(false))
+			t.ContentTransition(ctNumeric)
 		}
 	})
 }
@@ -957,10 +958,6 @@ func renderPlainRichText(p palette, text string, fontSize, lineHeight float32, s
 
 func renderNoteRichText(p palette, text string, fontSize, lineHeight float32, selectable bool, opts richRenderOpts) {
 	renderRichContent(p, text, fontSize, lineHeight, selectable, opts)
-}
-
-func renderRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool) {
-	renderNoteRichBlock(p, blk, fallbackText, fontSize, lineHeight, selectable, richRenderOpts{})
 }
 
 func renderNoteRichBlock(p palette, blk notebook.ContentBlock, fallbackText string, fontSize, lineHeight float32, selectable bool, opts richRenderOpts) {
