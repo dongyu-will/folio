@@ -105,8 +105,9 @@ type workspace struct {
 	layoutCache                    mindmapLayoutCache
 	minimapBuilds                  uint64
 	measureCache                   map[cardMeasureKey]cardMeasure
+	measureCacheByRef              map[string][]cardMeasureKey
 	measureCacheTreeID             uint64
-	measureCacheMediaRev           uint64
+	measureCacheResetRev           uint64
 	measureCacheHasDocs            bool
 	secTitleCache                  map[secTitleKey]func(*ui.Painter, float32, float32, style.Color)
 	secTitleCacheGen               uint64
@@ -881,6 +882,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.bookID, a.bookChoice, a.scope, a.selected, a.query = "", "", "", "", ""
 		a.activeTrail = nil
 		a.clearMediaCache()
+		a.clearActiveMediaDims()
 		a.cardMenuOpen = false
 		a.pdfHighlightNoteID = ""
 		a.pdfTOCOpen = false
@@ -903,6 +905,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.canvasReady = false
 		a.resetExpanded()
 		a.clearMediaCache()
+		a.clearActiveMediaDims()
 		a.cardMenuOpen = false
 		a.pdfHighlightNoteID = ""
 		a.pdfTOCOpen = false

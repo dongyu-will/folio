@@ -373,8 +373,8 @@ func (a *workspace) noteContent(p palette, n notebook.Note, width float32, media
 	render := func() {
 		text := noteText(n)
 		if n.Clip != "" {
-			w, h := a.imageDims(n.Clip)
-			if a.addImage(p, n.Clip, noteTitle(n)+"的原始摘录", width) && w > 0 && h > 0 {
+			w, h, settled := a.imageDimsState(n.Clip)
+			if a.addImage(p, n.Clip, noteTitle(n)+"的原始摘录", width) && settled && w > 0 && h > 0 {
 				text = n.Body
 			} else if n.Body != "" && n.Excerpt != n.Body {
 				copyText(p, n.Excerpt)
@@ -423,6 +423,14 @@ func copyText(p palette, text string) {
 	}
 }
 
+func (a *workspace) loadingMediaPlaceholder(p palette, ref, keyPrefix string, maxW float32) {
+	w := max(16, min(maxW, 240))
+	ui.Box().Key(keyPrefix+ref).Style(
+		s.AlignSelf(s.Start), s.Width(w), s.Height(96), s.Radius(10), s.NoShrink(true),
+		s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.rule),
+	)
+}
+
 func (a *workspace) brokenMediaPlaceholder(p palette, ref, keyPrefix string) {
 	ui.Row().Key(keyPrefix+ref).Style(
 		s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(10), s.Align(s.Center), s.NoShrink(true),
@@ -440,7 +448,11 @@ func (a *workspace) addImage(p palette, ref, label string, width float32) bool {
 	if ref == "" {
 		return false
 	}
-	w, h := a.imageDims(ref)
+	w, h, settled := a.imageDimsState(ref)
+	if !settled {
+		a.loadingMediaPlaceholder(p, ref, "rimg-load-", max(16, width-20))
+		return true
+	}
 	if w <= 0 || h <= 0 {
 		a.brokenMediaPlaceholder(p, ref, "rimg-err-")
 		return true
