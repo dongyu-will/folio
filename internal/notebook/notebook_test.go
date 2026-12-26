@@ -457,11 +457,11 @@ func TestDeleteBookAndMediaGC(t *testing.T) {
 func TestConnectNotesCycleAndZipValidationAndMarkdown(t *testing.T) {
 	// Cycle + ZGROUPNOTEID fallback + disconnected cycle reachability.
 	notes, roots := connectNotes([]sourceNote{
-		{Note: Note{ID: "a", Title: "Root A", Children: []string{"b"}}},
-		{Note: Note{ID: "b", Title: "Child B", Children: []string{"a"}}}, // cycle back to a
-		{Note: Note{ID: "c", Title: "Grouped C"}, parent: "a"},           // linked via parent fallback
-		{Note: Note{ID: "x", Title: "Cycle X", Children: []string{"y"}}},
-		{Note: Note{ID: "y", Title: "Cycle Y", Children: []string{"x"}}},
+		{ID: "a", Title: "Root A", Children: []string{"b"}},
+		{ID: "b", Title: "Child B", Children: []string{"a"}}, // cycle back to a
+		{ID: "c", Title: "Grouped C", parent: "a"},           // linked via parent fallback
+		{ID: "x", Title: "Cycle X", Children: []string{"y"}},
+		{ID: "y", Title: "Cycle Y", Children: []string{"x"}},
 	}, []string{"a"})
 	if len(notes) != 5 {
 		t.Fatalf("expected 5 notes, got %d", len(notes))

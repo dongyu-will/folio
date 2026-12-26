@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -53,11 +54,9 @@ func exprContainsSelector(expr ast.Expr, pkgAlias string, names ...string) bool 
 		if !ok || id.Name != pkgAlias {
 			return true
 		}
-		for _, name := range names {
-			if sel.Sel.Name == name {
-				found = true
-				return false
-			}
+		if slices.Contains(names, sel.Sel.Name) {
+			found = true
+			return false
 		}
 		return true
 	})

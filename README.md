@@ -33,7 +33,7 @@
 
 ### 环境要求
 
-- **Go 1.27.3+**（`go.mod` 已声明 `mygo` 工具链，可直接运行 `go tool mygo`）
+- **Go 1.27.5+**（`go.mod` 已声明 `mygo` 工具链，可直接运行 `go tool mygo`）
 - **macOS**：Xcode Command Line Tools（`xcrun swiftc`、`lipo`）
 - **Android**：Android SDK / NDK、JDK 与 `adb`
 

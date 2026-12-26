@@ -232,10 +232,10 @@ func rasterizePKStrokesOnto(canvas *image.RGBA, strokes []pkStroke, rectX, rectY
 		sgByte := toByte(sg)
 		sbByte := toByte(sb)
 		baseOff := canvas.PixOffset(originX+minX, originY+minY)
-		for y := 0; y < bh; y++ {
+		for y := range bh {
 			rowOff := y * bw
 			pixOff := baseOff + y*canvas.Stride
-			for x := 0; x < bw; x++ {
+			for x := range bw {
 				cov := covBuf[rowOff+x]
 				if cov == 0 {
 					continue
