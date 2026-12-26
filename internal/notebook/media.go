@@ -12,7 +12,6 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
-	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
@@ -20,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -221,6 +219,7 @@ type mediaImport struct {
 	sources   map[string]*sourceBlob
 	savedKeys map[string]string
 	ink       string
+	inkPool   *inkWorkerPool
 	sink      mediaSink
 
 	filesMu sync.Mutex
@@ -249,6 +248,9 @@ func newMediaImport(ink string, sink mediaSink) *mediaImport {
 		ink:            ink,
 		sink:           sink,
 		largeCanvasSem: make(chan struct{}, largeCap),
+	}
+	if ink != "" {
+		m.inkPool = newInkWorkerPool(ink, importRenderWorkers())
 	}
 	if sink == nil {
 		m.files = make(map[string][]byte)
@@ -285,6 +287,10 @@ func (m *mediaImport) err() error {
 // releaseTransient drops raw source blobs and ink memoization tables once note
 // media attachment finishes so peak memory falls before PDF/shard writes.
 func (m *mediaImport) releaseTransient() {
+	if m.inkPool != nil {
+		m.inkPool.close()
+		m.inkPool = nil
+	}
 	m.sources = nil
 	m.savedKeys = nil
 	m.inkCounts = nil
@@ -1743,10 +1749,14 @@ func (m *mediaImport) renderInkCandidate(candidate []byte, width, height, pixels
 		return nil, nil
 	}
 	if m.ink != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		command := exec.CommandContext(ctx, m.ink, strconv.Itoa(width), strconv.Itoa(height), strconv.Itoa(pixels))
-		command.Stdin = bytes.NewReader(candidate)
-		out, err := command.Output()
+		ctx, cancel := context.WithTimeout(context.Background(), inkRenderTimeout)
+		var out []byte
+		var err error
+		if m.inkPool != nil {
+			out, err = m.inkPool.render(ctx, candidate, width, height, pixels)
+		} else {
+			out, err = renderInkOneShot(ctx, m.ink, candidate, width, height, pixels)
+		}
 		cancel()
 		if err == nil && len(out) > 0 {
 			return out, nil
