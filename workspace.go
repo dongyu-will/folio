@@ -658,7 +658,7 @@ func (a *workspace) touchUI() bool {
 func (a *workspace) enterSplitMode() {
 	a.mode = splitMode
 	a.drawing.dockOpen = true
-	if a.lastViewW > 0 && a.lastViewW < 1040 && !a.settings.SidebarCollapsed {
+	if a.lastViewW > 0 && a.lastViewW < 1160 && !a.settings.SidebarCollapsed {
 		a.sidebarHiddenForSplit = true
 	}
 }

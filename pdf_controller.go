@@ -306,6 +306,9 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 					return
 				}
 			}
+			if request == pdfThumbnail && ref.document != p.document {
+				return
+			}
 			cache, recent, limit := &p.cache, &p.recent, 3
 			if request == pdfThumbnail {
 				cache, recent, limit = &p.thumbs, &p.thumbRecent, 24
@@ -535,6 +538,8 @@ func (a *workspace) setPDFDocument(id string) {
 	a.flushPendingPDFPageSave()
 	if a.pdf.document != id {
 		a.pdf.displayed = pdfDisplay{scroll: ui.NewScrollState()}
+		a.pdf.thumbsOpen = false
+		ensurePDFScroll(&a.pdf.thumbScroll).ScrollTo(0, 0)
 		a.clearPDFSearch()
 	}
 	a.pdf.document = id
@@ -547,6 +552,33 @@ func (a *workspace) setPDFDocument(id string) {
 		}
 	}
 	a.setPDFPage(initialPage)
+}
+
+func (a *workspace) pdfPageCount() int {
+	if a.pdf.document == "" {
+		return 0
+	}
+	cnt := a.pdf.counts[a.pdf.document]
+	if pg, ok := a.pdf.cache[pageRef{a.pdf.document, a.pdf.page}]; ok && pg.count > cnt {
+		cnt = pg.count
+	}
+	return cnt
+}
+
+func (a *workspace) togglePDFThumbs() {
+	if a.editing() || a.mode == canvasMode || a.pdf.document == "" || a.pdfPageCount() == 0 {
+		return
+	}
+	a.pdf.thumbsOpen = !a.pdf.thumbsOpen
+	a.notifyPDF()
+}
+
+func (a *workspace) setPDFThumbsOpen(open bool) {
+	if a.pdf.thumbsOpen == open {
+		return
+	}
+	a.pdf.thumbsOpen = open
+	a.notifyPDF()
 }
 
 func (a *workspace) activePDFDocument() (notebook.Document, bool) {
