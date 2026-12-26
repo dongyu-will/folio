@@ -265,6 +265,7 @@ func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings 
 	// Discard queued/failed pre-restore ink jobs so neither latest() nor OnQuit flush() replays stale strokes.
 	a.drawingWrites.reset()
 	a.releaseMemoryCaches()
+	a.resetMediaDims()
 	a.settings = restoredSettings
 	a.shortcutRev++
 	syncAppTheme(restoredSettings.Appearance)

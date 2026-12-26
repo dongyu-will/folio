@@ -139,7 +139,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 					ui.Box().Style(s.Grow(1))
 				}
 				if !a.editing() {
-					pillButton(p, "新建子笔记", icPlus, false, k.busy, func() {
+					pillButton(p, "新建子笔记", icNotePlus, false, k.busy, func() {
 						a.startAddChild()
 						a.notify()
 					})
@@ -168,7 +168,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 			})
 			horizontalRule(p)
 			if a.editing() {
-				a.editor(p, max(120, height-barH-1))
+				a.editor(p, width, max(120, height-barH-1))
 				return
 			}
 
@@ -279,7 +279,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 						ui.Box().Style(s.Height(2), s.NoShrink(true))
 						horizontalRule(p)
 						ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.NoShrink(true)).Children(func() {
-							ui.Textf("关联笔记 · %d", len(linked)).Style(s.FontSize(11), s.FontWeight(600), s.FontFeatures("tnum"), s.LetterSpacing(0.4), s.TextColor(p.quiet), s.Padding(2, 2, 0))
+							sectionLabel(p, icLink, fmt.Sprintf("关联笔记 · %d", len(linked))).Style(s.Padding(2, 2, 0))
 							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.NoShrink(true)).Children(func() {
 								for _, target := range linked {
 									targetID := target.ID
@@ -299,8 +299,8 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 											a.openNote(targetID)
 											a.notify()
 										}).Children(func() {
-										ui.Text(targetTitle).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(260))
-										ui.Text("↗").Style(s.FontSize(11), s.FontWeight(600), s.TextColor(p.accent), s.SingleLine(true))
+										ui.Text(targetTitle).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(min(260, max(1, width-padX*2-42))))
+										ui.Icon(icExternalLink).Style(s.Width(12), s.Height(12), s.TextColor(p.accent), s.NoShrink(true))
 									})
 								}
 							})
@@ -319,7 +319,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 					ui.Box().Style(s.Height(4), s.NoShrink(true))
 					horizontalRule(p)
 					ui.Column().Style(s.Width(s.Fill), s.Gap(5), s.NoShrink(true)).Children(func() {
-						ui.Textf("下级笔记 · %d", len(visibleChildren)).Style(s.FontSize(11), s.FontWeight(600), s.FontFeatures("tnum"), s.LetterSpacing(0.4), s.TextColor(p.quiet), s.Padding(4, 2, 4))
+						sectionLabel(p, icCardTree, fmt.Sprintf("下级笔记 · %d", len(visibleChildren))).Style(s.Padding(4, 2, 4))
 						for _, id := range visibleChildren {
 							a.childRow(p, "child-"+id, noteTitle(a.tree.notes[id]), func() {
 								a.openChildNote(id)
@@ -372,8 +372,8 @@ func (a *workspace) noteContent(p palette, n notebook.Note, width float32, media
 	render := func() {
 		text := noteText(n)
 		if n.Clip != "" {
-			w, h := a.imageDims(n.Clip)
-			if a.addImage(p, n.Clip, noteTitle(n)+"的原始摘录", width) && w > 0 && h > 0 {
+			w, h, settled := a.imageDimsState(n.Clip)
+			if a.addImage(p, n.Clip, noteTitle(n)+"的原始摘录", width) && settled && w > 0 && h > 0 {
 				text = n.Body
 			} else if n.Body != "" && n.Excerpt != n.Body {
 				copyText(p, n.Excerpt)
@@ -422,6 +422,14 @@ func copyText(p palette, text string) {
 	}
 }
 
+func (a *workspace) loadingMediaPlaceholder(p palette, ref, keyPrefix string, maxW float32) {
+	w := max(16, min(maxW, 240))
+	ui.Box().Key(keyPrefix+ref).Style(
+		s.AlignSelf(s.Start), s.Width(w), s.Height(96), s.Radius(10), s.NoShrink(true),
+		s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.rule),
+	)
+}
+
 func (a *workspace) brokenMediaPlaceholder(p palette, ref, keyPrefix string) {
 	ui.Row().Key(keyPrefix+ref).Style(
 		s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(10), s.Align(s.Center), s.NoShrink(true),
@@ -439,7 +447,11 @@ func (a *workspace) addImage(p palette, ref, label string, width float32) bool {
 	if ref == "" {
 		return false
 	}
-	w, h := a.imageDims(ref)
+	w, h, settled := a.imageDimsState(ref)
+	if !settled {
+		a.loadingMediaPlaceholder(p, ref, "rimg-load-", max(16, width-20))
+		return true
+	}
 	if w <= 0 || h <= 0 {
 		a.brokenMediaPlaceholder(p, ref, "rimg-err-")
 		return true
@@ -791,13 +803,13 @@ func (a *workspace) imageView(p palette, width, height float32) {
 	})
 }
 
-func (a *workspace) editor(p palette, availH float32) {
+func (a *workspace) editor(p palette, width, availH float32) {
 	a.ensureReactive()
 
-	heading := "编辑笔记"
+	heading, headingIcon := "编辑笔记", icEdit
 	var parentTitle string
 	if a.editMode == editNewChild {
-		heading = "新建子笔记"
+		heading, headingIcon = "新建子笔记", icNotePlus
 		if a.selected != "" {
 			if parent, ok := a.tree.notes[a.selected]; ok {
 				parentTitle = noteTitle(parent)
@@ -813,7 +825,10 @@ func (a *workspace) editor(p palette, availH float32) {
 	ui.Column().Key("editor-pane").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), trCrossfade).Children(func() {
 		ui.ScrollView().Key("editor").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(10), s.Padding(pad, pad, 12), trCrossfade).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
-				ui.Text(heading).Style(s.FontSize(19), s.FontWeight(700), s.LetterSpacing(-0.35), s.TextColor(p.ink))
+				ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+					ui.Icon(headingIcon).Style(s.Width(19), s.Height(19), s.TextColor(p.accent))
+					ui.Text(heading).Style(s.FontSize(19), s.FontWeight(700), s.LetterSpacing(-0.35), s.TextColor(p.ink))
+				})
 				if parentTitle != "" {
 					ui.Text("归属笔记：「"+parentTitle+"」").Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true), s.Ellipsis("…"))
 				}
@@ -922,7 +937,7 @@ func (a *workspace) editor(p palette, availH float32) {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 					ui.Text("归属分组").Style(s.FontSize(12), s.FontWeight(600), s.TextColor(p.secondary))
 					moveBtn := ui.ButtonBase().Key("ed-move-parent").Style(
-						s.Height(30), s.Padding(0, 10), s.Radius(8),
+						s.Height(settingButtonHeight(a.touchUI())), s.Padding(0, 10), s.Radius(8),
 						s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border),
 						s.Align(s.Center), s.Justify(s.Center),
 						s.Hover(s.Background(p.hover)),
@@ -936,12 +951,13 @@ func (a *workspace) editor(p palette, availH float32) {
 					})
 					moveBtn.Children(func() {
 						ui.Row().Style(s.Gap(5), s.Align(s.Center)).Children(func() {
+							ui.Icon(icFolder).Style(s.Width(14), s.Height(14), s.TextColor(p.secondary), s.NoShrink(true))
 							ui.Text(func() string {
 								if t, ok := titleByID[parentSelSig.Get()]; ok {
 									return t
 								}
 								return "顶层目录"
-							}).Style(s.FontSize(12.5), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(220))
+							}).Style(s.FontSize(12.5), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(min(220, max(1, width-2*pad-120))))
 							ui.Icon(icChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(p.quiet))
 						})
 					})
@@ -957,8 +973,8 @@ func (a *workspace) editor(p palette, availH float32) {
 						)
 						ui.Column().Style(s.Width(s.Fill), s.MaxHeight(320)).Children(func() {
 							ui.Box().Style(s.Width(s.Fill), s.Padding(8), s.NoShrink(true)).Children(func() {
-								ui.TextInput(parentQuerySig).Placeholder("搜索归属分组…").Label("搜索归属分组").
-									Style(s.Width(s.Fill), s.Height(30), s.Radius(7), s.Padding(0, 8), s.FontSize(12.5),
+								ui.SearchField(parentQuerySig).Placeholder("搜索归属分组…").Label("搜索归属分组").
+									Style(s.Width(s.Fill), s.Height(32), s.Radius(7), s.FontSize(12.5),
 										s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink))
 							})
 							horizontalRule(p)
@@ -985,6 +1001,7 @@ func (a *workspace) editor(p palette, availH float32) {
 									parentOpenSig.Set(false)
 									a.notify()
 								}).Children(func() {
+									ui.Icon(icFolder).Style(s.Width(14), s.Height(14), s.NoShrink(true))
 									ui.Text(opt.title).Style(s.FontSize(12.5), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
 									ui.Show(func() bool { return isParentSelected.Is(opt.id) }, func() {
 										ui.Icon(icCheck).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
@@ -1004,20 +1021,24 @@ func (a *workspace) editor(p palette, availH float32) {
 				return a.discardPrompt
 			}, func() {
 				ui.Box().Style(s.Width(s.Fill), s.Padding(10, pad, 0, pad)).Children(func() {
+					direction, align := s.Horizontal, s.Center
+					if width-2*pad < 450 {
+						direction, align = s.Vertical, s.Start
+					}
 					ui.Row().Key("editor-discard-guard").Style(
-						s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(10), s.Align(s.Center),
+						s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(10), s.Direction(direction), s.Align(align),
 						s.Background(p.dangerWash), s.BorderWidth(1), s.BorderColor(p.danger.Alpha(.3)),
 						errorShakeAttr(func() uint64 { a.trackUI(); return a.discardShakeRun }),
 						trPanelSlideV,
 					).Children(func() {
-						ui.Icon(icAlert).Style(s.Width(15), s.Height(15), s.TextColor(p.danger), s.NoShrink(true))
-						ui.Text("有未保存的修改，确定放弃吗？").Style(s.FontSize(12.5), s.FontWeight(550), s.TextColor(p.danger), s.Grow(1), s.MinWidth(0))
-						pillButton(p, "继续编辑", nil, true, false, func() {
-							a.continueEditing()
-						}).Style(s.Height(28))
-						dangerPillButton(p, "放弃修改", nil, false, func() {
-							a.confirmDiscardEdit()
-						}).Style(s.Height(28))
+						ui.Row().Style(s.Grow(1), s.Gap(8), s.Align(s.Center)).Children(func() {
+							ui.Icon(icAlert).Style(s.Width(15), s.Height(15), s.TextColor(p.danger), s.NoShrink(true))
+							ui.Text("有未保存的修改，确定放弃吗？").Style(s.FontSize(12.5), s.FontWeight(550), s.TextColor(p.danger))
+						})
+						ui.Row().Style(s.NoShrink(true), s.Gap(8), s.Align(s.Center)).Children(func() {
+							pillButton(p, "继续编辑", icEdit, true, false, a.continueEditing)
+							dangerPillButton(p, "放弃修改", icClose, false, a.confirmDiscardEdit)
+						})
 					})
 				})
 			})
@@ -1035,14 +1056,14 @@ func (a *workspace) editor(p palette, availH float32) {
 				})
 				saveTip := tooltipWithShortcut(ui.Current(), "保存", ui.Cmd, ui.KeyS)
 				ui.Dynamic(func() {
-					primaryButton(p, "保存", nil, saveDisabled.Get(), func() {
+					primaryButton(p, "保存", icCheck, saveDisabled.Get(), func() {
 						a.saveEditor()
 						a.notify()
 					}).Tooltip(saveTip).Style(s.Height(btnH))
 				})
 				ui.Dynamic(func() {
 					a.trackUI()
-					pillButton(p, "取消", nil, true, a.busy, func() {
+					pillButton(p, "取消", icClose, true, a.busy, func() {
 						a.requestCancelEdit()
 						a.notify()
 					}).Style(s.Height(btnH))

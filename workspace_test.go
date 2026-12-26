@@ -299,6 +299,9 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		if it.Accelerator != "" {
 			t.Fatalf("customizable menu item %q must not hardcode accelerator %q", it.Label, it.Accelerator)
 		}
+		if it.Icon == nil {
+			t.Fatalf("missing native menu icon for %q", it.Label)
+		}
 	}
 
 	// Initial state: bookNoDocs has notes, no docs, no WebDAV, sidebar visible, canvas mode.
@@ -436,5 +439,54 @@ func TestSearchResultSubtitleVariants(t *testing.T) {
 	uniGot := app.searchResultSubtitle("unicode", "target")
 	if !strings.Contains(uniGot, "target") || !strings.HasPrefix(uniGot, "…") {
 		t.Fatalf("expected safe unicode case-fold windowing, got %q", uniGot)
+	}
+}
+
+func TestWorkspaceReplaceBook(t *testing.T) {
+	b1 := notebook.Book{
+		ID:    "h1/t1",
+		Title: "高数",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "旧标题", Body: "旧正文"}},
+	}
+	b2 := notebook.Book{
+		ID:    "h2/t2",
+		Title: "线代",
+		Roots: []string{"m1"},
+		Notes: []notebook.Note{{ID: "m1", Title: "矩阵", Body: "行列式"}},
+	}
+	app := &workspace{}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{b1, b2}}, b1.ID)
+
+	app.query = "旧标题"
+	if hits := app.searchNotes(); !slices.Equal(hits, []string{"n1"}) || !app.cachedQueryReady {
+		t.Fatalf("expected initial cached hit [n1], got %v (ready=%v)", hits, app.cachedQueryReady)
+	}
+
+	// Replacing active book updates a.books, invalidates search, and rebuilds a.tree.
+	b1Updated := b1
+	b1Updated.Title = "高等数学"
+	b1Updated.Notes = []notebook.Note{{ID: "n1", Title: "新标题", Body: "新正文"}}
+	app.replaceBook(b1Updated)
+
+	if app.cachedQueryReady {
+		t.Fatal("expected replaceBook to invalidate search cache")
+	}
+	if app.books[0].Title != "高等数学" || app.tree.book.Title != "高等数学" || app.tree.notes["n1"].Title != "新标题" {
+		t.Fatalf("replaceBook did not update active book/tree: books[0]=%+v tree=%+v", app.books[0], app.tree.book)
+	}
+	if app.books[1].ID != b2.ID || app.books[1].Title != b2.Title {
+		t.Fatalf("replaceBook unexpectedly modified unrelated book: %+v", app.books[1])
+	}
+
+	// Replacing a non-active book updates a.books without clobbering the active a.tree.
+	b2Updated := b2
+	b2Updated.Title = "线性代数"
+	app.replaceBook(b2Updated)
+	if app.books[1].Title != "线性代数" {
+		t.Fatalf("expected non-active book updated in a.books, got %+v", app.books[1])
+	}
+	if app.bookID != b1.ID || app.tree.book.ID != b1.ID || app.tree.book.Title != "高等数学" {
+		t.Fatalf("replacing non-active book clobbered active tree: bookID=%q tree=%+v", app.bookID, app.tree.book)
 	}
 }
