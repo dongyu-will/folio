@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -160,6 +161,74 @@ var (
 	icUpdateRefresh = svgIcon(`<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>`)
 	icExternalLink  = svgIcon(`<path d="M14 5h5v5"/><path d="M10 14 19 5"/><path d="M19 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/>`)
 )
+
+// Studia's workspace glyphs, simplified for Folio's small native controls.
+var (
+	icWorkspacePDF = svgIcon(`<path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M14 3v5h5M9 12h6m-6 4h4"/>`)
+	icSplitColumns = svgIcon(`<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M13 4v16M6.5 9h3m-3 4h2"/><path fill="currentColor" fill-opacity=".16" stroke="none" d="M13 4h5a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-5Z"/>`)
+	icSplitRows    = svgIcon(`<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 12h18M7 8h6"/><path fill="currentColor" fill-opacity=".16" stroke="none" d="M3 12h18v5a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3Z"/>`)
+	icCanvas       = svgIcon(`<path d="M13 6H6a3 3 0 0 0-3 3v8a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-5"/><path d="M18 3.5a1.8 1.8 0 0 1 2.5 2.5L15 11.5l-3.2.7.7-3.2Z"/><path d="M6.5 15.5q1.8-3 3.6 0t3.6 0"/>`)
+	icCardTree     = svgIcon(`<rect x="2" y="9" width="7" height="6" rx="1.5" fill="currentColor" fill-opacity=".16"/><rect x="15" y="3" width="7" height="6" rx="1.5"/><rect x="15" y="15" width="7" height="6" rx="1.5"/><path d="M9 12h3m3-6h-1.5A1.5 1.5 0 0 0 12 7.5v9a1.5 1.5 0 0 0 1.5 1.5H15"/>`)
+	icBoard        = svgIcon(`<rect x="3" y="3" width="10" height="7" rx="2" fill="currentColor" fill-opacity=".16"/><rect x="17" y="3" width="4" height="7" rx="1.5"/><rect x="3" y="14" width="4" height="7" rx="1.5"/><rect x="11" y="14" width="10" height="7" rx="2" fill="currentColor" fill-opacity=".16"/>`)
+	icOutline      = svgIcon(`<g fill="currentColor" stroke="none"><circle cx="4.5" cy="6" r="1.4"/><circle cx="4.5" cy="12" r="1.4"/><circle cx="4.5" cy="18" r="1.4"/></g><path d="M9 6h11M9 12h11M9 18h7"/>`)
+)
+
+// Keep the foreground inherited so the same glyph works in selected, disabled
+// and destructive controls, as well as template menu icons.
+var (
+	icNote        = svgIcon(`<rect x="5" y="3" width="14" height="18" rx="3"/><path d="M8.5 8h7m-7 4h7m-7 4h4"/>`)
+	icNotePlus    = svgIcon(`<path d="M12 21H7a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v5M8 8h6m-6 4h3m6.5 1.5v8m-4-4h8"/>`)
+	icCopy        = svgIcon(`<path d="M9 7V6a3 3 0 0 1 3-3h5a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-2"/><rect x="4" y="7" width="11" height="14" rx="3" fill="currentColor" fill-opacity=".1"/>`)
+	icTarget      = svgIcon(`<circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.5" fill="currentColor" fill-opacity=".2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/>`)
+	icFilter      = svgIcon(`<path d="M3.5 5h17M6.5 12h11m-8 7h5" stroke-width="2.25"/>`)
+	icImage       = svgIcon(`<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.5" stroke="none" fill="currentColor"/><path d="m4 18 5-5 3.5 3.5 4-5L21 17"/>`)
+	icTag         = svgIcon(`<path d="M3.5 5.5v6L13 21a1.5 1.5 0 0 0 2.1 0l5.9-5.9a1.5 1.5 0 0 0 0-2.1l-9.5-9.5h-6a2 2 0 0 0-2 2Z"/><circle cx="8.5" cy="8.5" r="1.45" fill="currentColor" stroke="none"/>`)
+	icPalette     = svgIcon(`<path d="M12 3a9 9 0 1 0 0 18c2 0 2.7-1.5 1.7-3-1.3-2 .1-3.6 2.1-3.6h1.9c2.1 0 3.3-1.5 3.3-3.6C21 6.5 16.8 3 12 3Z"/><g fill="currentColor" stroke="none"><circle cx="7.3" cy="12" r="1.4"/><circle cx="10" cy="7.8" r="1.4"/><circle cx="15.4" cy="8.5" r="1.4"/></g>`)
+	icLink        = svgIcon(`<path d="m9 15 6-6M8 10l-3 3a4.25 4.25 0 0 0 6 6l3-3m-4-8 3-3a4.25 4.25 0 0 1 6 6l-3 3"/>`)
+	icSun         = svgIcon(`<circle cx="12" cy="12" r="4" fill="currentColor" fill-opacity=".14"/><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m11.4-1.4L17 7M5.6 18.4 7 17m11.4 1.4L17 17"/>`)
+	icMoon        = svgIcon(`<path d="M20 14A8.2 8.2 0 1 1 10 4A7.2 7.2 0 0 0 20 14Z" fill="currentColor" fill-opacity=".14"/>`)
+	icDisplay     = svgIcon(`<rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8m-4-4v4"/>`)
+	icContrast    = svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/>`)
+	icShortcut    = svgIcon(`<path d="M9 9H6.3A2.7 2.7 0 1 1 9 6.3v11.4A2.7 2.7 0 1 1 6.3 15h11.4a2.7 2.7 0 1 1-2.7 2.7V6.3A2.7 2.7 0 1 1 17.7 9Z"/>`)
+	icStorage     = svgIcon(`<path d="M5 6v12a7 3 0 0 0 14 0V6M5 12a7 3 0 0 0 14 0"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="currentColor" fill-opacity=".12"/>`)
+	icCloud       = svgIcon(`<path d="M7 18.5a4.75 4.75 0 0 1-1-9.4A6.45 6.45 0 0 1 18.4 10a4.3 4.3 0 0 1-.9 8.5Z"/>`)
+	icInfo        = svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r="1.2" fill="currentColor" stroke="none"/>`)
+	icThumbnails  = svgIcon(`<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M10 3v18M6 8h1m-1 4h1m-1 4h1"/><path d="M10 3h8a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3h-8Z" fill="currentColor" fill-opacity=".12" stroke="none"/>`)
+	icEraseStroke = svgIcon(`<path d="M3 17c3-9 5-13 7-7s4 9 11-4" stroke-width="2.2"/><path d="M4 4l16 16"/>`)
+	icErasePart   = svgIcon(`<path d="M3 17c2-6 4-10 6-9m6 7c2-1 4-5 6-9" stroke-width="2.2"/><path d="m11 10 .4.6m1.3 2 .4.6" stroke-opacity=".55"/>`)
+	icSnapShapes  = svgIcon(`<rect x="3" y="4" width="10" height="10" rx="2"/><circle cx="16" cy="16" r="5" fill="currentColor" fill-opacity=".12"/><path d="M18.5 2.5v5m-2.5-2.5h5"/>`)
+)
+
+// Rasterize each shared template once, never inside a row or a menu callback.
+func mustMenuIcon(name string, icon *ui.SVG) *mygo.MenuIcon {
+	template, err := mygo.NewMenuIconSVG(icon, true)
+	if err != nil {
+		panic(fmt.Errorf("create %s menu icon: %w", name, err))
+	}
+	return template
+}
+
+var (
+	miNote     = mustMenuIcon("note", icNote)
+	miEdit     = mustMenuIcon("edit", icEdit)
+	miChild    = mustMenuIcon("child note", icNotePlus)
+	miCopy     = mustMenuIcon("copy", icCopy)
+	miDelete   = mustMenuIcon("delete", icSettingDelete)
+	miTarget   = mustMenuIcon("locate", icTarget)
+	miFolder   = mustMenuIcon("folder", icFolder)
+	miExpand   = mustMenuIcon("expand", icChevronRight)
+	miCollapse = mustMenuIcon("collapse", icChevronDown)
+	miPDF      = mustMenuIcon("PDF", icWorkspacePDF)
+	miImport   = mustMenuIcon("import", icSettingImport)
+	miExport   = mustMenuIcon("export", icSettingExport)
+)
+
+func sectionLabel(p palette, icon *ui.SVG, title string) ui.Element {
+	return ui.Row().Style(style.Gap(5), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+		ui.Icon(icon).Style(style.Width(14), style.Height(14), style.TextColor(p.secondary), style.NoShrink(true))
+		ui.Text(title).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(p.quiet), style.SingleLine(true))
+	})
+}
 
 func clamp(n, low, high float32) float32 { return max(low, min(n, high)) }
 

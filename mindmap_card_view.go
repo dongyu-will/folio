@@ -50,7 +50,7 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 			})
 		}
 
-		actionBtn("act-detail", "详情", "查看笔记详情", icBook, false, false, func() {
+		actionBtn("act-detail", "详情", "查看笔记详情", icNote, false, false, func() {
 			a.cardMenuOpen = false
 			a.page = detail
 			a.notify()
@@ -59,7 +59,7 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 			a.startEditNote()
 			a.notify()
 		})
-		actionBtn("act-child", "子笔记", "新建子笔记", icPlus, false, a.busy, func() {
+		actionBtn("act-child", "子笔记", "新建子笔记", icNotePlus, false, a.busy, func() {
 			a.startAddChild()
 			a.notify()
 		})
@@ -449,11 +449,11 @@ func (a *workspace) richGraphNode(
 func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height float32) {
 	b := inkBounds(a.drawing.lasso)
 	touch := a.touchUI()
-	barH, btnH, btnPadX, fontSize, menuW := float32(30), float32(24), float32(6), float32(11.5), float32(116)
+	barH, btnH, btnPadX, fontSize, menuW := float32(30), float32(24), float32(6), float32(11.5), float32(134)
 	if touch {
-		barH, btnH, btnPadX, fontSize, menuW = 40, 32, 10, 12.5, 148
+		barH, btnH, btnPadX, fontSize, menuW = 40, 32, 10, 12.5, 154
 	}
-	x := clamp(camX+(b.X+b.W/2)*camScale-menuW/2, 4, max(4, width-menuW))
+	x := clamp(camX+(b.X+b.W/2)*camScale-menuW/2, 4, max(4, width-menuW-4))
 	y := clamp(camY+b.Y*camScale-(barH+6), 4, max(4, height-barH-4))
 	ui.Row().Key("lasso-menu").Style(
 		style.Position(style.Absolute), style.Left(x), style.Top(y), style.ZIndex(6),
@@ -462,19 +462,18 @@ func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height flo
 		style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: -2, Color: p.shadow}),
 		trFloatingBar,
 	).Children(func() {
-		for _, opt := range []segment[string]{{"换色", "color"}, {"删除", "delete"}} {
-			opt := opt
-			if opt.value == "delete" {
+		action := func(label, key string, icon *ui.SVG) {
+			if key == "delete" {
 				ui.Box().Style(style.Width(1), style.Height(14), style.Background(p.rule), style.Margin(0, 2))
 			}
-			attr, fg, _ := actionPillButtonAttrs(p, p.secondary, opt.value == "delete", false)
-			ui.ButtonBase().Key(opt.value).Style(
-				style.Height(btnH), style.Padding(0, btnPadX, 0, btnPadX),
+			attr, fg, icFg := actionPillButtonAttrs(p, p.secondary, key == "delete", false)
+			ui.ButtonBase().Key(key).Style(
+				style.Height(btnH), style.Padding(0, btnPadX), style.Gap(4),
 				style.Align(style.Center), style.Justify(style.Center), style.Radius(6),
 				attr,
-			).Label(opt.title).OnClick(func() {
-				a.editLasso(opt.value)
-				if opt.value == "delete" {
+			).Label(label).Tooltip(label).FocusRingColor(p.accent).OnClick(func() {
+				a.editLasso(key)
+				if key == "delete" {
 					a.showActionMessage("已删除选中笔迹", "撤销", func() {
 						a.stepDrawing(true)
 						a.notify()
@@ -482,9 +481,12 @@ func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height flo
 				}
 				a.notify()
 			}).Children(func() {
-				ui.Text(opt.title).Style(style.FontSize(fontSize), style.TextColor(fg))
+				ui.Icon(icon).Style(style.Width(14), style.Height(14), style.TextColor(icFg), style.NoShrink(true))
+				ui.Text(label).Style(style.FontSize(fontSize), style.TextColor(fg))
 			})
 		}
+		action("换色", "color", icPalette)
+		action("删除", "delete", icSettingDelete)
 	})
 }
 
