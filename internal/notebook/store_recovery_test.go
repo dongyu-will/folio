@@ -97,12 +97,12 @@ func TestPartialReadIsolatesCorruptShardAndProtectsIndexAndGC(t *testing.T) {
 	}
 
 	// Renaming a healthy book updates index.json while preserving the corrupt shard entry.
-	renamedLib, err := store.RenameBook("book-1", "健康笔记本 1（已重命名）")
+	renamedBook, err := store.RenameBook("book-1", "健康笔记本 1（已重命名）")
 	if err != nil {
 		t.Fatalf("RenameBook failed: %v", err)
 	}
-	if len(renamedLib.Books) != 2 {
-		t.Fatalf("expected 2 healthy books after rename, got %d", len(renamedLib.Books))
+	if renamedBook.Title != "健康笔记本 1（已重命名）" {
+		t.Fatalf("expected renamed title, got %q", renamedBook.Title)
 	}
 	idxData, err := os.ReadFile(store.indexPath())
 	if err != nil {
