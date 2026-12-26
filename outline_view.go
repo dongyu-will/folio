@@ -15,7 +15,7 @@ type outlineItem struct {
 }
 
 func (a *workspace) outlineItems() []outlineItem {
-	if a.hasActiveFilter() {
+	if a.hasActiveLookup() {
 		matched := a.searchNotes()
 		var allowed map[string]bool
 		if a.scope != "" {
@@ -252,12 +252,13 @@ func (a *workspace) outlineView(p palette, width float32) {
 			ui.Dynamic(func() {
 				a.trackUI()
 				ui.Box().Style(s.Width(streamW), s.Padding(28), s.Radius(12), s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.rule), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					if a.hasActiveFilter() {
+					if a.hasActiveLookup() {
 						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
-							ui.Text("当前筛选条件下暂无笔记").Style(s.FontSize(13), s.TextColor(p.quiet))
+							ui.Text("当前搜索或筛选条件下暂无笔记").Style(s.FontSize(13), s.TextColor(p.quiet))
 							pillButton(p, "清空筛选", icClose, true, false, func() {
-								a.clearFilters()
+								a.clearLookup()
 								a.notify()
+								a.notifyCanvas()
 							}).Style(s.Height(28))
 						})
 					} else {

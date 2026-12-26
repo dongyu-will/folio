@@ -63,6 +63,12 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		}, func() {
 			a.reciteStudyBar(p, width, studyBarH)
 		})
+		ui.Show(func() bool {
+			a.trackUI()
+			return bar.Get().tight && a.hasActiveLookup()
+		}, func() {
+			a.activeFilterSubBar(p, width, studyBarH)
+		})
 		showNotesPane := func(w, h float32) {
 			if a.settings.LayoutMode() == notebook.LayoutOutline {
 				a.outlineView(p, w)
@@ -82,8 +88,12 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		}
 		bodyKey := ui.NewMemo(func() docBodyKey {
 			a.trackUI()
-			bodyH := height - bar.Get().height - 1
+			b := bar.Get()
+			bodyH := height - b.height - 1
 			if a.reciteMode {
+				bodyH -= studyBarH + 1
+			}
+			if b.tight && a.hasActiveLookup() {
 				bodyH -= studyBarH + 1
 			}
 			return docBodyKey{
@@ -345,6 +355,185 @@ func (a *workspace) reciteStudyBar(p palette, width, barH float32) {
 	})
 }
 
+type activeFilterBarKey struct {
+	active         bool
+	query          string
+	filterTag      string
+	filterColorSet bool
+	filterColor    int
+	filterHasImage bool
+	filterHasPage  bool
+	matchCount     int
+	totalCount     int
+	showNav        bool
+	editing        bool
+}
+
+func (a *workspace) activeFilterKey() activeFilterBarKey {
+	active, hits, _, _ := a.searchMatchSet()
+	if !active {
+		return activeFilterBarKey{}
+	}
+	col := 0
+	if a.filterColorSet {
+		col = a.filterColor
+	}
+	return activeFilterBarKey{
+		active:         true,
+		query:          strings.TrimSpace(a.query),
+		filterTag:      a.filterTag,
+		filterColorSet: a.filterColorSet,
+		filterColor:    col,
+		filterHasImage: a.filterHasImage,
+		filterHasPage:  a.filterHasPage,
+		matchCount:     len(hits),
+		totalCount:     len(a.tree.order),
+		showNav:        a.mode != pdfMode && a.settings.LayoutMode() != notebook.LayoutOutline,
+		editing:        a.editing(),
+	}
+}
+
+func truncateRunes(str string, maxRunes int) string {
+	r := []rune(str)
+	if len(r) <= maxRunes {
+		return str
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func (a *workspace) activeFilterStripContent(p palette, k activeFilterBarKey, compact bool) {
+	touch := a.touchUI()
+	chipH := float32(20)
+	navSize := float32(22)
+	clearH := float32(22)
+	if touch {
+		chipH = 24
+		navSize = 28
+		clearH = 28
+	}
+	renderChip := func(text string, accentFill bool, dotColor *s.Color) {
+		bg, fg, bdr := p.surface, p.ink, p.tintBorder
+		if accentFill {
+			bg, fg, bdr = p.accent, p.onAccent, p.accent
+		}
+		ui.Row().Style(
+			s.Height(chipH), s.Padding(0, 7, 0, 7), s.Gap(4), s.Radius(99),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.Background(bg), s.BorderWidth(1), s.BorderColor(bdr),
+		).Children(func() {
+			if dotColor != nil {
+				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(99), s.Background(*dotColor), s.NoShrink(true))
+			}
+			ui.Text(text).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(fg), s.SingleLine(true))
+		})
+	}
+
+	if k.filterTag != "" {
+		renderChip("#"+truncateRunes(k.filterTag, 12), true, nil)
+	}
+	if k.query != "" {
+		renderChip("“"+truncateRunes(k.query, 12)+"”", k.filterTag == "", nil)
+	}
+	if k.filterColorSet && k.filterColor >= 0 && k.filterColor < len(mnCardLight) {
+		ct := mnCardLight[k.filterColor]
+		if p.dark {
+			ct = mnCardDark[k.filterColor]
+		}
+		dot := ct.accent
+		renderChip(cardColorName(k.filterColor), false, &dot)
+	}
+	if k.filterHasImage {
+		renderChip("有附图", false, nil)
+	}
+	if k.filterHasPage {
+		renderChip("有页码", false, nil)
+	}
+
+	countTxt := fmt.Sprintf("命中 %d / %d 条", k.matchCount, k.totalCount)
+	if compact {
+		countTxt = fmt.Sprintf("%d / %d", k.matchCount, k.totalCount)
+	}
+	countFg := p.accent
+	if k.matchCount == 0 {
+		countFg = p.secondary
+	}
+	ui.Text(countTxt).Style(
+		s.FontSize(11.5), s.FontWeight(600), s.FontFeatures("tnum"),
+		s.TextColor(countFg), s.SingleLine(true), s.NoShrink(true), s.Padding(0, 2, 0, 2),
+	).ContentTransition(ctNumeric)
+
+	if k.showNav {
+		ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.tintBorder), s.NoShrink(true))
+		navDisabled := k.editing || k.matchCount == 0
+		navFg := p.accent
+		if navDisabled {
+			navFg = p.quiet.Alpha(.45)
+		}
+		navBtn := func(key, label string, icon *ui.SVG, delta int) {
+			ui.ButtonBase().Key(key).Style(
+				s.Width(navSize), s.Height(navSize), s.Radius(6),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.Hover(s.Background(p.hover)),
+				s.Pressed(s.Background(p.pressed)),
+				touchHitSlop(touch, 44, navSize),
+				pressPoseAttr(navDisabled),
+			).Label(label).Tooltip(label).Disabled(navDisabled).FocusRingColor(p.accent).OnClick(func() {
+				a.stepLookupMatch(delta)
+			}).Children(func() {
+				ui.Icon(icon).Style(s.Width(13), s.Height(13), s.TextColor(navFg), s.NoShrink(true))
+			})
+		}
+		navBtn("filter-prev-match", "上一个匹配", icChevronLeft, -1)
+		navBtn("filter-next-match", "下一个匹配", icChevronRight, 1)
+	}
+
+	clearFg := p.secondary
+	if k.editing {
+		clearFg = p.quiet.Alpha(.45)
+	}
+	ui.ButtonBase().Key("filter-clear-all").Style(
+		s.Height(clearH), s.Padding(0, 7, 0, 7), s.Radius(6),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Hover(s.Background(p.hover)),
+		s.Pressed(s.Background(p.pressed)),
+		touchHitSlop(touch, 44, clearH),
+		pressPoseAttr(k.editing),
+	).Label("清空搜索与筛选").Tooltip("清空搜索与筛选").Disabled(k.editing).FocusRingColor(p.accent).OnClick(func() {
+		a.clearLookup()
+		a.notify()
+		a.notifyCanvas()
+	}).Children(func() {
+		ui.Text("清空").Style(s.FontSize(11.5), s.FontWeight(550), s.TextColor(clearFg), s.SingleLine(true))
+	})
+}
+
+func (a *workspace) activeFilterSubBar(p palette, width, barH float32) {
+	compact := width < 520
+	padX := float32(12)
+	if compact {
+		padX = 8
+	}
+	keyMemo := ui.NewMemo(func() activeFilterBarKey {
+		a.trackUI()
+		return a.activeFilterKey()
+	})
+	ui.Column().Key("active-filter-subbar").Style(s.Width(s.Fill), s.NoShrink(true), trPanelSlideV).Children(func() {
+		ui.Row().Style(
+			s.Height(barH), s.Width(s.Fill), s.NoShrink(true),
+			s.Padding(0, padX, 0, padX), s.Gap(6), s.Align(s.Center),
+			s.Background(p.tint.Alpha(.75)),
+		).Children(func() {
+			ui.DynamicOn(keyMemo.Get, func(k activeFilterBarKey) {
+				if !k.active {
+					return
+				}
+				a.activeFilterStripContent(p, k, compact)
+			})
+		})
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(p.tintBorder.Alpha(.7)))
+	})
+}
+
 func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar) {
 	compact := width < 660
 	touch := a.touchUI()
@@ -366,6 +555,10 @@ func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar)
 	noteCount := ui.NewMemo(func() int {
 		a.trackUI()
 		return len(a.tree.order)
+	})
+	filterBarKey := ui.NewMemo(func() activeFilterBarKey {
+		a.trackUI()
+		return a.activeFilterKey()
 	})
 	type scopeKey struct {
 		show    bool
@@ -459,6 +652,23 @@ func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar)
 		})
 		if !bar.tight {
 			ui.Dynamic(func() {
+				fk := filterBarKey.Get()
+				if fk.active {
+					stripH := float32(28)
+					if touch {
+						stripH = 34
+					}
+					ui.Box().Style(s.Width(1), s.Height(16), s.Background(p.rule), s.NoShrink(true))
+					ui.Row().Key("active-filter-bar").Style(
+						s.Height(stripH), s.Padding(0, 6, 0, 6), s.Gap(5), s.Align(s.Center),
+						s.Radius(8), s.NoShrink(true),
+						s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+						trColorMicro,
+					).Children(func() {
+						a.activeFilterStripContent(p, fk, false)
+					})
+					return
+				}
 				badgePill(p, fmt.Sprintf("%d 条笔记", noteCount.Get()))
 			})
 		}

@@ -253,10 +253,9 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 						clearLabel = "清空搜索与筛选"
 					}
 					pillButton(p, clearLabel, icClose, true, false, func() {
-						a.query = ""
-						a.sigQuery.Set("")
-						a.clearFilters()
+						a.clearLookup()
 						a.notify()
+						a.notifyCanvas()
 					}).Style(s.Height(28))
 				})
 			})
@@ -564,6 +563,9 @@ func selectablePill(p palette, key, text, label string, h, padX, fontSize float3
 }
 
 func (a *workspace) applyTagFilter(tag string) {
+	if a.editing() {
+		return
+	}
 	if a.filterTag == tag {
 		a.filterTag = ""
 	} else {
@@ -573,9 +575,20 @@ func (a *workspace) applyTagFilter(tag string) {
 	if a.sigFilterPopover != nil {
 		a.sigFilterPopover.Set(false)
 	}
+	if a.page == detail {
+		a.page = browse
+		a.cardMenuOpen = false
+	}
 	a.invalidateSearch()
 	hapticSelection()
+	if a.hasActiveLookup() {
+		if hits := a.searchNotes(); len(hits) > 0 {
+			a.focusMatchNote(hits[0])
+			return
+		}
+	}
 	a.notify()
+	a.notifyCanvas()
 }
 
 func (a *workspace) filterButton(p palette) {

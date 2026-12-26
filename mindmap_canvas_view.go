@@ -19,6 +19,11 @@ type canvasPointer struct {
 	left, top       float32
 }
 
+type lookupFilterState struct {
+	active bool
+	gen    uint64
+}
+
 func (a *workspace) graph(p palette, width, height float32) {
 	a.ensureReactive()
 	c := ui.Current()
@@ -334,6 +339,12 @@ func (a *workspace) graph(p palette, width, height float32) {
 			})
 			isIDSelected := ui.NewSelector(selectedIDMemo)
 
+			lookupStateMemo := ui.NewMemo(func() lookupFilterState {
+				a.trackUI()
+				active, _, _, gen := a.searchMatchSet()
+				return lookupFilterState{active: active, gen: gen}
+			})
+
 			type mountedItem struct {
 				key       string
 				layoutGen uint64
@@ -507,6 +518,17 @@ func (a *workspace) graph(p palette, width, height float32) {
 						style.Position(style.Absolute), style.Left(sec.x), style.Top(sec.y), style.ZIndex(2),
 						style.Width(sec.w), style.Height(headerH),
 						style.Padding(0, 12, 0, 12), style.Gap(8), style.Align(style.Center),
+						style.Dynamic(func() style.Attr {
+							ls := lookupStateMemo.Get()
+							if !ls.active || a.isLookupMatch(secID) {
+								return style.Opacity(1)
+							}
+							if secID != "" && isIDSelected.Is(secID) {
+								return style.Opacity(0.75)
+							}
+							return style.Opacity(0.45)
+						}),
+						trCardFilter,
 					).IgnoreInput(ignoreCardsInput).Children(func() {
 						hdrBtn := ui.ButtonBase().Key("sec-title-"+secID).Style(
 							style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.Align(style.Center),
@@ -526,6 +548,9 @@ func (a *workspace) graph(p palette, width, height float32) {
 								style.FontSize(fontSize), style.FontWeight(700), style.LetterSpacing(-0.15),
 								style.TextColor(func() style.Color {
 									if secID != "" && isIDSelected.Is(secID) {
+										return p.accent
+									}
+									if ls := lookupStateMemo.Get(); ls.active && a.isLookupMatch(secID) {
 										return p.accent
 									}
 									return ct.headerInk
@@ -588,6 +613,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 					box := ui.Rect{X: node.x, Y: node.y - node.h/2, W: node.w, H: node.h}
 					a.richGraphNode(p, it.key, node, nodePath, box,
 						func() bool { return isNodeSelected.Is(trailKey) },
+						lookupStateMemo,
 						editingMemo, showFoldMemo, showPageMemo, touchScaleInvMemo, vpEl,
 						func() { a.selectGraphNode(nodeID, nodePath) },
 					)
@@ -696,6 +722,7 @@ func (a *workspace) drawBoardSections(paint *ui.Painter, rect ui.Rect, p palette
 	}
 	sc := max(scale, .01)
 	vis := ui.Rect{X: -ox / sc, Y: -oy / sc, W: rect.W / sc, H: rect.H / sc}
+	lookupActive, _, hitSet, _ := a.searchMatchSet()
 	for _, idx := range a.layoutCache.spatial.querySections(vis, sections) {
 		sec := sections[idx]
 		box := ui.Rect{
@@ -756,6 +783,11 @@ func (a *workspace) drawBoardSections(paint *ui.Painter, rect ui.Rect, p palette
 		if selectedID != "" && sec.id == selectedID {
 			frameBorder = p.accent
 			strokeW = max(1.5, 2*scale)
+		} else if lookupActive && hitSet[sec.id] {
+			frameBorder = p.accent.Alpha(.85)
+			strokeW = max(1.3, 1.75*scale)
+		} else if lookupActive {
+			frameBorder = ct.border.Alpha(.55)
 		}
 		paint.Line(box.X, box.Y+headerH, box.X+box.W, box.Y+headerH, max(.6, 1*scale), ct.border.Alpha(.7))
 		paint.Border(box, frameBorder, strokeW, radius)
@@ -1132,6 +1164,13 @@ func strokeMapEdge(paint *ui.Painter, rect ui.Rect, x1, y1, x2, y2 float32, stra
 func (a *workspace) drawMapEdges(paint *ui.Painter, rect ui.Rect, p palette, nodes []mapNode, sections []boardSection, ox, oy, scale float32) {
 	baseW := max(.85, 1.4*scale)
 	activeW := max(1.3, 2.2*scale)
+	matchW := max(1.1, 1.65*scale)
+	lookupActive, _, hitSet, _ := a.searchMatchSet()
+	idleCol := p.edge
+	if lookupActive {
+		idleCol = p.edge.Alpha(.45)
+	}
+	matchCol := p.accent.Alpha(.55)
 	sc := max(scale, .01)
 	visRect := ui.Rect{
 		X: -ox/sc - 16,
@@ -1156,7 +1195,11 @@ func (a *workspace) drawMapEdges(paint *ui.Painter, rect ui.Rect, p palette, nod
 				activeNodes = append(activeNodes, i)
 				continue
 			}
-			strokeMapEdge(paint, rect, ox+px*scale, oy+py*scale, ox+node.x*scale, oy+node.y*scale, straight, baseW, p.edge)
+			col, w := idleCol, baseW
+			if lookupActive && hitSet[node.id] {
+				col, w = matchCol, matchW
+			}
+			strokeMapEdge(paint, rect, ox+px*scale, oy+py*scale, ox+node.x*scale, oy+node.y*scale, straight, w, col)
 		}
 		var activeSecs []int
 		for i, sec := range sections {
@@ -1173,7 +1216,7 @@ func (a *workspace) drawMapEdges(paint *ui.Painter, rect ui.Rect, p palette, nod
 				activeSecs = append(activeSecs, i)
 				continue
 			}
-			strokeMapEdge(paint, rect, ox+px*scale, oy+py*scale, ox+sx*scale, oy+sy*scale, straight, baseW, p.edge)
+			strokeMapEdge(paint, rect, ox+px*scale, oy+py*scale, ox+sx*scale, oy+sy*scale, straight, baseW, idleCol)
 		}
 		for _, i := range activeNodes {
 			node := nodes[i]
@@ -1193,8 +1236,12 @@ func (a *workspace) drawMapEdges(paint *ui.Painter, rect ui.Rect, p palette, nod
 	for _, ei := range edgeIDs {
 		e := sp.edges[ei]
 		active := false
+		matched := false
 		if e.nodeIdx >= 0 {
 			active = nodes[e.nodeIdx].active
+			if lookupActive {
+				matched = hitSet[nodes[e.nodeIdx].id]
+			}
 		} else if e.secIdx >= 0 {
 			active = sections[e.secIdx].active
 		}
@@ -1202,7 +1249,11 @@ func (a *workspace) drawMapEdges(paint *ui.Painter, rect ui.Rect, p palette, nod
 			activeEdges = append(activeEdges, ei)
 			continue
 		}
-		strokeMapEdge(paint, rect, ox+e.x1*scale, oy+e.y1*scale, ox+e.x2*scale, oy+e.y2*scale, straight, baseW, p.edge)
+		col, w := idleCol, baseW
+		if matched {
+			col, w = matchCol, matchW
+		}
+		strokeMapEdge(paint, rect, ox+e.x1*scale, oy+e.y1*scale, ox+e.x2*scale, oy+e.y2*scale, straight, w, col)
 	}
 	for _, ei := range activeEdges {
 		e := sp.edges[ei]
@@ -1222,6 +1273,7 @@ func (a *workspace) drawOverviewNodes(paint *ui.Painter, rect ui.Rect, p palette
 		H: rect.H/sc + 80,
 	}
 	trailSig := a.layoutCache.trailSig
+	lookupActive, _, hitSet, _ := a.searchMatchSet()
 
 	for _, i := range a.layoutCache.spatial.queryNodes(visRect, nodes) {
 		node := nodes[i]
@@ -1236,6 +1288,16 @@ func (a *workspace) drawOverviewNodes(paint *ui.Painter, rect ui.Rect, p palette
 		ct := cardThemeFor(p, n)
 		selected := selectedID != "" && node.id == selectedID &&
 			(i < len(a.layoutCache.nodeTrailKey) && a.layoutCache.nodeTrailKey[i] == trailSig)
+		matched := lookupActive && hitSet[node.id]
+		dimmed := lookupActive && !matched
+		alphaMul := float32(1)
+		if dimmed {
+			if selected {
+				alphaMul = 0.75
+			} else {
+				alphaMul = 0.35
+			}
+		}
 
 		border := ct.border
 		bw := max(.7, 1.2*scale)
@@ -1247,6 +1309,9 @@ func (a *workspace) drawOverviewNodes(paint *ui.Painter, rect ui.Rect, p palette
 		} else if selected {
 			border = p.accent
 			bw = max(1.5, 2*scale)
+		} else if matched {
+			border = p.accent.Alpha(.85)
+			bw = max(1.3, 1.8*scale)
 		}
 
 		bg := ct.bodyBg
@@ -1262,6 +1327,10 @@ func (a *workspace) drawOverviewNodes(paint *ui.Painter, rect ui.Rect, p palette
 		if selected && node.isHeading && !ct.tinted {
 			bg = p.tint
 		}
+		if alphaMul < 1 {
+			bg = bg.Alpha(alphaMul)
+			border = border.Alpha(alphaMul)
+		}
 		radius := max(1.5, 11*scale)
 		if node.isFrameHead {
 			radius = max(1.5, 8*scale)
@@ -1273,23 +1342,30 @@ func (a *workspace) drawOverviewNodes(paint *ui.Painter, rect ui.Rect, p palette
 			if node.depth == 0 {
 				accentBar = p.accent
 			}
+			if alphaMul < 1 {
+				accentBar = accentBar.Alpha(alphaMul)
+			}
 			paint.Fill(ui.Rect{X: box.X, Y: box.Y, W: max(1.5, 4.5*scale), H: box.H}, accentBar, 0)
 			if box.W > 14 && box.H > 6 {
 				barH := max(1.5, 4*scale)
 				barW := max(4, (box.W-10)*0.68)
-				paint.Fill(ui.Rect{X: box.X + max(3, 8*scale), Y: box.Y + (box.H-barH)/2, W: barW, H: barH}, ct.headerInk.Alpha(.45), 1)
+				paint.Fill(ui.Rect{X: box.X + max(3, 8*scale), Y: box.Y + (box.H-barH)/2, W: barW, H: barH}, ct.headerInk.Alpha(.45*alphaMul), 1)
 			}
 		} else {
 			headerH := min(box.H*0.35, max(2, 26*scale))
 			if !node.isFrameHead && (strings.TrimSpace(n.Title) != "" || (n.Page != nil && *n.Page > 0)) {
-				paint.Fill(ui.Rect{X: box.X, Y: box.Y, W: box.W, H: headerH}, ct.headerBg, radius)
+				hdrBg := ct.headerBg
+				if alphaMul < 1 {
+					hdrBg = hdrBg.Alpha(alphaMul)
+				}
+				paint.Fill(ui.Rect{X: box.X, Y: box.Y, W: box.W, H: headerH}, hdrBg, radius)
 				if box.W > 14 && headerH > 3 {
 					titleH := max(1.2, 3.2*scale)
-					paint.Fill(ui.Rect{X: box.X + max(2, 8*scale), Y: box.Y + (headerH-titleH)/2, W: (box.W - 12) * 0.55, H: titleH}, ct.headerInk.Alpha(.45), 1)
+					paint.Fill(ui.Rect{X: box.X + max(2, 8*scale), Y: box.Y + (headerH-titleH)/2, W: (box.W - 12) * 0.55, H: titleH}, ct.headerInk.Alpha(.45*alphaMul), 1)
 				}
 			} else if !node.isFrameHead {
 				headerH = max(1.5, 4*scale)
-				paint.Fill(ui.Rect{X: box.X, Y: box.Y, W: box.W, H: headerH}, ct.accent.Alpha(.8), 0)
+				paint.Fill(ui.Rect{X: box.X, Y: box.Y, W: box.W, H: headerH}, ct.accent.Alpha(.8*alphaMul), 0)
 			} else {
 				headerH = 0
 			}
@@ -1301,7 +1377,7 @@ func (a *workspace) drawOverviewNodes(paint *ui.Painter, rect ui.Rect, p palette
 				maxLines := clampInt(int(bodyAvailH/(lineH+gap)), 1, 4)
 				barX := box.X + max(2, 8*scale)
 				barMaxW := max(3, box.W-max(4, 16*scale))
-				barCol := p.ink.Alpha(.18)
+				barCol := p.ink.Alpha(.18 * alphaMul)
 				for li := range maxLines {
 					wFrac := float32(0.88)
 					if li == maxLines-1 && maxLines > 1 {
