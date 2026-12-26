@@ -285,25 +285,35 @@ func (s *Store) writeBook(book Book) error {
 }
 
 func (s *Store) writeAllShards(library Library, dirty map[string]bool) error {
+	_, err := s.writeAllShardsTracked(library, dirty)
+	return err
+}
+
+func (s *Store) writeAllShardsTracked(library Library, dirty map[string]bool) ([]Book, error) {
 	// Ensure a brand-new store has a valid empty index before writing the first
 	// shard so an interrupted initial import remains readable and retryable.
 	if _, err := os.Stat(s.indexPath()); errors.Is(err, os.ErrNotExist) {
 		if err := s.writeIndex(makeIndex(nil)); err != nil {
-			return err
+			return nil, err
 		}
 	} else if err != nil {
-		return err
+		return nil, err
 	}
+	var written []Book
 	for i := range library.Books {
 		book := &library.Books[i]
 		if dirty != nil && !dirty[book.ID] {
 			continue
 		}
 		if err := s.writeBook(*book); err != nil {
-			return err
+			return written, err
 		}
+		written = append(written, *book)
 	}
-	return s.writeIndex(makeIndex(library.Books))
+	if err := s.writeIndex(makeIndex(library.Books)); err != nil {
+		return written, err
+	}
+	return written, nil
 }
 
 func (s *Store) Import(path string) (ImportResult, error) {
@@ -522,9 +532,16 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 				return ImportResult{}, err
 			}
 		}
-		if err := s.writeAllShards(library, dirty); err != nil {
+		if writtenBooks, err := s.writeAllShardsTracked(library, dirty); err != nil {
+			liveBooks := persistedBooks
+			if onDisk, readErr := s.read(); readErr == nil {
+				liveBooks = onDisk.Books
+			} else if len(writtenBooks) > 0 {
+				liveBooks = append(slices.Clone(persistedBooks), writtenBooks...)
+			}
+			sink.finalize(referencedMedia(liveBooks))
 			releaseDocs()
-			s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
+			s.cleanupCreatedDocuments(createdDocIDs, liveBooks)
 			return ImportResult{}, err
 		}
 		releaseDocs()
@@ -536,7 +553,16 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			s.gcMedia(library.Books)
 		}
 	} else {
-		sink.finalize(nil)
+		referenced := referencedMedia(library.Books)
+		if sink.hasCreatedReferenced(referenced) {
+			if err := syncDirFn(s.mediaDir()); err != nil {
+				sink.finalize(referenced)
+				releaseDocs()
+				s.cleanupCreatedDocuments(createdDocIDs, library.Books)
+				return ImportResult{}, err
+			}
+		}
+		sink.finalize(referenced)
 		releaseDocs()
 		s.cleanupCreatedDocuments(createdDocIDs, library.Books)
 	}
@@ -1611,6 +1637,20 @@ func (w *storeMediaSink) hasCreated() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return len(w.created) > 0
+}
+
+func (w *storeMediaSink) hasCreatedReferenced(referenced map[string]bool) bool {
+	if len(referenced) == 0 {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for name := range w.created {
+		if referenced[name] {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *storeMediaSink) finalize(referenced map[string]bool) {
