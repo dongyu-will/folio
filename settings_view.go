@@ -429,9 +429,8 @@ func (a *workspace) settingsContent(p palette, cardW float32, closeCard func(), 
 			a.displaySettings(p, compact)
 			if a.touchUI() {
 				a.stylusSettings(p, compact)
-			} else {
-				a.shortcutSettings(p, compact)
 			}
+			a.shortcutSettings(p, compact)
 			a.storageSettings(p, compact)
 			ui.Show(func() bool {
 				a.trackUI()

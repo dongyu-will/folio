@@ -326,3 +326,42 @@ func TestASCIIInputsDisableInputMethod(t *testing.T) {
 	}
 	assertReactiveClean(t, tester)
 }
+
+func TestTouchSettingsExposesCollapsedShortcuts(t *testing.T) {
+	app := &workspace{
+		store:        notebook.NewStore(t.TempDir()),
+		forceTouchUI: true,
+	}
+	book := notebook.Book{
+		ID:    "touch-settings-book",
+		Title: "平板设置测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "卡片一"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.preferencesOpen = true
+
+	tester := ui.NewTester(app.view, 1024, 800)
+	settleFrames(tester, 400*time.Millisecond)
+
+	if !tester.HasText("触控笔与平板") {
+		t.Fatalf("expected 触控笔与平板 group in touch Settings, texts=%v", tester.Texts())
+	}
+	if !tester.HasText("滚轮手势与键盘快捷键") {
+		t.Fatalf("expected 滚轮手势与键盘快捷键 group in touch Settings, texts=%v", tester.Texts())
+	}
+	// Collapsed by default: inner rows are not visible yet.
+	if tester.HasText("横向移动画布 / 窗口") {
+		t.Fatalf("expected shortcutSettings to be collapsed by default on touchUI, texts=%v", tester.Texts())
+	}
+
+	// Expanding reveals shortcut rows and reset controls.
+	if err := tester.Click("展开或折叠快捷键设置"); err != nil {
+		t.Fatalf("click shortcuts toggle: %v", err)
+	}
+	settleFrames(tester, 400*time.Millisecond)
+	if !tester.HasText("横向移动画布 / 窗口") || !tester.HasText("恢复默认") {
+		t.Fatalf("expected expanded shortcut rows and reset control, texts=%v", tester.Texts())
+	}
+	assertReactiveClean(t, tester)
+}
