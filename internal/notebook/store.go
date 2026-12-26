@@ -643,21 +643,14 @@ func (s *Store) RenameBook(bookID, title string) (Book, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx, _, err := s.readIndex()
+	shard, found, err := s.readIndexedBookShard(bookID)
 	if err != nil {
 		return Book{}, err
 	}
-	pos := slices.IndexFunc(idx.Books, func(e bookEntry) bool { return e.ID == bookID })
-	if pos < 0 {
+	if !found {
 		return Book{}, errors.New("找不到此笔记本")
 	}
-	book, err := s.readBookFile(idx.Books[pos].File)
-	if errors.Is(err, os.ErrNotExist) {
-		return Book{}, errors.New("找不到此笔记本")
-	}
-	if err != nil {
-		return Book{}, err
-	}
+	book := shard.book
 	oldTitle := book.Title
 	if book.Title != title {
 		if book.SourceTitle == "" {
@@ -669,11 +662,11 @@ func (s *Store) RenameBook(bookID, title string) (Book, error) {
 	if err := s.writeBook(book); err != nil {
 		return Book{}, err
 	}
-	if oldTitle != book.Title || idx.Books[pos].Title != book.Title {
+	if oldTitle != book.Title || shard.idx.Books[shard.pos].Title != book.Title {
 		// The shard owns the current title; keep the index's cached title in sync.
-		idx.Books[pos].Title = book.Title
-		idx.DeletedBooks = pruneTombstones(idx.DeletedBooks, webdavNowUnix())
-		if err := s.writeIndex(idx); err != nil {
+		shard.idx.Books[shard.pos].Title = book.Title
+		shard.idx.DeletedBooks = pruneTombstones(shard.idx.DeletedBooks, webdavNowUnix())
+		if err := s.writeIndex(shard.idx); err != nil {
 			return Book{}, fmt.Errorf("无法更新笔记本索引：%w", err)
 		}
 	}
@@ -846,23 +839,41 @@ func validateNoteInput(title, body string) (string, error) {
 	return title, nil
 }
 
-func (s *Store) readBookShard(bookID string) (Book, bool, error) {
+type indexedBookShard struct {
+	idx  libraryIndex
+	pos  int
+	book Book
+}
+
+func (s *Store) readIndexedBookShard(bookID string) (indexedBookShard, bool, error) {
 	idx, _, err := s.readIndex()
 	if err != nil {
-		return Book{}, false, err
+		return indexedBookShard{}, false, err
 	}
 	pos := slices.IndexFunc(idx.Books, func(e bookEntry) bool { return e.ID == bookID })
 	if pos < 0 {
-		return Book{}, false, nil
+		return indexedBookShard{}, false, nil
 	}
-	book, err := s.readBookFile(idx.Books[pos].File)
-	if errors.Is(err, os.ErrNotExist) {
-		return Book{}, false, nil
+	entry := idx.Books[pos]
+	if entry.ID != bookID {
+		return indexedBookShard{}, false, fmt.Errorf("笔记本索引与分片不匹配：请求 %q，索引项为 %q", bookID, entry.ID)
 	}
+	book, err := s.readBookFile(entry.File)
 	if err != nil {
+		return indexedBookShard{}, false, fmt.Errorf("无法读取笔记本 %q 的分片文件 %q：%w", bookID, entry.File, err)
+	}
+	if book.ID != bookID || book.ID != entry.ID {
+		return indexedBookShard{}, false, fmt.Errorf("笔记本索引与分片不匹配：请求 %q（索引 %q，文件 %q），分片内 ID 为 %q", bookID, entry.ID, entry.File, book.ID)
+	}
+	return indexedBookShard{idx: idx, pos: pos, book: book}, true, nil
+}
+
+func (s *Store) readBookShard(bookID string) (Book, bool, error) {
+	shard, found, err := s.readIndexedBookShard(bookID)
+	if err != nil || !found {
 		return Book{}, false, err
 	}
-	return book, true, nil
+	return shard.book, true, nil
 }
 
 // SaveDocumentPage persists the last viewed page (1-based) for a single document.

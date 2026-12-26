@@ -3,6 +3,7 @@ package notebook
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -202,5 +203,211 @@ func TestDeleteNoteWithMediaPreservesSharedMediaAndRemovesOrphaned(t *testing.T)
 	// Shared clip must still be intact.
 	if _, err := os.Stat(store.MediaPath(sharedClip)); err != nil {
 		t.Fatalf("shared media %s should still exist after second delete, stat err=%v", sharedClip, err)
+	}
+}
+
+func TestMismatchedShardRejectedWithoutDiskMutation(t *testing.T) {
+	store := NewStore(t.TempDir())
+
+	bookA := Book{
+		ID:    "hash-a/topic-a",
+		Title: "笔记本 A",
+		Roots: []string{"shared-note"},
+		Notes: []Note{
+			{ID: "shared-note", Title: "A 的笔记", Body: "A 的正文"},
+		},
+		Documents: []Document{
+			{ID: "doc-1", Title: "文档 A", LastPage: 1},
+		},
+	}
+	bookB := Book{
+		ID:    "hash-b/topic-b",
+		Title: "笔记本 B",
+		Roots: []string{"shared-note"},
+		Notes: []Note{
+			{ID: "shared-note", Title: "B 的笔记", Body: "B 的正文"},
+		},
+		Documents: []Document{
+			{ID: "doc-1", Title: "文档 B", LastPage: 2},
+		},
+	}
+	if err := store.writeAllShards(Library{Books: []Book{bookA, bookB}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Point A's index entry at B's valid shard on disk.
+	idx, _, err := store.readIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	posA := slices.IndexFunc(idx.Books, func(e bookEntry) bool { return e.ID == bookA.ID })
+	if posA < 0 {
+		t.Fatalf("missing index entry for %q", bookA.ID)
+	}
+	idx.Books[posA].File = bookFileName(bookB.ID)
+	if err := store.writeIndex(idx); err != nil {
+		t.Fatal(err)
+	}
+
+	indexPath := store.indexPath()
+	shardAPath := filepath.Join(store.booksDir(), bookFileName(bookA.ID))
+	shardBPath := filepath.Join(store.booksDir(), bookFileName(bookB.ID))
+
+	readBytes := func(path string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return b
+	}
+	origIndex := readBytes(indexPath)
+	origShardA := readBytes(shardAPath)
+	origShardB := readBytes(shardBPath)
+
+	assertMismatchErr := func(op string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded on mismatched shard", op)
+		}
+		if !strings.Contains(err.Error(), bookA.ID) || !strings.Contains(err.Error(), bookB.ID) {
+			t.Fatalf("%s error should include both requested and decoded IDs, got: %v", op, err)
+		}
+	}
+
+	// 1. Read
+	_, err = store.Book(bookA.ID)
+	assertMismatchErr("Book", err)
+
+	// 2. Export
+	var zipBuf bytes.Buffer
+	_, err = store.ExportMarkdownZIPWithStats(bookA.ID, &zipBuf)
+	assertMismatchErr("ExportMarkdownZIPWithStats", err)
+
+	// 3. Rename
+	_, err = store.RenameBook(bookA.ID, "篡改后的标题")
+	assertMismatchErr("RenameBook", err)
+
+	// 4. DeleteNote
+	_, err = store.DeleteNote(bookA.ID, "shared-note")
+	assertMismatchErr("DeleteNote", err)
+
+	// 5. SaveNote
+	_, err = store.SaveNote(bookA.ID, "shared-note", "篡改标题", "篡改正文")
+	assertMismatchErr("SaveNote", err)
+
+	// 6. AddNote
+	_, _, err = store.AddNote(bookA.ID, "shared-note", "新增笔记", "正文")
+	assertMismatchErr("AddNote", err)
+
+	// 7. SaveDocumentPage
+	err = store.SaveDocumentPage(bookA.ID, "doc-1", 9)
+	assertMismatchErr("SaveDocumentPage", err)
+
+	// Verify neither index.json nor either shard file changed on disk.
+	if got := readBytes(indexPath); !bytes.Equal(got, origIndex) {
+		t.Fatalf("index.json was modified on mismatch:\nwant: %s\ngot:  %s", origIndex, got)
+	}
+	if got := readBytes(shardAPath); !bytes.Equal(got, origShardA) {
+		t.Fatalf("shard A was modified on mismatch:\nwant: %s\ngot:  %s", origShardA, got)
+	}
+	if got := readBytes(shardBPath); !bytes.Equal(got, origShardB) {
+		t.Fatalf("shard B was modified on mismatch:\nwant: %s\ngot:  %s", origShardB, got)
+	}
+
+	// Verify B itself remains valid and readable.
+	gotB, err := store.Book(bookB.ID)
+	if err != nil {
+		t.Fatalf("Book(B) failed: %v", err)
+	}
+	if gotB.ID != bookB.ID || gotB.Title != bookB.Title || len(gotB.Notes) != 1 || gotB.Notes[0].Title != "B 的笔记" {
+		t.Fatalf("Book(B) unexpectedly altered: %+v", gotB)
+	}
+}
+
+func TestMissingBookStatesDistinct(t *testing.T) {
+	store := NewStore(t.TempDir())
+
+	keptBook := Book{
+		ID:        "hash-kept/topic-kept",
+		Title:     "保留的笔记本",
+		Roots:     []string{"k1"},
+		Notes:     []Note{{ID: "k1", Title: "保留笔记", Body: "正文"}},
+		Documents: []Document{{ID: "doc-kept", Title: "保留文档", LastPage: 1}},
+	}
+	removedBook := Book{
+		ID:        "hash-removed/topic-removed",
+		Title:     "已删除的笔记本",
+		Roots:     []string{"r1"},
+		Notes:     []Note{{ID: "r1", Title: "已删笔记", Body: "正文"}},
+		Documents: []Document{{ID: "doc-removed", Title: "已删文档", LastPage: 1}},
+	}
+	brokenBook := Book{
+		ID:        "hash-broken/topic-broken",
+		Title:     "分片缺失的笔记本",
+		Roots:     []string{"b1"},
+		Notes:     []Note{{ID: "b1", Title: "缺失笔记", Body: "正文"}},
+		Documents: []Document{{ID: "doc-broken", Title: "缺失文档", LastPage: 1}},
+	}
+	if err := store.writeAllShards(Library{Books: []Book{keptBook, removedBook, brokenBook}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// State 1: Legitimately removed book (absent from index.json).
+	if _, err := store.DeleteBook(removedBook.ID); err != nil {
+		t.Fatalf("DeleteBook failed: %v", err)
+	}
+
+	// State 2: Indexed-but-missing shard file on disk.
+	if err := os.Remove(filepath.Join(store.booksDir(), bookFileName(brokenBook.ID))); err != nil {
+		t.Fatalf("remove brokenBook shard: %v", err)
+	}
+
+	// Absent index entry: SaveDocumentPage is a benign no-op; other ops return not-found (not os.ErrNotExist).
+	if err := store.SaveDocumentPage(removedBook.ID, "doc-removed", 4); err != nil {
+		t.Fatalf("SaveDocumentPage on legitimately removed book should succeed, got: %v", err)
+	}
+	if _, err := store.Book(removedBook.ID); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Book on absent index entry: expected not-found error without os.ErrNotExist, got: %v", err)
+	}
+	if _, err := store.RenameBook(removedBook.ID, "新标题"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RenameBook on absent index entry: expected not-found error without os.ErrNotExist, got: %v", err)
+	}
+	if _, err := store.DeleteNote(removedBook.ID, "r1"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("DeleteNote on absent index entry: expected not-found error without os.ErrNotExist, got: %v", err)
+	}
+	var absentZip bytes.Buffer
+	if _, err := store.ExportMarkdownZIPWithStats(removedBook.ID, &absentZip); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ExportMarkdownZIPWithStats on absent index entry: expected not-found error without os.ErrNotExist, got: %v", err)
+	}
+
+	// Indexed-but-missing shard file: all ops (including SaveDocumentPage) must fail and preserve os.ErrNotExist.
+	if err := store.SaveDocumentPage(brokenBook.ID, "doc-broken", 4); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("SaveDocumentPage on missing indexed shard: expected os.ErrNotExist, got: %v", err)
+	}
+	if _, err := store.Book(brokenBook.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Book on missing indexed shard: expected os.ErrNotExist, got: %v", err)
+	}
+	if _, err := store.RenameBook(brokenBook.ID, "新标题"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RenameBook on missing indexed shard: expected os.ErrNotExist, got: %v", err)
+	}
+	if _, err := store.DeleteNote(brokenBook.ID, "b1"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("DeleteNote on missing indexed shard: expected os.ErrNotExist, got: %v", err)
+	}
+	var brokenZip bytes.Buffer
+	if _, err := store.ExportMarkdownZIPWithStats(brokenBook.ID, &brokenZip); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ExportMarkdownZIPWithStats on missing indexed shard: expected os.ErrNotExist, got: %v", err)
+	}
+
+	// Unrelated valid book remains unaffected.
+	if err := store.SaveDocumentPage(keptBook.ID, "doc-kept", 7); err != nil {
+		t.Fatalf("SaveDocumentPage on keptBook failed: %v", err)
+	}
+	gotKept, err := store.Book(keptBook.ID)
+	if err != nil {
+		t.Fatalf("Book(keptBook) failed: %v", err)
+	}
+	if len(gotKept.Documents) != 1 || gotKept.Documents[0].LastPage != 7 {
+		t.Fatalf("keptBook LastPage not persisted: %+v", gotKept.Documents)
 	}
 }
