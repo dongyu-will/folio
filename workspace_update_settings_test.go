@@ -601,6 +601,7 @@ func TestAutoCheckUpdatesPendingAndroidAPKOneTapInstall(t *testing.T) {
 
 	// When Unknown Sources permission is still missing, pending APK surfaces permission guidance.
 	permApp := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	permApp.isOnlineFn = func() bool { return false }
 	permApp.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
 		return &updateInfo{
 			Version:     "0.9.1",
@@ -615,6 +616,194 @@ func TestAutoCheckUpdatesPendingAndroidAPKOneTapInstall(t *testing.T) {
 	if !permApp.hasUpdateBadge() {
 		t.Fatal("expected badge dot when pending APK awaits install permission")
 	}
+
+	// Online and unthrottled: remote check continues past a pending APK.
+	for _, tc := range []struct {
+		name           string
+		canInstallNow  bool
+		remoteInfo     *updateInfo
+		remoteErr      error
+		wantReplaced   bool
+		wantVersion    string
+		wantPhase      updatePhase
+		wantRecordTime bool
+	}{
+		{
+			name:          "newer-release-replaces-ready-pending-apk",
+			canInstallNow: true,
+			remoteInfo: &updateInfo{
+				Version:    "0.9.2",
+				ReleaseURL: folioReleasesURL,
+			},
+			wantReplaced:   true,
+			wantVersion:    "0.9.2",
+			wantPhase:      updateAvailable,
+			wantRecordTime: true,
+		},
+		{
+			name:          "newer-release-replaces-permission-pending-apk",
+			canInstallNow: false,
+			remoteInfo: &updateInfo{
+				Version:    "0.9.2",
+				ReleaseURL: folioReleasesURL,
+			},
+			wantReplaced:   true,
+			wantVersion:    "0.9.2",
+			wantPhase:      updateAvailable,
+			wantRecordTime: true,
+		},
+		{
+			name:          "same-version-preserves-pending-apk",
+			canInstallNow: true,
+			remoteInfo: &updateInfo{
+				Version:    "0.9.1",
+				ReleaseURL: folioReleasesURL,
+			},
+			wantReplaced:   false,
+			wantVersion:    "0.9.1",
+			wantPhase:      updateAvailable,
+			wantRecordTime: true,
+		},
+		{
+			name:          "older-version-preserves-pending-apk",
+			canInstallNow: true,
+			remoteInfo: &updateInfo{
+				Version:    "0.9.0",
+				ReleaseURL: folioReleasesURL,
+			},
+			wantReplaced:   false,
+			wantVersion:    "0.9.1",
+			wantPhase:      updateAvailable,
+			wantRecordTime: true,
+		},
+		{
+			name:           "failed-remote-check-preserves-pending-apk",
+			canInstallNow:  true,
+			remoteErr:      errors.New("network unreachable"),
+			wantReplaced:   false,
+			wantVersion:    "0.9.1",
+			wantPhase:      updateAvailable,
+			wantRecordTime: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+			a.isOnlineFn = func() bool { return true }
+			calls := 0
+			a.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+				return &updateInfo{
+					Version:     "0.9.1",
+					PendingPath: "/cache/updates/folio-0.9.1-arm64.apk",
+					ReleaseURL:  folioReleasesURL,
+				}, tc.canInstallNow
+			}
+			a.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+				calls++
+				return tc.remoteInfo, tc.remoteErr
+			}
+
+			a.maybeAutoCheckUpdates()
+			if calls != 1 {
+				t.Fatalf("expected 1 remote check call, got %d", calls)
+			}
+			if tc.wantRecordTime && a.settings.LastUpdateCheckUnix == 0 {
+				t.Fatal("expected LastUpdateCheckUnix to be recorded")
+			}
+			if !tc.wantRecordTime && a.settings.LastUpdateCheckUnix != 0 {
+				t.Fatalf("expected LastUpdateCheckUnix=0 on network error, got %d", a.settings.LastUpdateCheckUnix)
+			}
+			st := a.updateSnapshot()
+			if st.phase != tc.wantPhase || st.info == nil || st.info.Version != tc.wantVersion {
+				t.Fatalf("got state %+v (info=%+v), want phase=%d version=%q", st, st.info, tc.wantPhase, tc.wantVersion)
+			}
+			if tc.wantReplaced && st.info.PendingPath != "" {
+				t.Fatalf("expected PendingPath cleared when replaced by newer remote release, got %q", st.info.PendingPath)
+			}
+			if !tc.wantReplaced && st.info.PendingPath != "/cache/updates/folio-0.9.1-arm64.apk" {
+				t.Fatalf("expected PendingPath preserved, got %q", st.info.PendingPath)
+			}
+		})
+	}
+
+	// If user taps Install while background remote check is in flight, remote check must not overwrite updateDownloading.
+	t.Run("in-flight-install-not-overwritten", func(t *testing.T) {
+		a := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+		a.isOnlineFn = func() bool { return true }
+		a.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+			return &updateInfo{
+				Version:     "0.9.1",
+				PendingPath: "/cache/updates/folio-0.9.1-arm64.apk",
+				ReleaseURL:  folioReleasesURL,
+			}, true
+		}
+		remoteStarted := make(chan struct{})
+		releaseRemote := make(chan struct{})
+		a.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+			close(remoteStarted)
+			<-releaseRemote
+			return &updateInfo{Version: "0.9.2", ReleaseURL: folioReleasesURL}, nil
+		}
+		installStarted := make(chan struct{})
+		releaseInstall := make(chan struct{})
+		a.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+			close(installStarted)
+			<-releaseInstall
+			return updateInstallResult{}, nil
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.maybeAutoCheckUpdates()
+		}()
+		<-remoteStarted
+		a.installUpdate()
+		<-installStarted
+		close(releaseRemote)
+		<-done
+
+		st := a.updateSnapshot()
+		if st.phase != updateDownloading || st.info == nil || st.info.Version != "0.9.1" {
+			t.Fatalf("in-flight download must not be overwritten by background check, got %+v (info=%+v)", st, st.info)
+		}
+		close(releaseInstall)
+	})
+
+	// If user starts a manual check while background remote check is in flight, background check must not overwrite updateChecking.
+	t.Run("in-flight-manual-check-not-overwritten", func(t *testing.T) {
+		a := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+		a.isOnlineFn = func() bool { return true }
+		a.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+			return &updateInfo{
+				Version:     "0.9.1",
+				PendingPath: "/cache/updates/folio-0.9.1-arm64.apk",
+				ReleaseURL:  folioReleasesURL,
+			}, true
+		}
+		remoteStarted := make(chan struct{})
+		releaseRemote := make(chan struct{})
+		a.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+			close(remoteStarted)
+			<-releaseRemote
+			return &updateInfo{Version: "0.9.2", ReleaseURL: folioReleasesURL}, nil
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.maybeAutoCheckUpdates()
+		}()
+		<-remoteStarted
+		a.setUpdateState(func(st *updateUIState) {
+			*st = updateUIState{phase: updateChecking}
+		})
+		close(releaseRemote)
+		<-done
+
+		if st := a.updateSnapshot(); st.phase != updateChecking {
+			t.Fatalf("in-flight manual check must not be overwritten by background check, got %+v", st)
+		}
+	})
 }
 
 func TestUpdateDownloadFailureRetryCancelDeferredAndTouchTargets(t *testing.T) {
