@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"howett.net/plist"
@@ -551,6 +552,472 @@ func TestSaveDocumentAndSaveDocumentFromPathSyncFileAndDir(t *testing.T) {
 		}
 		if _, err := os.Stat(src); err != nil {
 			t.Fatalf("source file should remain in place when sync fails before rename: %v", err)
+		}
+	})
+}
+
+func TestSaveDrawingChangeSyncsDrawingsOnlyWhenRecreatingJournal(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	const bookID = "book-journal-recreate"
+	path := store.canvasPath(bookID)
+	rootDir := filepath.Clean(dir)
+	drawingsDir := filepath.Clean(filepath.Dir(path))
+	jDir := filepath.Clean(journalDir(path))
+
+	var syncedDirs []string
+	hookSyncFns(t, nil, func(d string) error {
+		syncedDirs = append(syncedDirs, filepath.Clean(d))
+		return syncDir(d)
+	})
+
+	stroke := func(x float32) Stroke {
+		return Stroke{Color: "#1e2530", Points: []InkPoint{{X: x, Y: x + 1, Pressure: 0.5}}}
+	}
+
+	// First stroke creates drawings/ and drawings/<hash>.journal.
+	d1 := Drawing{Ink: []Stroke{stroke(1)}}
+	if err := store.SaveDrawingChange(bookID, Drawing{}, d1); err != nil {
+		t.Fatalf("first SaveDrawingChange failed: %v", err)
+	}
+	wantFirst := []string{rootDir, drawingsDir, jDir}
+	if !slices.Equal(syncedDirs, wantFirst) {
+		t.Fatalf("first SaveDrawingChange synced dirs = %v, want %v", syncedDirs, wantFirst)
+	}
+
+	// Second stroke in the same journal must NOT re-sync drawings/ or root.
+	syncedDirs = nil
+	d2 := Drawing{Ink: []Stroke{stroke(1), stroke(2)}}
+	if err := store.SaveDrawingChange(bookID, d1, d2); err != nil {
+		t.Fatalf("second SaveDrawingChange failed: %v", err)
+	}
+	wantSecond := []string{jDir}
+	if !slices.Equal(syncedDirs, wantSecond) {
+		t.Fatalf("second SaveDrawingChange synced dirs = %v, want %v", syncedDirs, wantSecond)
+	}
+
+	// Compact via checkpoint (deletes journalDir).
+	if err := store.writeDrawingCheckpoint(path, d2, 2); err != nil {
+		t.Fatalf("writeDrawingCheckpoint failed: %v", err)
+	}
+	if _, err := os.Stat(jDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected journal dir removed after checkpoint, got err=%v", err)
+	}
+
+	// Next stroke recreates journalDir: must sync drawings/ once, not root.
+	syncedDirs = nil
+	d3 := Drawing{Ink: []Stroke{stroke(1), stroke(2), stroke(3)}}
+	if err := store.SaveDrawingChange(bookID, d2, d3); err != nil {
+		t.Fatalf("post-compaction SaveDrawingChange failed: %v", err)
+	}
+	wantRecreate := []string{drawingsDir, jDir}
+	if !slices.Equal(syncedDirs, wantRecreate) {
+		t.Fatalf("post-compaction SaveDrawingChange synced dirs = %v, want %v", syncedDirs, wantRecreate)
+	}
+
+	// Subsequent stroke in the recreated journal skips drawings/ sync again.
+	syncedDirs = nil
+	d4 := Drawing{Ink: []Stroke{stroke(1), stroke(2), stroke(3), stroke(4)}}
+	if err := store.SaveDrawingChange(bookID, d3, d4); err != nil {
+		t.Fatalf("subsequent post-compaction SaveDrawingChange failed: %v", err)
+	}
+	if !slices.Equal(syncedDirs, []string{jDir}) {
+		t.Fatalf("subsequent SaveDrawingChange synced dirs = %v, want [%s]", syncedDirs, jDir)
+	}
+}
+
+func TestWriteDrawingCheckpointSyncsRootWhenCreatingDrawings(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	path := store.canvasPath("book-fresh-checkpoint")
+	rootDir := filepath.Clean(dir)
+	drawingsDir := filepath.Clean(filepath.Dir(path))
+
+	var syncedDirs []string
+	hookSyncFns(t, nil, func(d string) error {
+		syncedDirs = append(syncedDirs, filepath.Clean(d))
+		return syncDir(d)
+	})
+
+	if err := store.writeDrawingCheckpoint(path, Drawing{}, 1); err != nil {
+		t.Fatalf("first writeDrawingCheckpoint failed: %v", err)
+	}
+	wantFirst := []string{rootDir, drawingsDir}
+	if !slices.Equal(syncedDirs, wantFirst) {
+		t.Fatalf("first writeDrawingCheckpoint synced dirs = %v, want %v", syncedDirs, wantFirst)
+	}
+
+	// Second checkpoint with existing drawings/ should not re-sync s.dir.
+	syncedDirs = nil
+	if err := store.writeDrawingCheckpoint(path, Drawing{}, 2); err != nil {
+		t.Fatalf("second writeDrawingCheckpoint failed: %v", err)
+	}
+	if !slices.Equal(syncedDirs, []string{drawingsDir}) {
+		t.Fatalf("second writeDrawingCheckpoint synced dirs = %v, want [%s]", syncedDirs, drawingsDir)
+	}
+}
+
+func TestQuarantineDrawingFilesSyncsBeforeCheckpointRemovesJournal(t *testing.T) {
+	t.Run("corrupt-journal-tail-sync-order", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(dir)
+		const bookID = "book-quarantine-tail"
+		path := store.canvasPath(bookID)
+		drawingsDir := filepath.Clean(filepath.Dir(path))
+		quarantineRoot := filepath.Clean(filepath.Join(drawingsDir, ".quarantine"))
+		jDir := filepath.Clean(journalDir(path))
+
+		d1 := Drawing{Ink: []Stroke{{Color: "#1e2530", Points: []InkPoint{{X: 1, Y: 2, Pressure: 0.5}}}}}
+		if err := store.SaveDrawingChange(bookID, Drawing{}, d1); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(jDir, "00000000000000000002.json"), []byte("{corrupt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		type dirSyncEvent struct {
+			dir           string
+			journalExists bool
+		}
+		var events []dirSyncEvent
+		hookSyncFns(t, nil, func(d string) error {
+			_, statErr := os.Stat(jDir)
+			events = append(events, dirSyncEvent{
+				dir:           filepath.Clean(d),
+				journalExists: statErr == nil,
+			})
+			return syncDir(d)
+		})
+
+		got, rec, err := store.ReadDrawingWithRecovery(bookID)
+		if err != nil {
+			t.Fatalf("ReadDrawingWithRecovery failed: %v", err)
+		}
+		if !rec.Recovered || len(got.Ink) != 1 {
+			t.Fatalf("unexpected recovery result: rec=%+v ink=%d", rec, len(got.Ink))
+		}
+		if _, err := os.Stat(jDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected journalDir removed after recovery checkpoint, got err=%v", err)
+		}
+
+		var sawDrawings, sawDestDir, sawQuarantineRoot, sawJournalSrc bool
+		for _, ev := range events {
+			if !ev.journalExists {
+				t.Fatalf("sync on %q occurred after journalDir was already deleted (events=%+v)", ev.dir, events)
+			}
+			switch {
+			case ev.dir == drawingsDir:
+				sawDrawings = true
+			case ev.dir == quarantineRoot:
+				sawQuarantineRoot = true
+			case ev.dir == jDir:
+				sawJournalSrc = true
+			case filepath.Dir(ev.dir) == quarantineRoot:
+				sawDestDir = true
+			}
+		}
+		if !sawDrawings || !sawDestDir || !sawQuarantineRoot || !sawJournalSrc {
+			t.Fatalf("missing expected quarantine dir syncs (drawings=%v dest=%v root=%v journalSrc=%v), events=%+v",
+				sawDrawings, sawDestDir, sawQuarantineRoot, sawJournalSrc, events)
+		}
+	})
+
+	t.Run("corrupt-checkpoint-syncs-drawings-source-dir", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(dir)
+		const bookID = "book-quarantine-base"
+		path := store.canvasPath(bookID)
+		drawingsDir := filepath.Clean(filepath.Dir(path))
+		quarantineRoot := filepath.Clean(filepath.Join(drawingsDir, ".quarantine"))
+		jDir := filepath.Clean(journalDir(path))
+
+		d1 := Drawing{Ink: []Stroke{{Color: "#1e2530", Points: []InkPoint{{X: 1, Y: 2, Pressure: 0.5}}}}}
+		if err := store.SaveDrawingChange(bookID, Drawing{}, d1); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("{corrupt-checkpoint"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		var syncedDirs []string
+		hookSyncFns(t, nil, func(d string) error {
+			if _, err := os.Stat(jDir); err != nil {
+				t.Errorf("journalDir missing during sync of %q: %v", d, err)
+			}
+			syncedDirs = append(syncedDirs, filepath.Clean(d))
+			return syncDir(d)
+		})
+
+		_, rec, err := store.ReadDrawingWithRecovery(bookID)
+		if err != nil {
+			t.Fatalf("ReadDrawingWithRecovery failed: %v", err)
+		}
+		if !rec.Recovered {
+			t.Fatalf("expected Recovered=true, got %+v", rec)
+		}
+		if !slices.Contains(syncedDirs, quarantineRoot) || !slices.Contains(syncedDirs, drawingsDir) || !slices.Contains(syncedDirs, jDir) {
+			t.Fatalf("expected quarantine root, drawings/, and journalDir syncs, got %v", syncedDirs)
+		}
+	})
+
+	t.Run("quarantine-sync-error-preserves-journal", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(dir)
+		const bookID = "book-quarantine-err"
+		path := store.canvasPath(bookID)
+		quarantineRoot := filepath.Clean(filepath.Join(filepath.Dir(path), ".quarantine"))
+		jDir := filepath.Clean(journalDir(path))
+
+		d1 := Drawing{Ink: []Stroke{{Color: "#1e2530", Points: []InkPoint{{X: 1, Y: 2, Pressure: 0.5}}}}}
+		if err := store.SaveDrawingChange(bookID, Drawing{}, d1); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(jDir, "00000000000000000002.json"), []byte("{corrupt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		boom := errors.New("simulated quarantine sync EIO")
+		hookSyncFns(t, nil, func(d string) error {
+			if filepath.Clean(d) == quarantineRoot {
+				return boom
+			}
+			return syncDir(d)
+		})
+
+		if _, _, err := store.ReadDrawingWithRecovery(bookID); !errors.Is(err, boom) {
+			t.Fatalf("ReadDrawingWithRecovery error = %v, want %v", err, boom)
+		}
+		if _, err := os.Stat(jDir); err != nil {
+			t.Fatalf("journalDir must remain intact when quarantine sync fails: %v", err)
+		}
+	})
+}
+
+func TestRestoreBackupZIPSyncBarriers(t *testing.T) {
+	exportBackup := func(t *testing.T) (string, Book, string, string) {
+		t.Helper()
+		srcDir := t.TempDir()
+		src, book, mediaFile, docID := seedStoreForBackupTest(t, srcDir)
+		backupZip := filepath.Join(t.TempDir(), "backup.zip")
+		f, err := os.Create(backupZip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := src.ExportBackupZIP(f); err != nil {
+			_ = f.Close()
+			t.Fatalf("ExportBackupZIP failed: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return backupZip, book, mediaFile, docID
+	}
+
+	seedExistingDest := func(t *testing.T, dstDir string) *Store {
+		t.Helper()
+		dst := NewStore(dstDir)
+		dst.mu.Lock()
+		err := dst.writeAllShards(Library{Books: []Book{{ID: "existing-book", Title: "Prior Library"}}}, nil)
+		dst.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dst.SaveSettings(Settings{Appearance: "light", LastBookID: "existing-book"}); err != nil {
+			t.Fatal(err)
+		}
+		return dst
+	}
+
+	findOldBackupDirs := func(dir string) []string {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil
+		}
+		var out []string
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), ".mgnote-old-") {
+				out = append(out, filepath.Join(dir, entry.Name()))
+			}
+		}
+		return out
+	}
+
+	t.Run("syncs-files-staged-subdirs-and-root-before-deleting-old-backup", func(t *testing.T) {
+		backupZip, book, mediaFile, docID := exportBackup(t)
+		dstDir := t.TempDir()
+		dst := seedExistingDest(t, dstDir)
+		cleanDst := filepath.Clean(dstDir)
+
+		var syncedFiles []string
+		var syncedDirs []string
+		oldDirExistedDuringRootSync := false
+		hookSyncFns(
+			t,
+			func(f *os.File) error {
+				syncedFiles = append(syncedFiles, filepath.Clean(f.Name()))
+				return f.Sync()
+			},
+			func(d string) error {
+				clean := filepath.Clean(d)
+				syncedDirs = append(syncedDirs, clean)
+				if clean == cleanDst && len(findOldBackupDirs(dstDir)) > 0 {
+					oldDirExistedDuringRootSync = true
+				}
+				return syncDir(d)
+			},
+		)
+
+		lib, settings, err := dst.RestoreBackupZIP(backupZip)
+		if err != nil {
+			t.Fatalf("RestoreBackupZIP failed: %v", err)
+		}
+		if len(lib.Books) != 1 || lib.Books[0].ID != book.ID || settings.Appearance != "dark" {
+			t.Fatalf("unexpected restored state: lib=%+v settings=%+v", lib, settings)
+		}
+
+		// Every extracted file should have been synced via syncFileFn.
+		wantFileSuffixes := []string{
+			"index.json",
+			"settings.json",
+			filepath.Join("books", bookFileName(book.ID)),
+			filepath.Join("drawings", drawingFileName(book.ID)),
+			filepath.Join("media", mediaFile),
+			filepath.Join("documents", docID+".pdf"),
+		}
+		for _, suffix := range wantFileSuffixes {
+			if !slices.ContainsFunc(syncedFiles, func(p string) bool { return strings.HasSuffix(p, string(filepath.Separator)+suffix) }) {
+				t.Fatalf("expected extracted file %q to be synced via syncFileFn, got %v", suffix, syncedFiles)
+			}
+		}
+
+		// Every staged subdir must be synced before s.dir.
+		rootIdx := slices.Index(syncedDirs, cleanDst)
+		if rootIdx < 0 {
+			t.Fatalf("expected s.dir %q to be synced, got %v", cleanDst, syncedDirs)
+		}
+		for _, sub := range backupDirs {
+			subIdx := slices.IndexFunc(syncedDirs, func(d string) bool {
+				return filepath.Base(d) == sub && strings.HasPrefix(filepath.Base(filepath.Dir(d)), ".mgnote-restore-")
+			})
+			if subIdx < 0 || subIdx >= rootIdx {
+				t.Fatalf("expected staged subdir %q synced before s.dir (subIdx=%d rootIdx=%d dirs=%v)", sub, subIdx, rootIdx, syncedDirs)
+			}
+		}
+		if !oldDirExistedDuringRootSync {
+			t.Fatal("expected backupOldDir (.mgnote-old-*) to still exist when s.dir was synced")
+		}
+		if left := findOldBackupDirs(dstDir); len(left) != 0 {
+			t.Fatalf("expected backupOldDir removed after successful restore, found %v", left)
+		}
+	})
+
+	t.Run("file-sync-error-aborts-before-swap", func(t *testing.T) {
+		backupZip, _, _, _ := exportBackup(t)
+		dstDir := t.TempDir()
+		dst := seedExistingDest(t, dstDir)
+
+		boom := errors.New("simulated extract file sync EIO")
+		hookSyncFns(t, func(f *os.File) error {
+			if filepath.Base(f.Name()) == "index.json" {
+				return boom
+			}
+			return f.Sync()
+		}, nil)
+
+		if _, _, err := dst.RestoreBackupZIP(backupZip); !errors.Is(err, boom) {
+			t.Fatalf("RestoreBackupZIP error = %v, want %v", err, boom)
+		}
+		lib, err := dst.Read()
+		if err != nil || len(lib.Books) != 1 || lib.Books[0].ID != "existing-book" {
+			t.Fatalf("previous library should remain intact after extract file sync error: lib=%+v err=%v", lib, err)
+		}
+	})
+
+	t.Run("staged-subdir-sync-error-preserves-previous-library", func(t *testing.T) {
+		backupZip, _, _, _ := exportBackup(t)
+		dstDir := t.TempDir()
+		dst := seedExistingDest(t, dstDir)
+
+		boom := errors.New("simulated staged books dir sync EIO")
+		hookSyncFns(t, nil, func(d string) error {
+			if filepath.Base(d) == "books" && strings.HasPrefix(filepath.Base(filepath.Dir(d)), ".mgnote-restore-") {
+				return boom
+			}
+			return syncDir(d)
+		})
+
+		if _, _, err := dst.RestoreBackupZIP(backupZip); !errors.Is(err, boom) {
+			t.Fatalf("RestoreBackupZIP error = %v, want %v", err, boom)
+		}
+		lib, err := dst.Read()
+		if err != nil || len(lib.Books) != 1 || lib.Books[0].ID != "existing-book" {
+			t.Fatalf("previous library should remain intact after staged subdir sync error: lib=%+v err=%v", lib, err)
+		}
+		if left := findOldBackupDirs(dstDir); len(left) != 0 {
+			t.Fatalf("expected empty backupOldDir cleaned up on rollback, found %v", left)
+		}
+	})
+
+	t.Run("root-dir-sync-error-rolls-back-to-previous-library", func(t *testing.T) {
+		backupZip, _, _, _ := exportBackup(t)
+		dstDir := t.TempDir()
+		dst := seedExistingDest(t, dstDir)
+		cleanDst := filepath.Clean(dstDir)
+
+		boom := errors.New("simulated s.dir sync EIO")
+		hookSyncFns(t, nil, func(d string) error {
+			if filepath.Clean(d) == cleanDst {
+				return boom
+			}
+			return syncDir(d)
+		})
+
+		if _, _, err := dst.RestoreBackupZIP(backupZip); !errors.Is(err, boom) {
+			t.Fatalf("RestoreBackupZIP error = %v, want %v", err, boom)
+		}
+		lib, err := dst.Read()
+		if err != nil || len(lib.Books) != 1 || lib.Books[0].ID != "existing-book" {
+			t.Fatalf("expected rollback to restore previous library, got lib=%+v err=%v", lib, err)
+		}
+		settings, err := dst.ReadSettings()
+		if err != nil || settings.Appearance != "light" || settings.LastBookID != "existing-book" {
+			t.Fatalf("expected rollback to restore previous settings, got %+v err=%v", settings, err)
+		}
+	})
+
+	t.Run("root-dir-sync-error-with-rollback-failure-keeps-backupOldDir", func(t *testing.T) {
+		backupZip, _, _, _ := exportBackup(t)
+		dstDir := t.TempDir()
+		dst := seedExistingDest(t, dstDir)
+		cleanDst := filepath.Clean(dstDir)
+
+		boomSync := errors.New("simulated s.dir sync EIO")
+		boomRollback := errors.New("simulated rollback rename EIO")
+		failRenames := false
+
+		origRename := backupRenameFn
+		backupRenameFn = func(oldpath, newpath string) error {
+			if failRenames {
+				return boomRollback
+			}
+			return origRename(oldpath, newpath)
+		}
+		t.Cleanup(func() { backupRenameFn = origRename })
+
+		hookSyncFns(t, nil, func(d string) error {
+			if filepath.Clean(d) == cleanDst {
+				failRenames = true
+				return boomSync
+			}
+			return syncDir(d)
+		})
+
+		_, _, err := dst.RestoreBackupZIP(backupZip)
+		if !errors.Is(err, boomSync) || !errors.Is(err, boomRollback) {
+			t.Fatalf("RestoreBackupZIP error = %v, want both sync and rollback errors", err)
+		}
+		if left := findOldBackupDirs(dstDir); len(left) != 1 {
+			t.Fatalf("expected backupOldDir preserved on disk when rollback fails, found %v", left)
 		}
 	})
 }

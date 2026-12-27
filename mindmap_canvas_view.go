@@ -19,11 +19,16 @@ type canvasPointer struct {
 	left, top       float32
 }
 
-func (a *workspace) graph(p palette, width, height float32) {
+func (a *workspace) graph(p palette, widthFn, heightFn func() float32) {
+	a.graphMounts++
 	a.ensureReactive()
 	c := ui.Current()
-	width, height = max(1, width), max(1, height)
-	a.canvasWidth, a.canvasHeight = width, height
+	curWidth := func() float32 { return max(1, widthFn()) }
+	curHeight := func() float32 { return max(1, heightFn()) }
+	ui.Untrack(func() struct{} {
+		a.canvasWidth, a.canvasHeight = curWidth(), curHeight()
+		return struct{}{}
+	})
 
 	type canvasFrameState struct {
 		nodes          []mapNode
@@ -52,7 +57,9 @@ func (a *workspace) graph(p palette, width, height float32) {
 
 	var lastRecomputeValid bool
 	var lastRecomputeUI, lastRecomputeCanvas, lastRecomputeInk uint64
+	var lastRecomputeW, lastRecomputeH float32
 	recompute := func() {
+		width, height := curWidth(), curHeight()
 		var uRev, cRev, iRev uint64
 		if a.rev != nil {
 			uRev = a.rev.Peek()
@@ -63,11 +70,13 @@ func (a *workspace) graph(p palette, width, height float32) {
 		if a.inkRev != nil {
 			iRev = a.inkRev.Peek()
 		}
-		if lastRecomputeValid && lastRecomputeUI == uRev && lastRecomputeCanvas == cRev && lastRecomputeInk == iRev {
+		if lastRecomputeValid && lastRecomputeUI == uRev && lastRecomputeCanvas == cRev && lastRecomputeInk == iRev && lastRecomputeW == width && lastRecomputeH == height {
 			return
 		}
 		lastRecomputeValid = true
 		lastRecomputeUI, lastRecomputeCanvas, lastRecomputeInk = uRev, cRev, iRev
+		lastRecomputeW, lastRecomputeH = width, height
+		a.canvasWidth, a.canvasHeight = width, height
 
 		layoutMode := a.settings.LayoutMode()
 		nodes, sections, picked := a.mapLayout()
@@ -221,7 +230,10 @@ func (a *workspace) graph(p palette, width, height float32) {
 			selectedBox:    selectedBox,
 		}
 	}
-	recompute()
+	ui.Untrack(func() struct{} {
+		recompute()
+		return struct{}{}
+	})
 
 	ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Overflow(style.Clip), style.Background(p.canvas)).Children(func() {
 		var vpEl ui.Element
@@ -409,6 +421,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 				}
 
 				sc := max(st.scale, .05)
+				width, height := curWidth(), curHeight()
 				vis := ui.Rect{X: -st.x / sc, Y: -st.y / sc, W: width / sc, H: height / sc}
 				if mountedGen == st.layoutGen && mountedSecOn == secOn && mountedWorld.W > 0 &&
 					rectContains(mountedWorld, vis) && mountedWorld.W <= vis.W*3.5 && mountedWorld.H <= vis.H*3.5 {
@@ -607,13 +620,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 			showLasso  bool
 			showRehide bool
 			selectedID string
-			selectedX  float32
-			selectedY  float32
-			selectedW  float32
-			selectedH  float32
-			camX       float32
-			camY       float32
-			camScale   float32
+			compactBar bool
 			busy       bool
 		}
 		actionKey := ui.NewMemo(func() actionBarKey {
@@ -630,23 +637,29 @@ func (a *workspace) graph(p palette, width, height float32) {
 			if showBar {
 				k.showRehide = a.reciteMode && a.revealedNotes[st.selectedNode.id]
 				k.selectedID = st.selectedNode.id
-				k.selectedX = st.selectedBox.X
-				k.selectedY = st.selectedBox.Y
-				k.selectedW = st.selectedBox.W
-				k.selectedH = st.selectedBox.H
-			}
-			if showLasso {
-				k.camX, k.camY, k.camScale = st.x, st.y, st.scale
+				k.compactBar = curWidth() < 380
 			}
 			return k
 		})
 		ui.Dynamic(func() {
 			ak := actionKey.Get()
 			if ak.showBar {
-				a.cardActionBar(p, st.selectedNode, st.selectedBox, width, height)
+				a.cardActionBar(p, st.selectedNode, ak.compactBar, func() (ui.Rect, float32, float32) {
+					a.trackCanvas()
+					a.trackUI()
+					a.trackInk()
+					recompute()
+					return st.selectedBox, curWidth(), curHeight()
+				})
 			}
 			if ak.showLasso {
-				a.lassoMenu(p, st.x, st.y, st.scale, width, height)
+				a.lassoMenu(p, func() (float32, float32, float32, float32, float32) {
+					a.trackCanvas()
+					a.trackUI()
+					a.trackInk()
+					recompute()
+					return st.x, st.y, st.scale, curWidth(), curHeight()
+				})
 			}
 		})
 
@@ -668,7 +681,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 		ui.Dynamic(func() {
 			dk := dockKey.Get()
 			if dk.dockOpen || dk.isSplit {
-				a.inkDock(p, a.mode, width)
+				a.inkDock(p, a.mode, curWidth)
 			} else {
 				ui.Column().Style(
 					style.Position(style.Absolute), style.Bottom(16), style.Left(16), style.ZIndex(5),
@@ -742,7 +755,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 				})
 			})
 		})
-		a.minimap(p, width, height, func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32) {
+		a.minimap(p, curWidth, curHeight, func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32) {
 			return st.nodes, st.sections, st.world, st.layoutGen, st.x, st.y, st.scale
 		})
 	})
@@ -1472,12 +1485,16 @@ func fillRGBARect(dst *image.RGBA, x0, y0, x1, y1 int, col style.Color) {
 	}
 }
 
-func (a *workspace) minimap(p palette, width, height float32, getState func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32)) {
-	miniW, miniH, inset := float32(126), float32(82), float32(9)
-	if width < 700 {
-		miniW, miniH, inset = 104, 66, 7
+func (a *workspace) minimap(p palette, widthFn, heightFn func() float32, getState func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32)) {
+	miniDims := func(w float32) (miniW, miniH, inset float32) {
+		if w < 700 {
+			return 104, 66, 7
+		}
+		return 126, 82, 9
 	}
-	computeGeom := func() (nodes []mapNode, sections []boardSection, worldExtent, extent, cam ui.Rect, layoutGen uint64, camX, camY, camScale, k, x0, y0 float32) {
+	computeGeom := func() (nodes []mapNode, sections []boardSection, worldExtent, extent, cam ui.Rect, layoutGen uint64, camX, camY, camScale, k, x0, y0, miniW, miniH, inset float32) {
+		width, height := max(1, widthFn()), max(1, heightFn())
+		miniW, miniH, inset = miniDims(width)
 		var world ui.Rect
 		nodes, sections, world, layoutGen, camX, camY, camScale = getState()
 		if camScale <= 0 {
@@ -1495,7 +1512,8 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 		return
 	}
 	center := func(x, y float32) {
-		_, _, _, extent, _, _, _, _, _, k, x0, y0 := computeGeom()
+		width, height := max(1, widthFn()), max(1, heightFn())
+		_, _, _, extent, _, _, _, _, _, k, x0, y0, _, _, _ := computeGeom()
 		if k <= 0 {
 			return
 		}
@@ -1522,6 +1540,7 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 		a.trackCanvas()
 		a.trackInk()
 		a.trackUI()
+		width, height := max(1, widthFn()), max(1, heightFn())
 		if (width < 520 && a.drawing.dockOpen) || (width < 380 && a.mode == splitMode) {
 			return false
 		}
@@ -1542,7 +1561,16 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 				}
 				return style.Px(16)
 			}),
-			style.ZIndex(5), style.Width(miniW), style.Height(miniH), style.Radius(10),
+			style.ZIndex(5),
+			style.Width(func() style.Length {
+				mw, _, _ := miniDims(max(1, widthFn()))
+				return style.Px(mw)
+			}),
+			style.Height(func() style.Length {
+				_, mh, _ := miniDims(max(1, widthFn()))
+				return style.Px(mh)
+			}),
+			style.Radius(10),
 			style.Background(p.elevated), style.BorderWidth(1), style.BorderColor(p.border),
 			style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 12, Spread: -2, Color: p.shadow}),
 			ui.Animate(&ui.Transition{Animation: animLayout, Position: true, Colors: true, Shadow: true}),
@@ -1573,13 +1601,15 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 			a.trackCanvas()
 			a.trackUI()
 			a.trackInk()
+			_ = widthFn()
+			_ = heightFn()
 			if miniEl.Valid() {
 				miniEl.Repaint()
 			}
 		})
 
 		button.Draw(func(paint *ui.Painter, rect ui.Rect) {
-			nodes, sections, worldExtent, extent, cam, layoutGen, _, _, _, k, x0, y0 := computeGeom()
+			nodes, sections, worldExtent, extent, cam, layoutGen, _, _, _, k, x0, y0, miniW, miniH, inset := computeGeom()
 			ink := &a.drawing.canvas.bounds
 			dpi := max(float32(1), paint.Scale())
 			key := miniCacheKey{

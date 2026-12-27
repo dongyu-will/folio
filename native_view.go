@@ -276,11 +276,11 @@ func (a *workspace) view() {
 				ui.Shortcut(0, ui.KeyBack, dismiss)
 				ui.Shortcut(0, ui.KeyEscape, dismiss)
 			}
-			if !k.preview && !k.prefs && !k.editing && !k.paletteOpen {
+			if !k.preview && !k.figraPreview && !k.prefs && !k.editing && !k.paletteOpen {
 				bindShortcut(a.shortcutFor(scCommandPalette), a.openCommandPalette)
 				bindShortcut(a.shortcutFor(scOpenSettings), a.openPreferences)
 			}
-			if k.hasBook && !k.preview && !k.prefs && !k.editing && !k.paletteOpen {
+			if k.hasBook && !k.preview && !k.figraPreview && !k.prefs && !k.editing && !k.paletteOpen {
 				bindShortcut(a.shortcutFor(scToggleSidebar), a.toggleSidebar)
 				bindShortcut(a.shortcutFor(scSearchNotes), func() {
 					if k.mode == pdfMode && a.pdf.document != "" && k.page == browse {
@@ -290,10 +290,10 @@ func (a *workspace) view() {
 					a.focusSidebarSearch(k.wide)
 				})
 			}
-			if k.hasBook && !k.preview && !k.prefs && !k.editing && !k.paletteOpen && k.page == browse {
+			if k.hasBook && !k.preview && !k.figraPreview && !k.prefs && !k.editing && !k.paletteOpen && k.page == browse {
 				bindShortcut(a.shortcutFor(scToggleRecite), a.toggleReciteMode)
 			}
-			if k.hasBook && !k.preview && !k.prefs && !k.editing && !k.paletteOpen && k.page == browse {
+			if k.hasBook && !k.preview && !k.figraPreview && !k.prefs && !k.editing && !k.paletteOpen && k.page == browse {
 				if k.mode != canvasMode || k.layout != notebook.LayoutOutline {
 					bindShortcut(a.shortcutFor(scUndoInk), func() { a.stepDrawing(true); a.notify() })
 					bindShortcut(a.shortcutFor(scRedoInk), func() { a.stepDrawing(false); a.notify() })
