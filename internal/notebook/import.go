@@ -229,6 +229,7 @@ type Note struct {
 	TitleEdited     bool            `json:"titleEdited,omitempty"`
 	BodyEdited      bool            `json:"bodyEdited,omitempty"`
 	MetaEdited      bool            `json:"metaEdited,omitempty"`
+	LinksEdited     bool            `json:"linksEdited,omitempty"`
 	ParentID        string          `json:"parentId,omitempty"`
 	ParentUpdatedAt int64           `json:"parentUpdatedAt,omitempty"`
 	PendingMedia    bool            `json:"-"` // Used only by the temporary import preview.

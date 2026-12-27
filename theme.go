@@ -187,6 +187,7 @@ var (
 	icTag         = svgIcon(`<path d="M3.5 5.5v6L13 21a1.5 1.5 0 0 0 2.1 0l5.9-5.9a1.5 1.5 0 0 0 0-2.1l-9.5-9.5h-6a2 2 0 0 0-2 2Z"/><circle cx="8.5" cy="8.5" r="1.45" fill="currentColor" stroke="none"/>`)
 	icPalette     = svgIcon(`<path d="M12 3a9 9 0 1 0 0 18c2 0 2.7-1.5 1.7-3-1.3-2 .1-3.6 2.1-3.6h1.9c2.1 0 3.3-1.5 3.3-3.6C21 6.5 16.8 3 12 3Z"/><g fill="currentColor" stroke="none"><circle cx="7.3" cy="12" r="1.4"/><circle cx="10" cy="7.8" r="1.4"/><circle cx="15.4" cy="8.5" r="1.4"/></g>`)
 	icLink        = svgIcon(`<path d="m9 15 6-6M8 10l-3 3a4.25 4.25 0 0 0 6 6l3-3m-4-8 3-3a4.25 4.25 0 0 1 6 6l-3 3"/>`)
+	icBacklink    = svgIcon(`<path d="M9 14 4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>`)
 	icSun         = svgIcon(`<circle cx="12" cy="12" r="4" fill="currentColor" fill-opacity=".14"/><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m11.4-1.4L17 7M5.6 18.4 7 17m11.4 1.4L17 17"/>`)
 	icMoon        = svgIcon(`<path d="M20 14A8.2 8.2 0 1 1 10 4A7.2 7.2 0 0 0 20 14Z" fill="currentColor" fill-opacity=".14"/>`)
 	icDisplay     = svgIcon(`<rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8m-4-4v4"/>`)
@@ -276,6 +277,17 @@ func badgePill[V ui.StringValue](p palette, text V) {
 		if s, ok := any(text).(string); !ok || hasDigit(s) {
 			t.ContentTransition(ctNumeric)
 		}
+	})
+}
+
+func linkBadgePill(p palette, key string, count int) {
+	ui.Row().Key(key).Label(fmt.Sprintf("%d 条关联", count)).Style(
+		style.Height(20), style.Padding(0, 7), style.Radius(99), style.Gap(3.5),
+		style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+		style.Background(p.badgeBg), style.BorderWidth(1), style.BorderColor(p.rule),
+	).Children(func() {
+		ui.Icon(icLink).Style(style.Width(10.5), style.Height(10.5), style.TextColor(p.quiet), style.NoShrink(true))
+		ui.Text(fmt.Sprint(count)).Style(style.FontSize(11), style.FontWeight(550), style.FontFeatures("tnum"), style.TextColor(p.quiet), style.SingleLine(true)).ContentTransition(ctNumeric)
 	})
 }
 

@@ -15,7 +15,7 @@ type outlineItem struct {
 }
 
 func (a *workspace) outlineItems() []outlineItem {
-	if a.hasActiveFilter() {
+	if a.hasActiveLookup() {
 		matched := a.searchNotes()
 		var allowed map[string]bool
 		if a.scope != "" {
@@ -92,6 +92,7 @@ type outlineRowItem struct {
 	id        string
 	depth     int
 	expanded  bool
+	filtered  bool
 	editing   bool
 	recite    bool
 	kidCount  int
@@ -155,6 +156,7 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	raw := a.outlineItems()
 	expNil = a.expanded == nil
 	expRev = a.expandedRev
+	filtered := a.hasActiveLookup()
 	animate := len(raw) <= animateThreshold
 	out := make([]outlineRowItem, 0, len(raw))
 	for _, it := range raw {
@@ -182,6 +184,7 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 			id:        it.id,
 			depth:     it.depth,
 			expanded:  a.expanded != nil && a.expanded[it.id],
+			filtered:  filtered,
 			editing:   editing,
 			recite:    a.reciteMode,
 			kidCount:  len(a.visibleKids(it.id)),
@@ -254,25 +257,22 @@ func (a *workspace) outlineView(p palette, widthFn func() float32) {
 				a.trackUI()
 				ui.Box().Style(s.Width(func() s.Length { return s.Px(streamWMemo.Get()) }), s.Padding(28), s.Radius(12), s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.rule), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 					switch {
-					case a.hasActiveFilter() || strings.TrimSpace(a.query) != "":
+					case a.hasActiveLookup():
 						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
-							ui.Text("当前筛选条件下暂无笔记").Style(s.FontSize(13), s.TextColor(p.quiet))
+							ui.Text("当前搜索或筛选条件下暂无笔记").Style(s.FontSize(13), s.TextColor(p.quiet))
 							pillButton(p, "清空筛选", icClose, true, false, func() {
-								a.query = ""
-								if a.sigQuery != nil {
-									a.sigQuery.Set("")
-								}
-								a.clearFilters()
+								a.clearLookup()
 								a.notify()
+								a.notifyCanvas()
 							}).Style(s.Height(28))
 						})
 					case a.scope != "":
+						scopeID := a.scope
 						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
-							ui.Text(fmt.Sprintf("「%s」下暂无子笔记", noteTitle(a.tree.notes[a.scope]))).Style(s.FontSize(13), s.TextColor(p.secondary))
+							ui.Text(fmt.Sprintf("「%s」下暂无子笔记", noteTitle(a.tree.notes[scopeID]))).Style(s.FontSize(13), s.TextColor(p.secondary))
 							ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-								primaryButton(p, "新建子笔记", icNotePlus, a.busy, func() {
-									a.startAddChild()
-									a.notify()
+								primaryButton(p, "新建子笔记", icNotePlus, a.busy || a.editing(), func() {
+									a.startNewNote(scopeID)
 								})
 								pillButton(p, "返回全部", icArrowLeft, true, false, func() {
 									a.selectScope("")
@@ -287,9 +287,8 @@ func (a *workspace) outlineView(p palette, widthFn func() float32) {
 						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
 							ui.Text("还没有笔记").Style(s.FontSize(14), s.FontWeight(650), s.TextColor(p.ink))
 							ui.Text(hint).Style(s.FontSize(12.5), s.TextColor(p.secondary))
-							primaryButton(p, "新建笔记", icNotePlus, a.busy, func() {
-								a.startAddChild()
-								a.notify()
+							primaryButton(p, "新建笔记", icNotePlus, a.busy || a.editing(), func() {
+								a.startNewNote("")
 							})
 						})
 					}
@@ -355,7 +354,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 	imgs := noteCardImages(n)
 	ct := cardThemeFor(p, n)
 	kids := a.visibleKids(item.id)
-	filtered := a.hasActiveFilter()
+	filtered := a.hasActiveLookup()
 	hasKids := len(kids) > 0 && !filtered
 	selectedFn := func() bool { return isSelected.Is(item.id) }
 	indent := float32(min(item.depth, 4)) * 22
@@ -413,7 +412,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 			}),
 			trColorMicro,
 		).PopoverMenu(func(m *ui.Menu) {
-			canFold := len(a.visibleKids(item.id)) > 0
+			canFold := len(a.visibleKids(item.id)) > 0 && !a.hasActiveLookup()
 			curExpanded := a.expanded != nil && a.expanded[item.id]
 			a.buildNoteContextMenu(m, p, item.id, nil, canFold, curExpanded, noteMenuOutline)
 		}).Children(func() {
@@ -510,6 +509,15 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 						badgePill(p, pageLabel)
 					}
 				}
+				linkCountMemo := ui.NewMemo(func() int {
+					a.trackUI()
+					return a.tree.totalLinkCount(item.id)
+				})
+				ui.Dynamic(func() {
+					if lc := linkCountMemo.Get(); lc > 0 {
+						linkBadgePill(p, "olink-"+item.id, lc)
+					}
+				})
 				if hasKids {
 					badgePill(p, fmt.Sprintf("%d 项", len(kids)))
 				}

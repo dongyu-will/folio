@@ -215,6 +215,27 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 
 	var items []command.Item
 	if hasBook {
+		newNoteDetail := "在当前笔记本顶层新建一条笔记"
+		if a.scope != "" {
+			newNoteDetail = fmt.Sprintf("在当前分组「%s」下新建笔记", noteTitle(a.tree.notes[a.scope]))
+		}
+		items = append(items, command.Item{
+			ID:       "cmd:new-note",
+			Title:    "新建笔记",
+			Detail:   newNoteDetail,
+			Keywords: "new note create add 新建 创建 添加 笔记",
+			Shortcut: a.shortcutFor(scNewNote),
+			Disabled: !idle,
+		})
+		if a.selected != "" && a.selected != a.tree.root {
+			items = append(items, command.Item{
+				ID:       "cmd:new-child-note",
+				Title:    "新建子笔记",
+				Detail:   fmt.Sprintf("在「%s」下新建子笔记", noteTitle(a.tree.notes[a.selected])),
+				Keywords: "new child note subnote create add 新建 子笔记 子卡片 创建 添加",
+				Disabled: !idle,
+			})
+		}
 		items = append(items,
 			command.Item{
 				ID:       "cmd:search",
@@ -417,6 +438,13 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 		})
 	}
 	items = append(items, command.Item{
+		ID:       "cmd:rename-book",
+		Title:    "重命名当前笔记本",
+		Detail:   "修改当前笔记本名称",
+		Keywords: "rename book notebook title 重命名 笔记本 名称",
+		Disabled: editing || a.busy || !hasBook,
+	})
+	items = append(items, command.Item{
 		ID:       "cmd:import",
 		Title:    "导入笔记或 PDF…",
 		Detail:   "增量导入 .marginpkg、.marginnotes 或 PDF 文档",
@@ -603,6 +631,14 @@ func (a *workspace) runCommandPaletteItem(id string) {
 		return
 	}
 	switch id {
+	case "cmd:new-note":
+		if a.bookID != "" && !a.busy {
+			a.startAddNote()
+		}
+	case "cmd:new-child-note":
+		if a.bookID != "" && !a.busy && a.selected != "" && a.selected != a.tree.root {
+			a.startAddChild()
+		}
 	case "cmd:search":
 		a.focusSidebarSearch(a.lastViewWide)
 	case "cmd:mode-canvas":
@@ -695,6 +731,10 @@ func (a *workspace) runCommandPaletteItem(id string) {
 			next.Appearance = ""
 		}
 		a.saveSettings(next)
+	case "cmd:rename-book":
+		if !a.busy && a.bookID != "" {
+			a.openPreferencesAtBook()
+		}
 	case "cmd:import":
 		if !a.busy && a.store != nil {
 			a.chooseImport()

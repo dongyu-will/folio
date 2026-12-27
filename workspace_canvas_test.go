@@ -1724,7 +1724,7 @@ func TestBatch2MindmapReciteFilterAndClickUX(t *testing.T) {
 	tt.Frame()
 	app.applyTagFilter("重点")
 	tt.Frame()
-	if app.page != browse || !tt.HasText("清空筛选") || !tt.HasText("匹配 1 条") {
+	if app.page != browse || !tt.HasText("清空") || !tt.HasText("命中 1 / 4 条") {
 		t.Fatalf("expected tag filter to close reader and show active filter bar; page=%v texts=%v", app.page, tt.Texts())
 	}
 	// Filtered outline omits fold buttons and 全部收起.

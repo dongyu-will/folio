@@ -105,15 +105,32 @@ func (s *Store) ExportMarkdownZIPWithStats(bookID string, out io.Writer) (int, e
 }
 
 func (s *Store) ExportMarkdownZIPWithImageStats(bookID string, out io.Writer) (exportedImages, missingImages int, err error) {
+	s.layoutMu.RLock()
+	defer s.layoutMu.RUnlock()
+
+	var pinnedMedia []string
+	defer func() {
+		for _, name := range pinnedMedia {
+			s.releaseInFlightMedia(name)
+		}
+	}()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	book, found, err := s.readBookShard(bookID)
 	if err != nil {
+		s.mu.Unlock()
 		return 0, 0, err
 	}
 	if !found {
+		s.mu.Unlock()
 		return 0, 0, errors.New("找不到此笔记本")
 	}
+	for name := range referencedMedia([]Book{book}) {
+		s.addInFlightMedia(name)
+		pinnedMedia = append(pinnedMedia, name)
+	}
+	s.mu.Unlock()
+
 	archive := zip.NewWriter(out)
 	exported, missing, err := s.writeMarkdownZIP(archive, book)
 	return exported, missing, errors.Join(err, archive.Close())

@@ -215,6 +215,7 @@ func (a *workspace) richGraphNode(
 	trail []string,
 	box ui.Rect,
 	isSelected func() bool,
+	lookupStateMemo *ui.Memo[lookupFilterState],
 	editingMemo *ui.Memo[bool],
 	showFoldMemo *ui.Memo[bool],
 	showPageMemo *ui.Memo[bool],
@@ -229,6 +230,8 @@ func (a *workspace) richGraphNode(
 	ct := cardThemeFor(p, n)
 	count := len(a.visibleKids(node.id))
 	hasPage := n.Page != nil && *n.Page > 0
+	linkCount := a.tree.totalLinkCount(node.id)
+	hasLinks := linkCount > 0
 	canFold := node.hasKids && node.depth > 0
 	hasMaskContent := !node.isHeading && (bodyText != "" || noteHasImage(n))
 
@@ -243,16 +246,20 @@ func (a *workspace) richGraphNode(
 		borderW = 0.9
 	}
 
-	var idleAttr, selAttr style.Attr
+	var idleAttr, matchAttr, selAttr style.Attr
 	if node.isFrameHead {
 		bg := p.surface.Alpha(.88)
 		if p.dark {
 			bg = p.surface.Alpha(.65)
 		}
 		idleAttr = style.Of(style.Background(bg), style.BorderColor(border))
+		matchAttr = style.Of(style.Background(bg), style.BorderColor(p.accent.Alpha(.85)))
 		selAttr = idleAttr
 	} else {
 		idleShadow := style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 7, Spread: -1, Color: p.shadowSoft})
+		matchShadow := style.Shadow(
+			style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: -2, Color: p.accent.Alpha(.16)},
+		)
 		selShadow := style.Shadow(
 			style.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: 1, Color: p.accent},
 			style.BoxShadow{X: 0, Y: 6, Blur: 18, Spread: -4, Color: p.accent.Alpha(.28)},
@@ -267,6 +274,7 @@ func (a *workspace) richGraphNode(
 			}
 		}
 		idleAttr = style.Of(style.Background(idleBg), style.BorderColor(border), idleShadow, style.Hover(style.BorderColor(p.accent.Alpha(.45))))
+		matchAttr = style.Of(style.Background(idleBg), style.BorderColor(p.accent.Alpha(.85)), matchShadow)
 		selAttr = style.Of(style.Background(selBg), style.BorderColor(p.accent), selShadow)
 	}
 
@@ -278,23 +286,31 @@ func (a *workspace) richGraphNode(
 		a.trackInk()
 		return a.drawing.canvasToolActive() && len(a.drawing.gesture.stroke.Points) == 0
 	}
+	nodeID := node.id
+	opacityAttr := style.Dynamic(func() style.Attr {
+		ls := lookupStateMemo.Get()
+		if !ls.active || a.isLookupMatch(nodeID) {
+			return style.Opacity(1)
+		}
+		if isSelected() {
+			return style.Opacity(0.75)
+		}
+		return style.Opacity(0.35)
+	})
 	cardStyle := style.Of(
 		style.Radius(radius), style.Overflow(style.Clip),
 		style.BorderWidth(borderW),
-		style.Opacity(func() float32 {
-			a.trackUI()
-			if !a.hasActiveFilter() || node.id == "" || a.noteMatchesFilter(n) {
-				return 1
-			}
-			return 0.28
-		}),
 		style.Dynamic(func() style.Attr {
+			ls := lookupStateMemo.Get()
 			if isSelected() {
 				return selAttr
 			}
+			if ls.active && a.isLookupMatch(nodeID) {
+				return matchAttr
+			}
 			return idleAttr
 		}),
-		trColorMicro,
+		trCardFilter,
 	)
 
 	var host, card ui.Element
@@ -302,15 +318,15 @@ func (a *workspace) richGraphNode(
 	if unclippedTouchFold {
 		host = ui.Box().Key(key).Style(
 			style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
+			opacityAttr, trCardFilter,
 		).IgnoreInput(ignoreCardInput)
 	} else {
 		card = ui.Box().Key(key).Style(
 			style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y), style.Width(box.W), style.Height(box.H),
-			cardStyle,
+			cardStyle, opacityAttr,
 		).IgnoreInput(ignoreCardInput)
 		host = card
 	}
-	nodeID := node.id
 	nodeTrail := slices.Clone(trail)
 	nodeCanFold := canFold
 	nodeExpanded := node.expanded
@@ -388,6 +404,28 @@ func (a *workspace) richGraphNode(
 			})
 		}
 
+		renderLinkBadge := func() {
+			if !hasLinks {
+				return
+			}
+			ui.Show(showPageMemo, func() {
+				badgeHAttr := style.Height(float32(17))
+				badgePadAttr := style.Padding(0, float32(5.5), 0, float32(5.5))
+				if a.touchUI() {
+					badgeHAttr = style.Height(func() style.Length { return style.Px(22 * touchScaleInvMemo.Get()) })
+					badgePadAttr = style.Padding(func() style.Edges { return style.Pad(0, 7*touchScaleInvMemo.Get()) })
+				}
+				ui.Row().Key("link-badge").Label(fmt.Sprintf("%d 条关联", linkCount)).Style(
+					badgeHAttr, badgePadAttr, style.Radius(99), style.Gap(2.5),
+					style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					style.Background(p.badgeBg), style.BorderWidth(1), style.BorderColor(p.rule),
+				).Children(func() {
+					ui.Icon(icLink).Style(style.Width(9.5), style.Height(9.5), style.TextColor(p.quiet), style.NoShrink(true))
+					ui.Text(fmt.Sprint(linkCount)).Style(style.FontSize(9.5), style.FontWeight(600), style.FontFeatures("tnum"), style.TextColor(p.quiet), style.SingleLine(true))
+				})
+			})
+		}
+
 		btn.Children(func() {
 			if node.isHeading {
 				ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center)).Children(func() {
@@ -416,13 +454,14 @@ func (a *workspace) richGraphNode(
 							style.MaxLines(2), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
 						)
 						renderPageBadge()
+						renderLinkBadge()
 					})
 				})
 				return
 			}
 
 			// Full MarginNote Content Card: Colored Header + Body + Inline Images (scaled cleanly via cards-layer Pose).
-			if !node.isFrameHead && (rawTitle != "" || hasPage) {
+			if !node.isFrameHead && (rawTitle != "" || hasPage || hasLinks) {
 				padR := float32(11)
 				if canFold {
 					padR = 46
@@ -442,6 +481,7 @@ func (a *workspace) richGraphNode(
 						style.MaxLines(2), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
 					)
 					renderPageBadge()
+					renderLinkBadge()
 				})
 				ui.Box().Style(style.Width(style.Fill), style.Height(1), style.NoShrink(true), style.Background(ct.border.Alpha(.5)))
 			} else if !node.isFrameHead {
@@ -531,7 +571,7 @@ func (a *workspace) richGraphNode(
 					style.Padding(padY, padX), style.Background(p.tint.Alpha(.7)),
 					trCrossfadePress,
 				).Children(func() {
-					if rawTitle == "" && !hasPage {
+					if rawTitle == "" && !hasPage && !hasLinks {
 						cue := a.untitledReciteCue(node.id, trail, n)
 						ui.Column().Style(
 							style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Gap(3),
