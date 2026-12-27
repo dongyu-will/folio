@@ -51,23 +51,22 @@ func (a *workspace) reciteDisplayTitle(id string, trail []string, n notebook.Not
 	return noteTitle(n)
 }
 
-func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, height float32) {
-	n := a.tree.notes[node.id]
-	touch := a.touchUI()
+type overlayPos struct {
+	x, y float32
+}
+
+func calcCardActionBarPos(box ui.Rect, width, height float32, touch, hasNote, showRehide, dockOrSplit bool) (barX, barY float32) {
 	compact := width < 380
-	showRehide := a.reciteMode && a.revealedNotes[node.id]
-	barH, btnH, btnPadX, fontSize, icSize := float32(34), float32(26), float32(7), float32(11.5), float32(12.5)
+	barH := float32(34)
 	estW := float32(266)
 	if touch {
-		barH, btnH, btnPadX, fontSize, icSize = 42, 34, 10, 12.5, 14
+		barH = 42
 		estW = 316
 	}
 	if compact {
-		btnPadX = 6
-		fontSize = 11.5
 		estW = min(estW, max(120, width-24))
 	}
-	if n.ID == "" {
+	if !hasNote {
 		estW = min(132, max(108, width-24))
 	} else if showRehide {
 		if touch {
@@ -80,24 +79,49 @@ func (a *workspace) cardActionBar(p palette, node mapNode, box ui.Rect, width, h
 		}
 	}
 	bottomSafe := float32(12)
-	if a.drawing.dockOpen || a.mode == splitMode {
+	if dockOrSplit {
 		bottomSafe = 78
 	}
-	barX := clamp(box.X+(box.W-estW)/2, 12, max(12, width-estW-12))
-	barY := box.Y - (barH + 8)
+	barX = clamp(box.X+(box.W-estW)/2, 12, max(12, width-estW-12))
+	barY = box.Y - (barH + 8)
 	if barY < 10 {
 		barY = clamp(box.Y+box.H+8, 12, max(12, height-barH-bottomSafe))
 	}
+	return barX, barY
+}
+
+func (a *workspace) cardActionBar(p palette, node mapNode, compact bool, getBox func() (ui.Rect, float32, float32)) {
+	a.cardActionBarMounts++
+	n := a.tree.notes[node.id]
+	hasNote := n.ID != ""
+	touch := a.touchUI()
+	showRehide := a.reciteMode && a.revealedNotes[node.id]
+	barH, btnH, btnPadX, fontSize, icSize := float32(34), float32(26), float32(7), float32(11.5), float32(12.5)
+	if touch {
+		barH, btnH, btnPadX, fontSize, icSize = 42, 34, 10, 12.5, 14
+	}
+	if compact {
+		btnPadX = 6
+		fontSize = 11.5
+	}
+	posMemo := ui.NewMemo(func() overlayPos {
+		box, width, height := getBox()
+		barX, barY := calcCardActionBarPos(box, width, height, touch, hasNote, showRehide, a.drawing.dockOpen || a.mode == splitMode)
+		return overlayPos{x: barX, y: barY}
+	})
 
 	ui.Row().Key("card-action-bar").Style(
-		style.Position(style.Absolute), style.Left(barX), style.Top(barY), style.ZIndex(7),
+		style.Position(style.Absolute),
+		style.Left(func() style.Length { return style.Px(posMemo.Get().x) }),
+		style.Top(func() style.Length { return style.Px(posMemo.Get().y) }),
+		style.ZIndex(7),
 		style.Height(barH), style.Padding(0, 6, 0, 6), style.Gap(2), style.Align(style.Center), style.Radius(10),
 		style.Background(p.elevated), style.BorderWidth(1), style.BorderColor(p.border),
 		style.Shadow(
 			style.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
 			style.BoxShadow{X: 0, Y: 8, Blur: 22, Spread: -4, Color: p.modalShadow},
 		),
-		trFloatingBar,
+		trFloatingBarStatic,
 	).Children(func() {
 		actionBtn := func(key, textLabel, a11yLabel string, icon *ui.SVG, danger, disabled bool, onClick func()) ui.Element {
 			attr, fg, icFg := actionPillButtonAttrs(p, p.ink, danger, disabled)
@@ -632,21 +656,38 @@ func (a *workspace) richGraphNode(
 	}
 }
 
-func (a *workspace) lassoMenu(p palette, camX, camY, camScale, width, height float32) {
-	b := inkBounds(a.drawing.lasso)
-	touch := a.touchUI()
-	barH, btnH, btnPadX, fontSize, swSz, swDot, menuW := float32(32), float32(24), float32(6), float32(11.5), float32(20), float32(13), float32(180)
+func calcLassoMenuPos(lassoBounds ui.Rect, camX, camY, camScale, width, height float32, touch bool) (x, y float32) {
+	barH, menuW := float32(32), float32(180)
 	if touch {
-		barH, btnH, btnPadX, fontSize, swSz, swDot, menuW = 42, 32, 10, 12.5, 28, 17, 224
+		barH, menuW = 42, 224
 	}
-	x := clamp(camX+(b.X+b.W/2)*camScale-menuW/2, 4, max(4, width-menuW-4))
-	y := clamp(camY+b.Y*camScale-(barH+6), 4, max(4, height-barH-4))
+	x = clamp(camX+(lassoBounds.X+lassoBounds.W/2)*camScale-menuW/2, 4, max(4, width-menuW-4))
+	y = clamp(camY+lassoBounds.Y*camScale-(barH+6), 4, max(4, height-barH-4))
+	return x, y
+}
+
+func (a *workspace) lassoMenu(p palette, getPose func() (float32, float32, float32, float32, float32)) {
+	a.lassoMenuMounts++
+	touch := a.touchUI()
+	barH, btnH, btnPadX, fontSize, swSz, swDot := float32(32), float32(24), float32(6), float32(11.5), float32(20), float32(13)
+	if touch {
+		barH, btnH, btnPadX, fontSize, swSz, swDot = 42, 32, 10, 12.5, 28, 17
+	}
+	posMemo := ui.NewMemo(func() overlayPos {
+		camX, camY, camScale, width, height := getPose()
+		b := inkBounds(a.drawing.lasso)
+		x, y := calcLassoMenuPos(b, camX, camY, camScale, width, height, touch)
+		return overlayPos{x: x, y: y}
+	})
 	ui.Row().Key("lasso-menu").Style(
-		style.Position(style.Absolute), style.Left(x), style.Top(y), style.ZIndex(6),
+		style.Position(style.Absolute),
+		style.Left(func() style.Length { return style.Px(posMemo.Get().x) }),
+		style.Top(func() style.Length { return style.Px(posMemo.Get().y) }),
+		style.ZIndex(6),
 		style.Height(barH), style.Padding(0, 6, 0, 6), style.Gap(3), style.Align(style.Center),
 		style.Background(p.elevated), style.Radius(10), style.BorderWidth(1), style.BorderColor(p.border),
 		style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: -2, Color: p.shadow}),
-		trFloatingBar,
+		trFloatingBarStatic,
 	).Children(func() {
 		for i, label := range penColorLabels {
 			col := strokeColor(inkStroke{Color: penColors[i]}, p)
