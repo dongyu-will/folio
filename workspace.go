@@ -156,6 +156,8 @@ type workspace struct {
 	drawingLoadGen                                 uint64
 	settingsWrites                                 settingsWriter
 	settingsRev                                    uint64
+	persistedSettings                              notebook.Settings
+	hasPersistedSettings                           bool
 	pdfPageWrites                                  pdfPageWriter
 	pdf                                            pdfState
 	pdfDensity                                     float32
@@ -1753,7 +1755,7 @@ func (a *workspace) syncDocumentEdited() {
 	}
 }
 
-func (a *workspace) clearPendingSaves() {
+func (a *workspace) clearPendingTimers() {
 	a.pdfPageSaveMu.Lock()
 	if a.pdfPageSaveTimer != nil {
 		a.pdfPageSaveTimer.Stop()
@@ -1768,6 +1770,10 @@ func (a *workspace) clearPendingSaves() {
 		ratio    float32
 	}{}
 	a.splitSaveMu.Unlock()
+}
+
+func (a *workspace) clearPendingSaves() {
+	a.clearPendingTimers()
 	a.settingsWrites.reset()
 	a.pdfPageWrites.reset()
 	a.drawingWrites.reset()

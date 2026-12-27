@@ -33,7 +33,15 @@ func (a *workspace) applySettingsState(next notebook.Settings) bool {
 	return appearanceChanged
 }
 
+func (a *workspace) ensurePersistedSettingsBaseline() {
+	if !a.hasPersistedSettings {
+		a.persistedSettings = cloneSettings(a.settings)
+		a.hasPersistedSettings = true
+	}
+}
+
 func (a *workspace) persistSettingsQuiet(next notebook.Settings, logCtx string) {
+	a.ensurePersistedSettingsBaseline()
 	next = cloneSettings(next)
 	a.settingsRev++
 	rev := a.settingsRev
@@ -42,8 +50,10 @@ func (a *workspace) persistSettingsQuiet(next notebook.Settings, logCtx string) 
 		return
 	}
 	if a.hasUI() {
+		epoch := a.settingsWrites.currentEpoch()
 		a.settingsWrites.enqueue(a.store, settingsSave{
 			rev:      rev,
+			epoch:    epoch,
 			settings: next,
 			report: func(err error) {
 				log.Printf("folio warning: %s: %v", logCtx, err)
@@ -53,6 +63,10 @@ func (a *workspace) persistSettingsQuiet(next notebook.Settings, logCtx string) 
 	}
 	if err := a.store.SaveSettings(next); err != nil {
 		log.Printf("folio warning: %s: %v", logCtx, err)
+	} else {
+		a.persistedSettings = cloneSettings(next)
+		a.hasPersistedSettings = true
+		a.settingsWrites.recordSaved(rev, next)
 	}
 }
 
@@ -62,7 +76,7 @@ func (a *workspace) saveSettings(next notebook.Settings) bool {
 		a.notify()
 		return false
 	}
-	prev := cloneSettings(a.settings)
+	a.ensurePersistedSettingsBaseline()
 	next = cloneSettings(next)
 	if !a.hasUI() {
 		if a.store != nil {
@@ -73,6 +87,9 @@ func (a *workspace) saveSettings(next notebook.Settings) bool {
 			}
 		}
 		a.settingsRev++
+		a.persistedSettings = cloneSettings(next)
+		a.hasPersistedSettings = true
+		a.settingsWrites.recordSaved(a.settingsRev, next)
 		if a.applySettingsState(next) {
 			a.notifyAll()
 			return true
@@ -84,16 +101,22 @@ func (a *workspace) saveSettings(next notebook.Settings) bool {
 	rev := a.settingsRev
 	appearanceChanged := a.applySettingsState(next)
 	if a.store != nil && !a.restoreInFlight.Load() {
+		epoch := a.settingsWrites.currentEpoch()
 		a.settingsWrites.enqueue(a.store, settingsSave{
 			rev:      rev,
+			epoch:    epoch,
 			settings: next,
 			report: func(err error) {
 				a.updateUI(func() {
-					if a.settingsRev != rev || a.settingsWrites.isSaved(rev) {
+					if a.settingsRev != rev || a.settingsWrites.isSaved(rev) || a.settingsWrites.isStaleEpoch(epoch) {
 						return
 					}
 					a.settingsWrites.discardFailed(rev)
-					a.applySettingsState(prev)
+					rollback := a.persistedSettings
+					if saved, ok := a.settingsWrites.lastSaved(); ok {
+						rollback = saved
+					}
+					a.applySettingsState(rollback)
 					a.showError(err)
 				})
 			},

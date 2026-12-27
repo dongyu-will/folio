@@ -18,7 +18,9 @@ func (a *workspace) exportBackup() {
 		return
 	}
 	a.enqueuePendingPDFPageSave()
-	a.flushPendingSplitSave()
+	if !a.flushPendingSplitSave() {
+		return
+	}
 	fileName := "folio-backup-" + time.Now().Format("20060102-1504") + ".zip"
 	a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.showProgress("正在打包整库备份…")
@@ -158,6 +160,7 @@ func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *
 		a.showProgress("正在恢复整库备份…")
 	})
 	a.restoreInFlight.Store(true)
+	a.clearPendingTimers()
 	a.drawingWrites.suspendFlush()
 	a.settingsWrites.suspendFlush()
 	a.pdfPageWrites.suspendFlush()
@@ -208,6 +211,8 @@ func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings 
 	a.releaseMemoryCaches()
 	a.resetMediaDims()
 	a.settings = cloneSettings(restoredSettings)
+	a.persistedSettings = cloneSettings(restoredSettings)
+	a.hasPersistedSettings = true
 	a.settingsLoadFailed = false
 	a.shortcutRev++
 	syncAppTheme(restoredSettings.Appearance)

@@ -523,10 +523,14 @@ func (a *workspace) recordDocumentPage(bookID, docID string, pageNo int) {
 	if a.store == nil {
 		return
 	}
+	epoch := a.pdfPageWrites.currentEpoch()
 	a.pdfPageSaveMu.Lock()
-	a.pendingPDFSave.bookID = bookID
-	a.pendingPDFSave.docID = docID
-	a.pendingPDFSave.page = pageNo
+	a.pendingPDFSave = pdfPageSave{
+		bookID: bookID,
+		docID:  docID,
+		page:   pageNo,
+		epoch:  epoch,
+	}
 	if a.pdfPageSaveTimer != nil {
 		a.pdfPageSaveTimer.Stop()
 	}
@@ -535,12 +539,18 @@ func (a *workspace) recordDocumentPage(bookID, docID string, pageNo int) {
 		a.enqueuePendingPDFPageSave()
 		return
 	}
-	a.pdfPageSaveTimer = time.AfterFunc(600*time.Millisecond, a.enqueuePendingPDFPageSave)
+	a.pdfPageSaveTimer = time.AfterFunc(600*time.Millisecond, func() {
+		a.enqueuePendingPDFPageSaveForEpoch(epoch)
+	})
 	a.pdfPageSaveMu.Unlock()
 }
 
-func (a *workspace) takePendingPDFPageSave() pdfPageSave {
+func (a *workspace) takePendingPDFPageSave(expectedEpoch uint64) pdfPageSave {
 	a.pdfPageSaveMu.Lock()
+	if expectedEpoch != 0 && a.pendingPDFSave.epoch != expectedEpoch {
+		a.pdfPageSaveMu.Unlock()
+		return pdfPageSave{}
+	}
 	if a.pdfPageSaveTimer != nil {
 		a.pdfPageSaveTimer.Stop()
 		a.pdfPageSaveTimer = nil
@@ -552,14 +562,24 @@ func (a *workspace) takePendingPDFPageSave() pdfPageSave {
 }
 
 func (a *workspace) enqueuePendingPDFPageSave() {
+	a.enqueuePendingPDFPageSaveForEpoch(0)
+}
+
+func (a *workspace) enqueuePendingPDFPageSaveForEpoch(expectedEpoch uint64) {
 	if a.restoreInFlight.Load() {
 		return
 	}
-	pending := a.takePendingPDFPageSave()
+	pending := a.takePendingPDFPageSave(expectedEpoch)
 	if a.store == nil || pending.bookID == "" || pending.docID == "" || pending.page < 1 {
 		return
 	}
+	if pending.epoch != 0 && a.pdfPageWrites.isStaleEpoch(pending.epoch) {
+		return
+	}
 	if !a.hasUI() {
+		if a.restoreInFlight.Load() {
+			return
+		}
 		if err := a.store.SaveDocumentPage(pending.bookID, pending.docID, pending.page); err != nil {
 			log.Printf("folio warning: save document page %s/%s (%d): %v", pending.bookID, pending.docID, pending.page, err)
 		}
@@ -583,14 +603,14 @@ func (a *workspace) flushPendingPDFPageSave() {
 	}
 }
 
-func (a *workspace) flushPendingSplitSave() {
+func (a *workspace) flushPendingSplitSave() bool {
 	if a.restoreInFlight.Load() {
-		return
+		return true
 	}
 	a.splitSaveMu.Lock()
 	if !a.pendingSplitSave.valid {
 		a.splitSaveMu.Unlock()
-		return
+		return true
 	}
 	pending := a.pendingSplitSave
 	a.pendingSplitSave.valid = false
@@ -598,16 +618,16 @@ func (a *workspace) flushPendingSplitSave() {
 	next := a.settings
 	if pending.vertical {
 		if next.SplitRatioV == pending.ratio {
-			return
+			return true
 		}
 		next.SplitRatioV = pending.ratio
 	} else {
 		if next.SplitRatioH == pending.ratio {
-			return
+			return true
 		}
 		next.SplitRatioH = pending.ratio
 	}
-	a.saveSettings(next)
+	return a.saveSettings(next)
 }
 
 func (a *workspace) setPDFDocument(id string) {

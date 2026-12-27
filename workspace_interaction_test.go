@@ -1716,11 +1716,7 @@ func TestLifecycleFlushAndDesktopExitGuards(t *testing.T) {
 
 	// 1. marshalSessionState flushes pendingPDFSave, pendingSplitSave, and failed drawingWrites.
 	app.pdfPageSaveMu.Lock()
-	app.pendingPDFSave = struct {
-		bookID string
-		docID  string
-		page   int
-	}{bookID: book.ID, docID: "doc-1", page: 5}
+	app.pendingPDFSave = pdfPageSave{bookID: book.ID, docID: "doc-1", page: 5}
 	app.pdfPageSaveMu.Unlock()
 	app.splitSaveMu.Lock()
 	app.pendingSplitSave = struct {

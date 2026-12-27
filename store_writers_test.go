@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -587,5 +590,336 @@ func TestRestoreBackupDiscardsQueuedSettingsPDFPageAndDrawingWrites(t *testing.T
 	gotDrawing, err := reopened.ReadDrawing(restoredBook.ID)
 	if err != nil || len(gotDrawing.Ink) != 1 || gotDrawing.Ink[0].Color != "#149b79" {
 		t.Fatalf("pre-restore drawing leaked after restore: %+v err=%v", gotDrawing, err)
+	}
+}
+
+func TestRestoreBackupRejectsStaleTimerAndPausedEnqueue(t *testing.T) {
+	// 1. Create backup with Appearance="light" and PDF LastPage=2.
+	srcDir := t.TempDir()
+	srcStore := notebook.NewStore(srcDir)
+	restoredBook := seedPDFBook(t, srcStore, "epoch-doc")
+	docID := restoredBook.Documents[0].ID
+	if err := srcStore.SaveDocumentPage(restoredBook.ID, docID, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := srcStore.SaveSettings(notebook.Settings{
+		Appearance: "light",
+		LastBookID: restoredBook.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(t.TempDir(), "epoch-backup.zip")
+	f, err := os.Create(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srcStore.ExportBackupZIP(f); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Initialize target workspace and capture pre-restore epochs + arm 600ms debounce timer.
+	dstDir := t.TempDir()
+	dstStore := notebook.NewStore(dstDir)
+	uiCh := make(chan func(), 32)
+	app := &workspace{
+		store: dstStore,
+		confirmDialogFn: func(mygo.MessageOptions) (mygo.MessageResult, error) {
+			return mygo.MessageResult{Button: 1}, nil
+		},
+	}
+	app.postUI = func(fn func()) { uiCh <- fn }
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
+
+	app.setLibrary(notebook.Library{Books: []notebook.Book{restoredBook}}, restoredBook.ID)
+	waitUIEvent(t, uiCh, "initial loadDrawing")
+	app.settingsWrites.wait()
+
+	prePDFEpoch := app.pdfPageWrites.currentEpoch()
+	preSettingsEpoch := app.settingsWrites.currentEpoch()
+	app.setPDFPage(29) // 1-based page 30, armed on 600ms debounce timer
+
+	// Verify enqueue is blocked while flushPaused is true.
+	app.settingsWrites.suspendFlush()
+	app.pdfPageWrites.suspendFlush()
+	if ok := app.settingsWrites.enqueue(dstStore, settingsSave{
+		rev:      500,
+		epoch:    preSettingsEpoch,
+		settings: notebook.Settings{Appearance: "dark"},
+	}); ok {
+		t.Fatal("expected settingsWriter.enqueue rejected while flushPaused=true")
+	}
+	if ok := app.pdfPageWrites.enqueue(dstStore, pdfPageSave{
+		bookID: restoredBook.ID,
+		docID:  docID,
+		page:   30,
+		epoch:  prePDFEpoch,
+	}, nil); ok {
+		t.Fatal("expected pdfPageWriter.enqueue rejected while flushPaused=true")
+	}
+	app.settingsWrites.resumeFlush(false)
+	app.pdfPageWrites.resumeFlush(false)
+
+	// 3. Restore backup while the 600ms timer is armed.
+	app.restoreBackupFromPath(backupPath)
+	for app.busy {
+		waitUIEvent(t, uiCh, "restoreBackupFromPath")
+	}
+	if app.messageError {
+		t.Fatalf("restoreBackupFromPath failed: %q", app.message)
+	}
+	for app.drawing.loading {
+		waitUIEvent(t, uiCh, "post-restore loadDrawing")
+	}
+
+	// 4. Simulate delayed pre-restore timer/task callbacks waking up AFTER restore completes.
+	app.enqueuePendingPDFPageSaveForEpoch(prePDFEpoch)
+	if ok := app.pdfPageWrites.enqueue(dstStore, pdfPageSave{
+		bookID: restoredBook.ID,
+		docID:  docID,
+		page:   30,
+		epoch:  prePDFEpoch,
+	}, nil); ok {
+		t.Fatal("expected stale-epoch pdfPageWriter.enqueue rejected after restore")
+	}
+	if ok := app.settingsWrites.enqueue(dstStore, settingsSave{
+		rev:      501,
+		epoch:    preSettingsEpoch,
+		settings: notebook.Settings{Appearance: "dark", SidebarCollapsed: true},
+	}); ok {
+		t.Fatal("expected stale-epoch settingsWriter.enqueue rejected after restore")
+	}
+
+	// Wait past the original 600ms debounce window to ensure the stopped timer cannot fire.
+	time.Sleep(700 * time.Millisecond)
+	if err := app.flushPendingWrites(); err != nil {
+		t.Fatalf("flushPendingWrites: %v", err)
+	}
+
+	reopened := notebook.NewStore(dstDir)
+	gotSettings, err := reopened.ReadSettings()
+	if err != nil || gotSettings.Appearance != "light" || gotSettings.SidebarCollapsed {
+		t.Fatalf("stale pre-restore settings overwrote restored store: %+v err=%v", gotSettings, err)
+	}
+	gotBook, err := reopened.Book(restoredBook.ID)
+	if err != nil || len(gotBook.Documents) != 1 || gotBook.Documents[0].LastPage != 2 {
+		t.Fatalf("stale pre-restore PDF page overwrote restored store: %+v err=%v", gotBook.Documents, err)
+	}
+}
+
+func TestSettingsWriterFlushSerializesWithConcurrentEnqueue(t *testing.T) {
+	dir := t.TempDir()
+	store := notebook.NewStore(dir)
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var calls atomic.Int32
+	firstRetryStarted := make(chan struct{})
+	releaseFirstRetry := make(chan struct{})
+
+	w := &settingsWriter{
+		saveFn: func(s *notebook.Store, cfg notebook.Settings) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			n := calls.Add(1)
+			if n == 1 {
+				// First attempt fails and lands in w.failed.
+				return errors.New("injected disk error")
+			}
+			if n == 2 {
+				// Second attempt is flush()'s retry; hold it while a newer enqueue arrives.
+				close(firstRetryStarted)
+				<-releaseFirstRetry
+			}
+			return s.SaveSettings(cfg)
+		},
+	}
+
+	w.enqueue(store, settingsSave{
+		rev:      1,
+		settings: notebook.Settings{Appearance: "old"},
+	})
+	w.wait()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var flushErr error
+	go func() {
+		defer wg.Done()
+		flushErr = w.flush(store)
+	}()
+
+	<-firstRetryStarted
+	// Enqueue a newer setting while flush()'s retry is actively running.
+	w.enqueue(store, settingsSave{
+		rev:      2,
+		settings: notebook.Settings{Appearance: "new"},
+	})
+	close(releaseFirstRetry)
+
+	wg.Wait()
+	if flushErr != nil {
+		t.Fatalf("flush returned unexpected error: %v", flushErr)
+	}
+	w.wait()
+
+	if maxInFlight.Load() > 1 {
+		t.Fatalf("expected strictly serialized settings writes, max concurrent=%d", maxInFlight.Load())
+	}
+	got, err := store.ReadSettings()
+	if err != nil || got.Appearance != "new" {
+		t.Fatalf("expected newest settings on disk after concurrent flush+enqueue, got %+v err=%v", got, err)
+	}
+}
+
+func TestPDFPageWriterFlushSerializesWithConcurrentEnqueue(t *testing.T) {
+	dir := t.TempDir()
+	store := notebook.NewStore(dir)
+	book := seedPDFBook(t, store, "serial-doc")
+	docID := book.Documents[0].ID
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var calls atomic.Int32
+	firstRetryStarted := make(chan struct{})
+	releaseFirstRetry := make(chan struct{})
+
+	w := &pdfPageWriter{
+		saveFn: func(s *notebook.Store, bookID, docID string, page int) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			n := calls.Add(1)
+			if n == 1 {
+				return errors.New("injected pdf page error")
+			}
+			if n == 2 {
+				close(firstRetryStarted)
+				<-releaseFirstRetry
+			}
+			return s.SaveDocumentPage(bookID, docID, page)
+		},
+	}
+
+	w.enqueue(store, pdfPageSave{bookID: book.ID, docID: docID, page: 3}, nil)
+	w.wait()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var flushErr error
+	go func() {
+		defer wg.Done()
+		flushErr = w.flush(store)
+	}()
+
+	<-firstRetryStarted
+	w.enqueue(store, pdfPageSave{bookID: book.ID, docID: docID, page: 17}, nil)
+	close(releaseFirstRetry)
+
+	wg.Wait()
+	if flushErr != nil {
+		t.Fatalf("flush returned unexpected error: %v", flushErr)
+	}
+	w.wait()
+
+	if maxInFlight.Load() > 1 {
+		t.Fatalf("expected strictly serialized pdfPage writes, max concurrent=%d", maxInFlight.Load())
+	}
+	reloaded, err := store.Book(book.ID)
+	if err != nil || len(reloaded.Documents) != 1 || reloaded.Documents[0].LastPage != 17 {
+		t.Fatalf("expected newest LastPage=17 on disk, got %+v err=%v", reloaded.Documents, err)
+	}
+}
+
+func TestAsyncSettingsConsecutiveFailuresRollbackToPersistedState(t *testing.T) {
+	dir := t.TempDir()
+	store := notebook.NewStore(dir)
+	initial := notebook.Settings{Appearance: "light", SidebarCollapsed: false, PDFNight: false}
+	if err := store.SaveSettings(initial); err != nil {
+		t.Fatal(err)
+	}
+
+	uiCh := make(chan func(), 32)
+	app := &workspace{store: store, settings: cloneSettings(initial)}
+	app.postUI = func(fn func()) { uiCh <- fn }
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
+
+	// Block disk writes so both edit1 and edit2 fail.
+	settingsPath := filepath.Join(dir, "settings.json")
+	if err := os.Remove(settingsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(settingsPath, "lock"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit 1 fails (never persisted).
+	edit1 := app.settings
+	edit1.SidebarCollapsed = true
+	app.saveSettings(edit1)
+	app.settingsWrites.wait()
+
+	// Edit 2 also fails before edit1's rollback callback drains.
+	edit2 := app.settings
+	edit2.PDFNight = true
+	app.saveSettings(edit2)
+	app.settingsWrites.wait()
+
+	// Drain both callbacks: UI must roll back to persisted baseline (initial), NOT unpersisted edit1!
+	drainPendingUI(uiCh)
+
+	if app.settings.SidebarCollapsed || app.settings.PDFNight || app.settings.Appearance != "light" {
+		t.Fatalf("expected rollback to persisted initial settings, got %+v", app.settings)
+	}
+	if !app.messageError {
+		t.Fatal("expected error toast after consecutive failed settings saves")
+	}
+
+	// Now unblock disk, persist S1 successfully, then fail S2 and S3 -> must roll back to S1.
+	if err := os.RemoveAll(settingsPath); err != nil {
+		t.Fatal(err)
+	}
+	app.messageError = false
+	s1 := app.settings
+	s1.Appearance = "dark"
+	app.saveSettings(s1)
+	app.settingsWrites.wait()
+	drainPendingUI(uiCh)
+
+	if err := os.Remove(settingsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(settingsPath, "lock"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s2 := app.settings
+	s2.SidebarCollapsed = true
+	app.saveSettings(s2)
+	app.settingsWrites.wait()
+
+	s3 := app.settings
+	s3.PDFNight = true
+	app.saveSettings(s3)
+	app.settingsWrites.wait()
+
+	drainPendingUI(uiCh)
+	if app.settings.Appearance != "dark" || app.settings.SidebarCollapsed || app.settings.PDFNight {
+		t.Fatalf("expected rollback to last persisted state S1 (Appearance=dark), got %+v", app.settings)
 	}
 }
