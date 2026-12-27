@@ -1690,14 +1690,14 @@ func (a *workspace) flushPendingWrites() error {
 	return nil
 }
 
-func (a *workspace) handleWindowClose(quitting bool) bool {
-	if quitting {
+func (a *workspace) handleExit(force bool, intent exitIntent) bool {
+	if force {
 		_ = a.flushPendingWrites()
 		return false
 	}
 	if a.editing() && a.editorDirty() {
 		if !a.discardPrompt {
-			a.pendingExit = exitCloseWindow
+			a.pendingExit = intent
 			a.discardPrompt = true
 			a.discardShakeRun++
 			a.focusWindow()
@@ -1716,30 +1716,12 @@ func (a *workspace) handleWindowClose(quitting bool) bool {
 	return false
 }
 
+func (a *workspace) handleWindowClose(quitting bool) bool {
+	return a.handleExit(quitting, exitCloseWindow)
+}
+
 func (a *workspace) handleBeforeQuit(sessionEnding bool) bool {
-	if sessionEnding {
-		_ = a.flushPendingWrites()
-		return false
-	}
-	if a.editing() && a.editorDirty() {
-		if !a.discardPrompt {
-			a.pendingExit = exitQuitApp
-			a.discardPrompt = true
-			a.discardShakeRun++
-			a.focusWindow()
-			a.notify()
-			return true
-		}
-		a.editMode = editNone
-		a.draftTagQuery = ""
-		a.discardPrompt = false
-		a.pendingExit = exitNone
-		a.syncDocumentEdited()
-	} else {
-		a.pendingExit = exitNone
-	}
-	_ = a.flushPendingWrites()
-	return false
+	return a.handleExit(sessionEnding, exitQuitApp)
 }
 
 func (a *workspace) continueEditing() {
@@ -1854,23 +1836,12 @@ func (a *workspace) postUIUpdate(fn func()) bool {
 }
 
 func (a *workspace) updateUI(fn func()) {
-	a.importMu.Lock()
-	win := a.win
-	post := a.postUI
-	a.importMu.Unlock()
-	run := func() {
+	a.postUIUpdate(func() {
 		if fn != nil {
 			fn()
 		}
 		a.notifyAll()
-	}
-	if win != nil {
-		win.Update(run)
-		return
-	}
-	if post != nil {
-		post(run)
-	}
+	})
 }
 
 type savedWorkspaceState struct {
