@@ -201,6 +201,7 @@ func (a *workspace) maybeAutoCheckUpdates() {
 		return
 	}
 	a.autoCheckRunning = true
+	startDownloadGen := a.updateDownloadGen
 	pendingFn := a.checkPendingAndroidUpdateFn
 	if pendingFn == nil && runtime.GOOS == "android" {
 		pendingFn = checkPendingAndroidUpdate
@@ -219,24 +220,31 @@ func (a *workspace) maybeAutoCheckUpdates() {
 
 	// 1. On Android, check first for an already-downloaded verified pending APK
 	// (e.g. after Android restarted the app when granting Unknown Sources permission).
+	// Keep continuing into the throttled remote check below so newer releases can
+	// still supersede an abandoned pending APK when online.
+	var (
+		pendingInfo  *updateInfo
+		pendingPhase updatePhase
+	)
 	if pendingFn != nil {
-		if pendingInfo, canInstallNow := pendingFn(); pendingInfo != nil {
-			cp := *pendingInfo
-			targetPhase := updateAvailable
+		if found, canInstallNow := pendingFn(); found != nil {
+			pendingCopy := *found
+			pendingInfo = &pendingCopy
+			cp := *found
+			pendingPhase = updateAvailable
 			if !canInstallNow {
-				targetPhase = updatePermissionRequired
+				pendingPhase = updatePermissionRequired
 			}
 			a.setUpdateState(func(st *updateUIState) {
 				if st.phase != updateIdle {
 					return
 				}
 				*st = updateUIState{
-					phase: targetPhase,
+					phase: pendingPhase,
 					info:  &cp,
 				}
 				a.updateBannerDismissed = false
 			})
-			return
 		}
 	}
 
@@ -263,9 +271,22 @@ func (a *workspace) maybeAutoCheckUpdates() {
 	if info == nil {
 		return
 	}
+	if pendingInfo != nil && compareSemver(info.Version, pendingInfo.Version) <= 0 {
+		return
+	}
 	cp := *info
 	a.setUpdateState(func(st *updateUIState) {
-		if st.phase != updateIdle && st.phase != updateUpToDate && st.phase != updateNoRelease {
+		if a.updateDownloadGen != startDownloadGen {
+			return
+		}
+		canReplace := st.phase == updateIdle || st.phase == updateUpToDate || st.phase == updateNoRelease
+		if !canReplace && pendingInfo != nil {
+			canReplace = st.phase == pendingPhase &&
+				st.info != nil &&
+				st.info.Version == pendingInfo.Version &&
+				st.info.PendingPath == pendingInfo.PendingPath
+		}
+		if !canReplace {
 			return
 		}
 		*st = updateUIState{
