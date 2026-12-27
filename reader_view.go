@@ -317,49 +317,8 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 					a.noteContent(p, n, width-padX*2-2, mediaRevMemo)
 				}
 
-				if len(n.Links) > 0 {
-					var linked []notebook.Note
-					seen := map[string]bool{n.ID: true}
-					for _, lid := range n.Links {
-						if seen[lid] {
-							continue
-						}
-						if target, ok := a.tree.notes[lid]; ok {
-							seen[lid] = true
-							linked = append(linked, target)
-						}
-					}
-					if len(linked) > 0 {
-						ui.Box().Style(s.Height(2), s.NoShrink(true))
-						horizontalRule(p)
-						ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.NoShrink(true)).Children(func() {
-							sectionLabel(p, icLink, fmt.Sprintf("关联笔记 · %d", len(linked))).Style(s.Padding(2, 2, 0))
-							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.NoShrink(true)).Children(func() {
-								for _, target := range linked {
-									targetID := target.ID
-									targetTitle := noteTitle(target)
-									chipH := float32(28)
-									if a.touchUI() {
-										chipH = 34
-									}
-									ui.ButtonBase().Key("link-"+targetID).Style(
-										s.Height(chipH), s.Padding(0, 11), s.Radius(8), s.Align(s.Center), s.Gap(4), s.NoShrink(true),
-										s.Background(p.shell), s.BorderWidth(1), s.BorderColor(p.rule), s.TextColor(p.secondary),
-										s.Hover(s.Background(p.tint), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
-										s.Pressed(s.Background(p.pressed), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
-										pressPoseAttr(a.editing()),
-									).Label("跳转到关联笔记 " + targetTitle).Disabled(a.editing()).FocusRingColor(p.accent).
-										OnClick(func() {
-											a.openNote(targetID)
-											a.notify()
-										}).Children(func() {
-										ui.Text(targetTitle).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(min(260, max(1, width-padX*2-42))))
-										ui.Icon(icExternalLink).Style(s.Width(12), s.Height(12), s.TextColor(p.accent), s.NoShrink(true))
-									})
-								}
-							})
-						})
-					}
+				if n.ID != "" {
+					a.readerLinksSection(p, n.ID, width, padX)
 				}
 
 				var visibleChildren []string
@@ -872,7 +831,7 @@ func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 	if a.touchUI() || availH < 420 {
 		pad = 16
 	}
-	bodyH := max(96, availH-2*pad-280)
+	bodyH := max(96, availH-2*pad-324)
 
 	ui.Column().Key("editor-pane").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), trCrossfade).Children(func() {
 		ui.ScrollView().Key("editor").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(10), s.Padding(pad, pad, 12), trCrossfade).Children(func() {
@@ -962,6 +921,7 @@ func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 				tf.Placeholder("输入标签，回车或保存时自动添加…").Label("标签").
 					Style(s.Width(s.Fill), s.MinHeight(36), s.Radius(8), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border))
 			})
+			a.editorLinksSection(p, width, pad)
 			if a.editMode == editNote || a.editMode == editNewChild {
 				type parentOption struct {
 					id    string
@@ -1172,6 +1132,381 @@ func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 						a.notify()
 					}).Style(s.Height(btnH))
 				})
+			})
+		})
+	})
+}
+
+type linkPickerOption struct {
+	id    string
+	title string
+}
+
+func (a *workspace) renderLinkPickerPopover(
+	p palette,
+	anchor ui.Element,
+	openSig *ui.Signal[bool],
+	querySig *ui.Signal[string],
+	popoverKey, listKey, excludeID string,
+	maxW float32,
+	linkedSet *ui.Set[string],
+	onToggle func(id string),
+) {
+	popW := min(float32(280), max(float32(200), maxW))
+	var allOpts []linkPickerOption
+	var loaded bool
+	var loadedTreeID uint64
+	loadOpts := func() []linkPickerOption {
+		if loaded && loadedTreeID == a.tree.id {
+			return allOpts
+		}
+		cands := a.linkCandidates(excludeID)
+		allOpts = make([]linkPickerOption, 0, len(cands))
+		for _, cid := range cands {
+			allOpts = append(allOpts, linkPickerOption{
+				id:    cid,
+				title: noteTitle(a.tree.notes[cid]),
+			})
+		}
+		loaded = true
+		loadedTreeID = a.tree.id
+		return allOpts
+	}
+	filteredMemo := ui.NewMemoFunc(func() []linkPickerOption {
+		if !openSig.Get() {
+			return nil
+		}
+		a.trackUI()
+		opts := loadOpts()
+		q := strings.ToLower(strings.TrimSpace(querySig.Get()))
+		if q == "" {
+			return opts
+		}
+		var out []linkPickerOption
+		for _, opt := range opts {
+			if strings.Contains(strings.ToLower(opt.title), q) {
+				out = append(out, opt)
+			}
+		}
+		return out
+	}, slices.Equal)
+
+	ui.PopoverBase(anchor, openSig, func(panel ui.Element) {
+		panel.Key(popoverKey).Style(
+			s.Width(popW), s.MaxHeight(300), s.Radius(10), s.Overflow(s.Clip),
+			s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+			s.Shadow(
+				s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+				s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -6, Color: p.shadow},
+			),
+			trPopover,
+		)
+		rowH := float32(32)
+		if a.touchUI() {
+			rowH = 40
+		}
+		ui.Column().Style(s.Width(s.Fill), s.MaxHeight(300)).Children(func() {
+			ui.Box().Style(s.Width(s.Fill), s.Padding(8), s.NoShrink(true)).Children(func() {
+				ui.SearchField(querySig).Placeholder("搜索关联笔记…").Label("搜索关联笔记").
+					Style(s.Width(s.Fill), s.Height(32), s.MinHeight(0), s.Radius(7), s.FontSize(12.5),
+						s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink))
+			})
+			horizontalRule(p)
+			ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(16), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					ui.Text("无匹配笔记").Style(s.FontSize(12.5), s.TextColor(p.quiet))
+				})
+			})
+			list := ui.List(filteredMemo, func(opt linkPickerOption) string { return opt.id }, func(opt linkPickerOption, _ ui.ListRow) {
+				rowID := opt.id
+				ui.ButtonBase().Key(listKey+"-"+rowID).Label(opt.title).Style(
+					s.Width(s.Fill), s.Height(rowH), s.Padding(0, 10), s.Align(s.Center), s.Gap(6),
+					s.Hover(s.Background(p.hover)),
+					s.Pressed(s.Background(p.pressed)),
+					s.Dynamic(func() s.Attr {
+						if linkedSet.Has(rowID) {
+							return s.Of(s.Background(p.tint), s.TextColor(p.accent))
+						}
+						return s.Of(s.TextColor(p.ink))
+					}),
+				).FocusRingColor(p.accent).OnClick(func() {
+					onToggle(rowID)
+				}).Children(func() {
+					ui.Text(opt.title).Style(s.FontSize(12.5), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+					ui.Show(func() bool { return linkedSet.Has(rowID) }, func() {
+						ui.Icon(icCheck).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+					})
+				})
+			})
+			list.RowHeight(rowH).Key(listKey+"-list").Label("关联笔记候选列表").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MaxHeight(240))
+		})
+	})
+}
+
+func (a *workspace) readerLinksSection(p palette, noteID string, width, padX float32) {
+	linkOpenSig := ui.NewSignal(false)
+	linkQuerySig := ui.NewSignal("")
+	outgoingMemo := ui.NewMemoFunc(func() []string {
+		a.trackUI()
+		return a.tree.outgoingLinks(noteID)
+	}, slices.Equal)
+	incomingMemo := ui.NewMemoFunc(func() []string {
+		a.trackUI()
+		return a.tree.incomingLinks(noteID)
+	}, slices.Equal)
+	hasAnyLinksMemo := ui.NewMemo(func() bool {
+		return len(outgoingMemo.Get()) > 0 || len(incomingMemo.Get()) > 0
+	})
+	linkedSet := ui.NewSet(a.tree.outgoingLinks(noteID)...)
+	ui.WatchFunc(outgoingMemo.Get, func(cur, _ []string) {
+		linkedSet.Replace(cur...)
+	}, slices.Equal)
+	busyMemo := ui.NewMemo(func() bool {
+		a.trackUI()
+		return a.busy
+	})
+
+	touch := a.touchUI()
+	addH := float32(28)
+	chipH := float32(28)
+	unlinkW := float32(24)
+	if touch {
+		addH = 36
+		chipH = 34
+		unlinkW = 30
+	}
+	chipMaxW := min(float32(220), max(float32(60), width-padX*2-76))
+
+	ui.Box().Style(s.Height(2), s.NoShrink(true))
+	horizontalRule(p)
+	ui.Column().Key("reader-links-section").Style(s.Width(s.Fill), s.Gap(8), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+			ui.Row().Style(s.Gap(5), s.Align(s.Center), s.NoShrink(true), s.Padding(2, 2, 0)).Children(func() {
+				ui.Icon(icLink).Style(s.Width(14), s.Height(14), s.TextColor(p.secondary), s.NoShrink(true))
+				ui.Text(func() string {
+					n := len(outgoingMemo.Get())
+					if n == 0 {
+						return "关联笔记"
+					}
+					return fmt.Sprintf("关联笔记 · %d", n)
+				}).Style(s.FontSize(11), s.FontWeight(600), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.SingleLine(true))
+			})
+			addBtn := ui.ButtonBase().Key("reader-add-link").Style(
+				s.Height(addH), s.Padding(0, 10), s.Radius(99), s.Align(s.Center), s.Justify(s.Center), s.Gap(4), s.NoShrink(true),
+				s.BorderWidth(1),
+				s.Dynamic(func() s.Attr {
+					if hasAnyLinksMemo.Get() {
+						return s.Of(s.Background(p.tint), s.BorderColor(p.tintBorder), s.TextColor(p.accent))
+					}
+					return s.Of(s.Background(p.shell), s.BorderColor(p.rule), s.TextColor(p.quiet))
+				}),
+				s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+				s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+				touchHitSlop(touch, 44, addH),
+				pressPoseAttr(false),
+			).Label("添加关联").Tooltip("添加关联笔记").Disabled(busyMemo).FocusRingColor(p.accent).OnClick(func() {
+				next := !linkOpenSig.Peek()
+				if next {
+					linkQuerySig.Set("")
+				}
+				linkOpenSig.Set(next)
+			})
+			addBtn.Children(func() {
+				ui.Text("+ 添加关联").Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true))
+			})
+			a.renderLinkPickerPopover(
+				p, addBtn, linkOpenSig, linkQuerySig,
+				"reader-link-popover", "reader-link-opt", noteID, width-2*padX,
+				linkedSet,
+				func(id string) { a.toggleNoteLink(noteID, id) },
+			)
+		})
+
+		ui.Dynamic(func() {
+			outIDs := outgoingMemo.Get()
+			busy := busyMemo.Get()
+			if len(outIDs) == 0 {
+				return
+			}
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.NoShrink(true)).Children(func() {
+				for _, targetID := range outIDs {
+					target, ok := a.tree.notes[targetID]
+					if !ok {
+						continue
+					}
+					tid := targetID
+					targetTitle := noteTitle(target)
+					ui.Row().Key("link-chip-"+tid).Style(
+						s.Height(chipH), s.Radius(99), s.Align(s.Center), s.NoShrink(true), s.Overflow(s.Clip),
+						s.Background(p.shell), s.BorderWidth(1), s.BorderColor(p.rule),
+					).Children(func() {
+						ui.ButtonBase().Key("link-"+tid).Style(
+							s.Height(s.Fill), s.Padding(0, 6, 0, 11), s.Align(s.Center), s.Gap(4), s.NoShrink(true),
+							s.TextColor(p.secondary),
+							s.Hover(s.Background(p.tint), s.TextColor(p.accent)),
+							s.Pressed(s.Background(p.pressed), s.TextColor(p.accent)),
+							pressPoseAttr(busy),
+						).Label("跳转到关联笔记 " + targetTitle).Disabled(busy).FocusRingColor(p.accent).
+							OnClick(func() {
+								a.openNote(tid)
+								a.notify()
+							}).Children(func() {
+							ui.Text(targetTitle).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(chipMaxW))
+							ui.Icon(icExternalLink).Style(s.Width(11), s.Height(11), s.TextColor(p.accent), s.NoShrink(true))
+						})
+						ui.ButtonBase().Key("unlink-"+tid).Style(
+							s.Width(unlinkW), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.TextColor(p.quiet),
+							s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+							s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+							touchHitSlop(touch, 44, chipH),
+							pressPoseAttr(busy),
+						).Label("取消关联 " + targetTitle).Tooltip("取消关联").Disabled(busy).FocusRingColor(p.accent).
+							OnClick(func() {
+								a.removeNoteLink(noteID, tid)
+							}).Children(func() {
+							ui.Icon(icClose).Style(s.Width(10.5), s.Height(10.5), s.NoShrink(true))
+						})
+					})
+				}
+			})
+		})
+	})
+
+	ui.Dynamic(func() {
+		inIDs := incomingMemo.Get()
+		if len(inIDs) == 0 {
+			return
+		}
+		ui.Column().Key("reader-backlinks-section").Style(s.Width(s.Fill), s.Gap(8), s.NoShrink(true)).Children(func() {
+			ui.Box().Style(s.Height(2), s.NoShrink(true))
+			horizontalRule(p)
+			sectionLabel(p, icBacklink, fmt.Sprintf("被引用 · %d", len(inIDs))).Style(s.Padding(2, 2, 0))
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.NoShrink(true)).Children(func() {
+				for _, srcID := range inIDs {
+					src, ok := a.tree.notes[srcID]
+					if !ok {
+						continue
+					}
+					sid := srcID
+					srcTitle := noteTitle(src)
+					ui.ButtonBase().Key("backlink-"+sid).Style(
+						s.Height(chipH), s.Padding(0, 11), s.Radius(99), s.Align(s.Center), s.Gap(4), s.NoShrink(true),
+						s.Background(p.shell), s.BorderWidth(1), s.BorderColor(p.rule), s.TextColor(p.secondary),
+						s.Hover(s.Background(p.tint), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
+						s.Pressed(s.Background(p.pressed), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
+						pressPoseAttr(false),
+					).Label("跳转到引用笔记 " + srcTitle).FocusRingColor(p.accent).
+						OnClick(func() {
+							a.openNote(sid)
+							a.notify()
+						}).Children(func() {
+						ui.Text(srcTitle).Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(chipMaxW))
+						ui.Icon(icExternalLink).Style(s.Width(11), s.Height(11), s.TextColor(p.quiet), s.NoShrink(true))
+					})
+				}
+			})
+		})
+	})
+}
+
+func (a *workspace) editorLinksSection(p palette, width, pad float32) {
+	excludeID := ""
+	if a.editMode == editNote {
+		excludeID = a.selected
+	}
+	draftLinksSig := ui.NewSignalFunc(slices.Clone(a.draftLinks), slices.Equal)
+	linkedSet := ui.NewSet(a.draftLinks...)
+	linkOpenSig := ui.NewSignal(false)
+	linkQuerySig := ui.NewSignal("")
+	touch := a.touchUI()
+	chipH := float32(28)
+	unlinkW := float32(24)
+	if touch {
+		chipH = 34
+		unlinkW = 30
+	}
+	chipMaxW := min(float32(220), max(float32(60), width-2*pad-76))
+
+	toggleDraftLink := func(id string) {
+		if idx := slices.Index(a.draftLinks, id); idx >= 0 {
+			a.draftLinks = slices.Delete(a.draftLinks, idx, idx+1)
+			linkedSet.Delete(id)
+		} else {
+			a.draftLinks = append(a.draftLinks, id)
+			linkedSet.Add(id)
+		}
+		draftLinksSig.Set(slices.Clone(a.draftLinks))
+		a.notify()
+	}
+
+	ui.Column().Key("editor-links-section").Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(func() string {
+				n := len(draftLinksSig.Get())
+				if n == 0 {
+					return "关联笔记"
+				}
+				return fmt.Sprintf("关联笔记 · %d", n)
+			}).Style(s.FontSize(12), s.FontWeight(600), s.FontFeatures("tnum"), s.TextColor(p.secondary))
+			addBtn := ui.ButtonBase().Key("ed-add-link").Style(
+				s.Height(settingButtonHeight(touch)), s.Padding(0, 10), s.Radius(99),
+				s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder), s.TextColor(p.accent),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.Hover(s.Background(p.hover)),
+				s.Pressed(s.Background(p.pressed)),
+				touchHitSlop(touch, 44, settingButtonHeight(touch)),
+				pressPoseAttr(false),
+			).Label("添加关联").Tooltip("添加关联笔记").FocusRingColor(p.accent).OnClick(func() {
+				next := !linkOpenSig.Peek()
+				if next {
+					linkQuerySig.Set("")
+				}
+				linkOpenSig.Set(next)
+			})
+			addBtn.Children(func() {
+				ui.Text("+ 添加关联").Style(s.FontSize(12), s.FontWeight(550), s.SingleLine(true))
+			})
+			a.renderLinkPickerPopover(
+				p, addBtn, linkOpenSig, linkQuerySig,
+				"ed-link-popover", "ed-link-opt", excludeID, width-2*pad,
+				linkedSet,
+				toggleDraftLink,
+			)
+		})
+		ui.Dynamic(func() {
+			ids := draftLinksSig.Get()
+			if len(ids) == 0 {
+				return
+			}
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
+				for _, targetID := range ids {
+					target, ok := a.tree.notes[targetID]
+					if !ok {
+						continue
+					}
+					tid := targetID
+					targetTitle := noteTitle(target)
+					ui.Row().Key("ed-link-chip-"+tid).Style(
+						s.Height(chipH), s.Padding(0, 2, 0, 10), s.Radius(99), s.Align(s.Center), s.Gap(2), s.NoShrink(true),
+						s.Background(p.shell), s.BorderWidth(1), s.BorderColor(p.rule),
+					).Children(func() {
+						ui.Text(targetTitle).Style(s.FontSize(12), s.FontWeight(550), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(chipMaxW))
+						ui.ButtonBase().Key("ed-unlink-"+tid).Style(
+							s.Width(unlinkW), s.Height(s.Fill), s.Radius(99), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.TextColor(p.quiet),
+							s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+							s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+							touchHitSlop(touch, 44, chipH),
+							pressPoseAttr(false),
+						).Label("移除关联 " + targetTitle).Tooltip("移除关联").FocusRingColor(p.accent).
+							OnClick(func() {
+								toggleDraftLink(tid)
+							}).Children(func() {
+							ui.Icon(icClose).Style(s.Width(10.5), s.Height(10.5), s.NoShrink(true))
+						})
+					})
+				}
 			})
 		})
 	})

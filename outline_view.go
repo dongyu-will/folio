@@ -509,6 +509,15 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 						badgePill(p, pageLabel)
 					}
 				}
+				linkCountMemo := ui.NewMemo(func() int {
+					a.trackUI()
+					return a.tree.totalLinkCount(item.id)
+				})
+				ui.Dynamic(func() {
+					if lc := linkCountMemo.Get(); lc > 0 {
+						linkBadgePill(p, "olink-"+item.id, lc)
+					}
+				})
 				if hasKids {
 					badgePill(p, fmt.Sprintf("%d 项", len(kids)))
 				}
