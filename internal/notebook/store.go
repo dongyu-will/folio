@@ -1053,13 +1053,38 @@ func mergeDocuments(previous, incoming []Document) ([]Document, bool) {
 	return previous, changed
 }
 
-func validateNoteInput(title, body string) (string, error) {
-	title = strings.TrimSpace(title)
-	if title == "" && strings.TrimSpace(body) == "" {
-		return "", errors.New("请填写标题或正文")
+// NoteEdit carries fields for partial or metadata-only updates to an existing note.
+type NoteEdit struct {
+	Title       string
+	Body        string
+	BodyChanged bool
+	Color       *int
+	Tags        []string
+	NewParentID *string
+}
+
+func existingNoteHasImage(n Note) bool {
+	if n.Clip != "" {
+		return true
 	}
+	return slices.ContainsFunc(n.Blocks, func(b ContentBlock) bool { return b.Image != "" })
+}
+
+func validateNoteLengths(title, body string) (string, error) {
+	title = strings.TrimSpace(title)
 	if len(title) > 1000 || len(body) > 1<<20 {
 		return "", errors.New("标题或正文太长")
+	}
+	return title, nil
+}
+
+func validateNoteInput(title, body string) (string, error) {
+	title, err := validateNoteLengths(title, body)
+	if err != nil {
+		return "", err
+	}
+	if title == "" && strings.TrimSpace(body) == "" {
+		return "", errors.New("请填写标题或正文")
 	}
 	return title, nil
 }
@@ -1200,16 +1225,21 @@ func isDescendantNote(book Book, rootID, candidateID string) bool {
 
 // SaveNote persists edits by rewriting only the single target book shard.
 func (s *Store) SaveNote(bookID, noteID, title, body string) (Book, error) {
-	return s.saveNote(bookID, noteID, title, body, false, nil, nil, nil)
+	return s.saveNote(bookID, noteID, title, body, false, true, nil, nil, nil)
 }
 
 // SaveNoteWithMeta persists title/body plus optional color, tags, and parent move.
 func (s *Store) SaveNoteWithMeta(bookID, noteID, title, body string, color *int, tags []string, newParentID *string) (Book, error) {
-	return s.saveNote(bookID, noteID, title, body, true, color, tags, newParentID)
+	return s.saveNote(bookID, noteID, title, body, true, true, color, tags, newParentID)
 }
 
-func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, color *int, tags []string, newParentID *string) (Book, error) {
-	title, err := validateNoteInput(title, body)
+// SaveNoteEdit persists title, metadata, parent moves, and body updates only when BodyChanged is true.
+func (s *Store) SaveNoteEdit(bookID, noteID string, edit NoteEdit) (Book, error) {
+	return s.saveNote(bookID, noteID, edit.Title, edit.Body, true, edit.BodyChanged, edit.Color, edit.Tags, edit.NewParentID)
+}
+
+func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta, bodyChanged bool, color *int, tags []string, newParentID *string) (Book, error) {
+	title, err := validateNoteLengths(title, body)
 	if err != nil {
 		return Book{}, err
 	}
@@ -1227,13 +1257,22 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 	if j < 0 {
 		return Book{}, errors.New("找不到这条笔记")
 	}
-	now := time.Now().Unix()
 	n := &book.Notes[j]
+	effectiveBody := n.Body
+	if bodyChanged {
+		effectiveBody = body
+	}
+	if title == "" && strings.TrimSpace(effectiveBody) == "" && !existingNoteHasImage(*n) {
+		if bodyChanged || strings.TrimSpace(n.Excerpt) == "" {
+			return Book{}, errors.New("请填写标题或正文")
+		}
+	}
+	now := time.Now().Unix()
 	if newParentID != nil {
 		target := *newParentID
 		if target != "" {
 			if indexNote(&book, target) < 0 {
-				return Book{}, errors.New("找不到目标归属笔记")
+				return Book{}, errors.New("找不到目标上级笔记")
 			}
 			if isDescendantNote(book, noteID, target) {
 				return Book{}, errors.New("不能把笔记移动到自己或下级笔记中")
@@ -1256,8 +1295,11 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta bool, co
 		n.ParentUpdatedAt = max(now, n.ParentUpdatedAt+1)
 	}
 	n.TitleEdited = n.TitleEdited || n.Title != title
-	n.BodyEdited = n.BodyEdited || n.Body != body
-	n.Title, n.Body = title, body
+	n.Title = title
+	if bodyChanged {
+		n.BodyEdited = n.BodyEdited || n.Body != body
+		n.Body = body
+	}
 	if updateMeta {
 		n.Color = cloneColorPtr(color)
 		n.Tags = NormalizeTags(tags)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/ui"
@@ -224,9 +225,6 @@ func TestPhase1FiltersMetaEditingAndReciteReview(t *testing.T) {
 	if !tester.HasText("筛选结果 · 1") {
 		t.Fatalf("expected 筛选结果 · 1 after tag filter, texts=%v", tester.Texts())
 	}
-	if err := tester.Click("筛选 · 1"); err != nil {
-		t.Fatalf("reopen active filter popover: %v", err)
-	}
 	if err := tester.Click("清空筛选"); err != nil {
 		t.Fatalf("click 清空筛选: %v", err)
 	}
@@ -262,7 +260,7 @@ func TestPhase1FiltersMetaEditingAndReciteReview(t *testing.T) {
 	}
 	app.openNote("g1")
 	tester.Frame()
-	if !tester.HasText("背诵模式：已隐藏正文与附图") {
+	if !tester.HasText("背诵模式：已隐藏正文") {
 		t.Fatalf("expected detail recite occlusion card, texts=%v", tester.Texts())
 	}
 	if err := tester.Click("点击揭晓正文"); err != nil {
@@ -546,7 +544,7 @@ func TestCleanupBatch1NoDuplicateWorkspaceControls(t *testing.T) {
 	app.cardMenuOpen = true
 	app.notifyAll()
 	tester.Frame()
-	if !tester.HasText("详情") || !tester.HasText("编辑") || !tester.HasText("子笔记") {
+	if !tester.HasText("详情") || !tester.HasText("编辑") || !tester.HasText("+ 子笔记") {
 		t.Fatalf("expected cardActionBar primary actions, texts=%v", tester.Texts())
 	}
 	if tester.HasText("原图") || tester.HasText("查看大图") {
@@ -567,8 +565,11 @@ func TestCleanupBatch1NoDuplicateWorkspaceControls(t *testing.T) {
 	if err := tester.Click("子节点"); err != nil {
 		t.Fatalf("click outline card to open detail reader: %v", err)
 	}
-	if app.page != detail || !tester.HasText("编辑") || !tester.HasText("新建子笔记") || !tester.HasText("删除笔记") {
-		t.Fatalf("expected detail reader actions after clicking outline card; page=%v texts=%v", app.page, tester.Texts())
+	if app.page != detail || !tester.HasText("编辑") || !tester.HasText("新建子笔记") || tester.HasText("删除笔记") {
+		t.Fatalf("expected detail reader with 编辑/新建子笔记 and 删除笔记 tucked in more menu; page=%v texts=%v", app.page, tester.Texts())
+	}
+	if _, ok := tester.AccessNamed("更多操作"); !ok {
+		t.Fatalf("expected 更多操作 overflow menu button in reader toolbar")
 	}
 	tester.Key(0, ui.KeyEscape)
 
@@ -962,12 +963,12 @@ func TestSplitDoubleClickResetKeyboardAndListNav(t *testing.T) {
 	if !ok {
 		t.Fatal("expected Divider in split mode")
 	}
-	initRatio := app.splitRatio
+	initRatio := app.splitRatioH
 	gx, gy := grip.X+grip.W/2, grip.Y+grip.H/2
 	tester.Drag(ui.Point{X: gx, Y: gy}, ui.Point{X: gx + 90, Y: gy})
 	tester.Frame()
-	if app.splitRatio <= initRatio+0.04 {
-		t.Fatalf("expected splitRatio to grow after drag: before=%g after=%g", initRatio, app.splitRatio)
+	if app.splitRatioH <= initRatio+0.04 {
+		t.Fatalf("expected splitRatioH to grow after drag: before=%g after=%g", initRatio, app.splitRatioH)
 	}
 	if !app.splitDragging {
 		t.Fatal("expected splitDragging=true before debounce settles")
@@ -977,18 +978,18 @@ func TestSplitDoubleClickResetKeyboardAndListNav(t *testing.T) {
 	if app.splitDragging {
 		t.Fatal("expected splitDragging=false after debounce")
 	}
-	if math.Abs(float64(app.settings.SplitRatioH-app.splitRatio)) > 0.002 {
-		t.Fatalf("expected persisted SplitRatioH=%g, got %g", app.splitRatio, app.settings.SplitRatioH)
+	if math.Abs(float64(app.settings.SplitRatioH-app.splitRatioH)) > 0.002 {
+		t.Fatalf("expected persisted SplitRatioH=%g, got %g", app.splitRatioH, app.settings.SplitRatioH)
 	}
 
 	if err := tester.Focus("Divider"); err != nil {
 		t.Fatalf("focus split Divider: %v", err)
 	}
-	ratioBeforeKey := app.splitRatio
+	ratioBeforeKey := app.splitRatioH
 	tester.Key(0, ui.KeyRight)
 	tester.Frame()
-	if app.splitRatio <= ratioBeforeKey {
-		t.Fatalf("expected KeyRight on Divider to grow splitRatio: before=%g after=%g", ratioBeforeKey, app.splitRatio)
+	if app.splitRatioH <= ratioBeforeKey {
+		t.Fatalf("expected KeyRight on Divider to grow splitRatioH: before=%g after=%g", ratioBeforeKey, app.splitRatioH)
 	}
 	tester.Advance(250 * time.Millisecond)
 	tester.Frame()
@@ -1001,8 +1002,8 @@ func TestSplitDoubleClickResetKeyboardAndListNav(t *testing.T) {
 	tester.Frame()
 	tester.Advance(250 * time.Millisecond)
 	tester.Frame()
-	if math.Abs(float64(app.splitRatio-0.425)) > 0.005 {
-		t.Fatalf("expected double-click on Divider to reset ratio to 0.425, got %g", app.splitRatio)
+	if math.Abs(float64(app.splitRatioH-0.425)) > 0.005 {
+		t.Fatalf("expected double-click on Divider to reset ratio to 0.425, got %g", app.splitRatioH)
 	}
 
 	// 2. ui.CollapsibleBase in Settings toggles via keyboard Space when focused.
@@ -1064,7 +1065,7 @@ func TestSplitDoubleClickResetKeyboardAndListNav(t *testing.T) {
 	}
 	tester.Drag(gripQuick.Center(), ui.Point{X: 50, Y: gripQuick.Y}) // push far left toward 20% bound in >1000dp pane
 	tester.Frame()
-	draggedRatio := app.splitRatio
+	draggedRatio := app.splitRatioH
 	if draggedRatio < 0.199 || draggedRatio > 0.25 {
 		t.Fatalf("expected wide SplitLimits clamp around 0.20, got %g", draggedRatio)
 	}
@@ -1570,8 +1571,8 @@ func TestCommandPaletteFlow(t *testing.T) {
 	tester.Frame()
 	tester.Type("未命名")
 	tester.Frame()
-	if !tester.HasText("未命名笔记（背诵已遮罩）") {
-		t.Fatalf("expected untitled masked note placeholder in recite mode; texts=%v", tester.Texts())
+	if !tester.HasText("光学专题（背诵遮罩中）") || tester.HasText("费曼路径积分") || tester.HasText("基础物理前置说明") {
+		t.Fatalf("expected untitled masked note placeholder without body leak in recite mode; texts=%v", tester.Texts())
 	}
 	tester.Key(0, ui.KeyEscape)
 	settleMobileOverlay(tester)
@@ -1903,14 +1904,14 @@ func TestStickyEditorDiscardGuardColorsAndVirtualizedParentPicker(t *testing.T) 
 	tester.Scroll(ui.Point{X: 640, Y: 360}, 0, 1200)
 	tester.Frame()
 	beforeMade := tester.Stats().Made
-	if err := tester.Click("移动归属分组"); err != nil {
+	if err := tester.Click("选择上级笔记"); err != nil {
 		t.Fatalf("open parent picker: %v", err)
 	}
 	tester.Frame()
 	if delta := tester.Stats().Made - beforeMade; delta > 160 {
 		t.Fatalf("expected virtualized parent picker to bound rows made, delta=%d", delta)
 	}
-	if err := tester.Click("搜索归属分组"); err != nil {
+	if err := tester.Click("搜索上级笔记"); err != nil {
 		t.Fatalf("focus parent search input: %v", err)
 	}
 	tester.Type("499")
@@ -2421,4 +2422,176 @@ func TestRecitationStudyBarRehideAndUntitledCues(t *testing.T) {
 			t.Fatalf("%s static effects: %v", name, se)
 		}
 	}
+}
+
+func TestBatch1EditorSafetyTagsClipHTMLAndMoreMenu(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	color12 := 12
+	book := notebook.Book{
+		ID:    "b1-book",
+		Title: "批次1验证",
+		Roots: []string{"clip-only", "rich-excerpt"},
+		Notes: []notebook.Note{
+			{ID: "clip-only", Clip: "clip1.png", Color: &color12},
+			{
+				ID:      "rich-excerpt",
+				Title:   "富文本摘录",
+				Excerpt: "加粗高亮原文",
+				Blocks: []notebook.ContentBlock{{
+					Text:  "加粗高亮原文",
+					Spans: []notebook.TextSpan{{Text: "加粗高亮原文", Bold: true, Color: "#ff0000"}},
+				}},
+			},
+		},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "rich-excerpt"
+	app.page = detail
+	app.startEditNote()
+	app.notify()
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// 1. Discard guard copy & safety: repeated Esc retracts warning, repeated cancel shakes without discarding.
+	app.sigDraftTagQuery.Set("未回车标签")
+	tester.Frame()
+	if !app.editorDirty() {
+		t.Fatal("expected uncommitted draftTagQuery to mark editor dirty")
+	}
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if !app.editing() || !app.discardPrompt || !tester.HasText("放弃修改") {
+		t.Fatalf("expected discard guard with 放弃修改, editing=%v prompt=%v texts=%v", app.editing(), app.discardPrompt, tester.Texts())
+	}
+	if cancelInfo, ok := tester.AccessNamed("取消"); !ok || !cancelInfo.Disabled {
+		t.Fatalf("expected bottom 取消 button disabled while discard guard visible; ok=%v info=%+v", ok, cancelInfo)
+	}
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if !app.editing() || app.discardPrompt || app.draftTagQuery != "未回车标签" {
+		t.Fatalf("expected 2nd Escape to retract guard keeping draft; editing=%v prompt=%v query=%q", app.editing(), app.discardPrompt, app.draftTagQuery)
+	}
+	app.requestCloseNoteCard()
+	app.notify()
+	tester.Frame()
+	app.requestCancelEdit()
+	if !app.editing() || !app.discardPrompt {
+		t.Fatal("expected repeated requestCancelEdit to never discard dirty draft")
+	}
+	app.continueEditing()
+	app.handleWindowClose(false)
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("放弃并关闭") {
+		t.Fatalf("expected close-window exit guard copy 放弃并关闭; texts=%v", tester.Texts())
+	}
+	app.continueEditing()
+	app.handleBeforeQuit(false)
+	app.notify()
+	tester.Frame()
+	if !tester.HasText("放弃并退出") {
+		t.Fatalf("expected quit-app exit guard copy 放弃并退出; texts=%v", tester.Texts())
+	}
+	app.continueEditing()
+
+	// 2. Saving merges uncommitted tag query and preserves HTML formatting when body is unchanged.
+	// Seed shard via legacy library.json migration and wire postUI so a.work runs in headless tests.
+	storeDir := t.TempDir()
+	store = notebook.NewStore(storeDir)
+	app.store = store
+	rawLib, err := json.Marshal(notebook.Library{Books: []notebook.Book{book}})
+	if err != nil {
+		t.Fatalf("marshal seed library: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, "library.json"), rawLib, 0600); err != nil {
+		t.Fatalf("write seed library.json: %v", err)
+	}
+	if _, err := store.Read(); err != nil {
+		t.Fatalf("migrate seed library: %v", err)
+	}
+	uiCh := make(chan func(), 4)
+	app.postUI = func(fn func()) { uiCh <- fn }
+	app.saveEditor()
+	select {
+	case fn := <-uiCh:
+		fn()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for saveEditor completion")
+	}
+	tester.Frame()
+	savedBook, err := store.Read()
+	if err != nil {
+		t.Fatalf("read store: %v", err)
+	}
+	var gotRich notebook.Note
+	for _, n := range savedBook.Books[0].Notes {
+		if n.ID == "rich-excerpt" {
+			gotRich = n
+		}
+	}
+	if !slices.Equal(gotRich.Tags, []string{"未回车标签"}) {
+		t.Fatalf("expected uncommitted tag auto-saved, got %v", gotRich.Tags)
+	}
+	if gotRich.BodyEdited || len(gotRich.Blocks) == 0 || len(gotRich.Blocks[0].Spans) == 0 || !gotRich.Blocks[0].Spans[0].Bold {
+		t.Fatalf("expected metadata-only edit to preserve HTML blocks and BodyEdited=false, got %+v", gotRich)
+	}
+
+	// 3. Clean requestCloseNoteCard closes modal to browse.
+	app.startEditNote()
+	app.requestCloseNoteCard()
+	if app.editing() || app.page != browse {
+		t.Fatalf("expected clean close to exit edit and close modal, editing=%v page=%v", app.editing(), app.page)
+	}
+
+	// 4. Clip-only note is saveable and preserves original non-default color swatch when picking another.
+	app.selected = "clip-only"
+	app.page = detail
+	app.startEditNote()
+	app.notify()
+	tester.Frame()
+	if !app.canSaveEditor() {
+		t.Fatal("expected clip-only note with empty title/body to be saveable")
+	}
+	if err := tester.Click("卡片颜色：天蓝"); err != nil {
+		t.Fatalf("pick 天蓝 swatch: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.AccessNamed("卡片颜色：框架蓝"); !ok {
+		t.Fatal("expected original color swatch 框架蓝 to remain clickable after switching color")
+	}
+	app.continueEditing()
+	app.confirmDiscardEdit()
+
+	// 5. Reader overflow menu exposes 复制笔记 & 删除笔记.
+	app.selected = "rich-excerpt"
+	app.page = detail
+	app.notify()
+	tester.Frame()
+	if err := tester.Click("更多操作"); err != nil {
+		t.Fatalf("open reader 更多操作 menu: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("复制笔记") || !tester.HasText("删除笔记") {
+		t.Fatalf("expected 复制笔记 and 删除笔记 inside reader overflow menu; texts=%v", tester.Texts())
+	}
+	tester.Key(0, ui.KeyEscape)
+
+	// 6. Actionable error toast renders action button + close button and invokes action callback.
+	retried := 0
+	app.showErrorAction("测试错误可重试", "重试", func() { retried++ })
+	app.notify()
+	tester.Frame()
+	if _, ok := tester.AccessNamed("关闭提示"); !ok {
+		t.Fatal("expected close button kept on actionable error toast")
+	}
+	if err := tester.Click("重试"); err != nil {
+		t.Fatalf("click error toast action 重试: %v", err)
+	}
+	if retried != 1 {
+		t.Fatalf("expected error toast action invoked once, got %d", retried)
+	}
+
+	assertReactiveClean(t, tester)
 }

@@ -479,6 +479,9 @@ func (a *workspace) setPDFPagePreset(preset string) bool {
 
 func (a *workspace) shortcutSummary() string {
 	summary := fmt.Sprintf("滚轮横移 %s · 缩放 %s", wheelModLabel(a.wheelPanMod()), wheelModLabel(a.wheelZoomMod()))
+	if a.touchUI() {
+		summary = "连接外接键盘时可用快捷键"
+	}
 	customCount := 0
 	for _, spec := range shortcutCatalog {
 		if a.shortcutFor(spec.ID) != spec.DefaultKey {

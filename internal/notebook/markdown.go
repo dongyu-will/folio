@@ -100,21 +100,26 @@ func (s *Store) ExportMarkdownZIP(bookID string, out io.Writer) error {
 }
 
 func (s *Store) ExportMarkdownZIPWithStats(bookID string, out io.Writer) (int, error) {
+	_, missing, err := s.ExportMarkdownZIPWithImageStats(bookID, out)
+	return missing, err
+}
+
+func (s *Store) ExportMarkdownZIPWithImageStats(bookID string, out io.Writer) (exportedImages, missingImages int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	book, found, err := s.readBookShard(bookID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if !found {
-		return 0, errors.New("找不到此笔记本")
+		return 0, 0, errors.New("找不到此笔记本")
 	}
 	archive := zip.NewWriter(out)
-	missing, err := s.writeMarkdownZIP(archive, book)
-	return missing, errors.Join(err, archive.Close())
+	exported, missing, err := s.writeMarkdownZIP(archive, book)
+	return exported, missing, errors.Join(err, archive.Close())
 }
 
-func (s *Store) writeMarkdownZIP(archive *zip.Writer, book Book) (int, error) {
+func (s *Store) writeMarkdownZIP(archive *zip.Writer, book Book) (int, int, error) {
 	images := make(map[string]bool)
 	markdown := book.markdown(func(ref string) string {
 		images[ref] = true
@@ -123,16 +128,17 @@ func (s *Store) writeMarkdownZIP(archive *zip.Writer, book Book) (int, error) {
 	base := SanitizeName(book.Title)
 	page, err := archive.Create(base + "/" + base + ".md")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if _, err := page.Write(markdown); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	var names []string
 	for name := range images {
 		names = append(names, name)
 	}
 	slices.Sort(names)
+	exported := 0
 	missing := 0
 	for _, name := range names {
 		path := s.MediaPath(name)
@@ -146,15 +152,16 @@ func (s *Store) writeMarkdownZIP(archive *zip.Writer, book Book) (int, error) {
 				missing++
 				continue
 			}
-			return missing, fmt.Errorf("无法读取导出图片 %s：%w", name, err)
+			return exported, missing, fmt.Errorf("无法读取导出图片 %s：%w", name, err)
 		}
 		entry, err := archive.CreateHeader(&zip.FileHeader{Name: base + "/images/" + name, Method: zip.Store})
 		if err == nil {
 			_, err = io.Copy(entry, file)
 		}
 		if err := errors.Join(err, file.Close()); err != nil {
-			return missing, err
+			return exported, missing, err
 		}
+		exported++
 	}
-	return missing, nil
+	return exported, missing, nil
 }

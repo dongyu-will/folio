@@ -68,6 +68,8 @@ type workspace struct {
 	draftParent, origParent        string
 	discardPrompt                  bool
 	pendingExit                    exitIntent
+	pendingCloseDetail             bool
+	settingsLoadFailed             bool
 	restoreInFlight                atomic.Bool
 	docEditedSet                   bool
 	docEditedVal                   bool
@@ -103,6 +105,9 @@ type workspace struct {
 	outlineCache                   outlineRowCache
 	branchCache                    branchStateCache
 	cardMenuOpen                   bool
+	lastCardClickID                string
+	lastCardClickTrail             []string
+	lastCardClickAt                time.Time
 
 	cachedQuery      string
 	cachedFilterSig  string
@@ -116,6 +121,8 @@ type workspace struct {
 	settingsScroll         *ui.ScrollState
 	settingsStorageReq     int
 	settingsStorageHandled int
+	settingsUpdateReq      int
+	settingsUpdateHandled  int
 
 	uiCtx                                          *ui.Context
 	rev                                            *ui.Signal[uint64]
@@ -146,7 +153,7 @@ type workspace struct {
 	pdf                                            pdfState
 	pdfDensity                                     float32
 	mode                                           workspaceMode
-	splitRatio, marginStart                        float32
+	splitRatioH, splitRatioV, marginStart          float32
 	splitDragging, marginDragging, minimapDragging bool
 	canvasWidth, canvasHeight                      float32
 	lastViewW                                      float32
@@ -645,7 +652,6 @@ func (a *workspace) touchUI() bool {
 
 func (a *workspace) enterSplitMode() {
 	a.mode = splitMode
-	a.drawing.dockOpen = true
 	if a.lastViewW > 0 && a.lastViewW < 1160 && !a.settings.SidebarCollapsed {
 		a.sidebarHiddenForSplit = true
 	}
@@ -1010,7 +1016,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.scope, a.query, a.scale = "", "", 0
 		a.page = browse
 		a.setNote(a.firstNote())
-		if a.store != nil && a.settings.LastBookID != book.ID && !slices.ContainsFunc(book.Notes, func(n notebook.Note) bool { return n.PendingMedia }) {
+		if a.store != nil && !a.settingsLoadFailed && a.settings.LastBookID != book.ID && !slices.ContainsFunc(book.Notes, func(n notebook.Note) bool { return n.PendingMedia }) {
 			a.settings.LastBookID = book.ID
 			if err := a.store.SaveSettings(a.settings); err != nil {
 				log.Printf("folio warning: save lastBookId %q: %v", book.ID, err)
@@ -1123,10 +1129,65 @@ func (a *workspace) reciteScopeNotes() []notebook.Note {
 	return out
 }
 
+func (a *workspace) bookHasImages() bool {
+	for _, id := range a.tree.order {
+		if noteHasImage(a.tree.notes[id]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *workspace) bookHasPages() bool {
+	for _, id := range a.tree.order {
+		if n := a.tree.notes[id]; n.Page != nil && *n.Page > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *workspace) scopedNoteCount() int {
+	if a.scope == "" || a.mode == pdfMode {
+		return len(a.tree.order)
+	}
+	if _, ok := a.tree.notes[a.scope]; !ok {
+		return len(a.tree.order)
+	}
+	seen := make(map[string]bool, 32)
+	var walk func(id string)
+	walk = func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		for _, cid := range a.tree.kids[id] {
+			walk(cid)
+		}
+	}
+	walk(a.scope)
+	return max(0, len(seen)-1)
+}
+
+func (a *workspace) noteMatchesPDFDoc(n notebook.Note, docID string) bool {
+	docs := a.tree.book.Documents
+	if docID == "" || len(docs) <= 1 || (n.BookMD5 == "" && n.BookTitle == "") {
+		return true
+	}
+	for _, d := range docs {
+		if (n.BookMD5 != "" && d.ID == n.BookMD5) || (n.BookTitle != "" && d.Title == n.BookTitle) {
+			return d.ID == docID
+		}
+	}
+	// Keep imported notes with unmatched source MD5 aligned with jumpToNotePDF's fallback doc.
+	return docID == docs[0].ID
+}
+
 type reciteProgressKey struct {
 	treeID    uint64
 	scope     string
 	mode      workspaceMode
+	pdfDoc    string
 	revealRev uint64
 }
 
@@ -1138,10 +1199,15 @@ type reciteProgressCache struct {
 }
 
 func (a *workspace) reciteProgress() (revealed, total int) {
+	pdfDoc := ""
+	if a.mode != canvasMode {
+		pdfDoc = a.pdf.document
+	}
 	key := reciteProgressKey{
 		treeID:    a.tree.id,
 		scope:     a.scope,
 		mode:      a.mode,
+		pdfDoc:    pdfDoc,
 		revealRev: a.revealRev,
 	}
 	if a.reciteCache.ready && a.reciteCache.key == key {
@@ -1156,7 +1222,7 @@ func (a *workspace) reciteProgress() (revealed, total int) {
 				revealed++
 			}
 		}
-		if includeMasks {
+		if includeMasks && a.noteMatchesPDFDoc(n, pdfDoc) {
 			for mi, mr := range n.MaskRects {
 				if mr.Page <= 0 {
 					continue
@@ -1180,11 +1246,15 @@ func (a *workspace) reciteProgress() (revealed, total int) {
 func (a *workspace) resetReciteProgress() {
 	includeNotes := a.mode != pdfMode
 	includeMasks := a.mode != canvasMode
+	pdfDoc := ""
+	if a.mode != canvasMode {
+		pdfDoc = a.pdf.document
+	}
 	scoped := a.scope != "" && a.mode != pdfMode
 	if scoped {
 		_, scoped = a.tree.notes[a.scope]
 	}
-	if !scoped {
+	if !scoped && (len(a.tree.book.Documents) <= 1 || !includeMasks) {
 		if includeNotes {
 			a.revealedNotes = nil
 		}
@@ -1196,7 +1266,7 @@ func (a *workspace) resetReciteProgress() {
 			if includeNotes && len(a.revealedNotes) > 0 {
 				delete(a.revealedNotes, n.ID)
 			}
-			if includeMasks && len(a.revealedMasks) > 0 {
+			if includeMasks && len(a.revealedMasks) > 0 && a.noteMatchesPDFDoc(n, pdfDoc) {
 				for mi, mr := range n.MaskRects {
 					if mr.Page <= 0 {
 						continue
@@ -1214,6 +1284,10 @@ func (a *workspace) resetReciteProgress() {
 func (a *workspace) revealAllRecite() {
 	includeNotes := a.mode != pdfMode
 	includeMasks := a.mode != canvasMode
+	pdfDoc := ""
+	if a.mode != canvasMode {
+		pdfDoc = a.pdf.document
+	}
 	if includeNotes && a.revealedNotes == nil {
 		a.revealedNotes = make(map[string]bool)
 	}
@@ -1224,7 +1298,7 @@ func (a *workspace) revealAllRecite() {
 		if includeNotes && isNoteMaskable(n) {
 			a.revealedNotes[n.ID] = true
 		}
-		if includeMasks {
+		if includeMasks && a.noteMatchesPDFDoc(n, pdfDoc) {
 			for mi, mr := range n.MaskRects {
 				if mr.Page <= 0 {
 					continue
@@ -1442,6 +1516,14 @@ func (a *workspace) showError(err error) {
 	a.showMessage(friendlyError(err), true)
 }
 
+func (a *workspace) showErrorAction(text, actionLabel string, actionFn func()) {
+	a.toastGen++
+	a.message, a.messageError, a.messagePending = text, true, false
+	a.toastActionLabel, a.toastActionFn = actionLabel, actionFn
+	a.messageUntil = time.Time{}
+	a.toastShakeRun++
+}
+
 func (a *workspace) setWindow(win *mygo.Window) {
 	a.importMu.Lock()
 	a.win = win
@@ -1530,19 +1612,44 @@ func (a *workspace) ensureReactive() {
 	})
 	a.sigQuery = bindStr(a.query, func() string { return a.query }, func(v string) { a.query = v })
 	a.sigFilterPopover = bindBool(a.filterPopoverOpen, func() bool { return a.filterPopoverOpen }, func(v bool) { a.filterPopoverOpen = v })
-	a.sigDraftTitle = bindStr(a.draftTitle, func() string { return a.draftTitle }, func(v string) { a.draftTitle = v })
-	a.sigDraftBody = bindStr(a.draftBody, func() string { return a.draftBody }, func(v string) { a.draftBody = v })
+	a.sigDraftTitle = ui.NewSignal(a.draftTitle)
+	ui.Watch(a.sigDraftTitle.Get, func(v, _ string) {
+		if a.draftTitle != v {
+			a.draftTitle = v
+			if a.messageError && a.message == "请先填写标题或正文" && a.canSaveEditor() {
+				a.dismissMessage()
+			}
+			a.syncDocumentEdited()
+			a.bumpRev()
+		}
+	})
+	a.sigDraftBody = ui.NewSignal(a.draftBody)
+	ui.Watch(a.sigDraftBody.Get, func(v, _ string) {
+		if a.draftBody != v {
+			a.draftBody = v
+			if a.messageError && a.message == "请先填写标题或正文" && a.canSaveEditor() {
+				a.dismissMessage()
+			}
+			a.syncDocumentEdited()
+			a.bumpRev()
+		}
+	})
 	a.sigDraftTagList = ui.NewSignalFunc(parseTagsInput(a.draftTags), func(x, y []string) bool { return slices.Equal(x, y) })
 	ui.WatchFunc(a.sigDraftTagList.Get, func(tags, _ []string) {
 		joined := formatTagsInput(tags)
 		if a.draftTags != joined {
 			a.draftTags = joined
+			a.syncDocumentEdited()
 			a.bumpRev()
 		}
 	}, func(x, y []string) bool { return slices.Equal(x, y) })
 	a.sigDraftTagQuery = ui.NewSignal(a.draftTagQuery)
-	ui.Watch(a.sigDraftTagQuery.Get, func(v, _ string) {
+	ui.Watch(a.sigDraftTagQuery.Get, func(v, prev string) {
 		a.draftTagQuery = v
+		a.syncDocumentEdited()
+		if (strings.TrimSpace(prev) == "") != (strings.TrimSpace(v) == "") {
+			a.bumpRev()
+		}
 	})
 	a.sigPDFTOC = bindBool(a.pdfTOCOpen, func() bool { return a.pdfTOCOpen }, func(v bool) { a.pdfTOCOpen = v })
 	a.sigPDFJump = bindStr(a.pdf.jumpPageText, func() string { return a.pdf.jumpPageText }, func(v string) { a.pdf.jumpPageText = v })
@@ -1724,15 +1831,18 @@ func (a *workspace) handleBeforeQuit(sessionEnding bool) bool {
 func (a *workspace) continueEditing() {
 	a.discardPrompt = false
 	a.pendingExit = exitNone
+	a.pendingCloseDetail = false
 	a.notify()
 }
 
 func (a *workspace) confirmDiscardEdit() {
 	intent := a.pendingExit
+	closeDetail := a.pendingCloseDetail
 	a.editMode = editNone
 	a.draftTagQuery = ""
 	a.discardPrompt = false
 	a.pendingExit = exitNone
+	a.pendingCloseDetail = false
 	a.syncDocumentEdited()
 	if intent != exitNone {
 		_ = a.flushPendingWrites()
@@ -1752,6 +1862,9 @@ func (a *workspace) confirmDiscardEdit() {
 			}
 		}
 		return
+	}
+	if closeDetail {
+		a.page = browse
 	}
 	a.flushImports()
 	a.notify()

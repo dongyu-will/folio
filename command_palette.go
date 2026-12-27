@@ -213,199 +213,234 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 		sidebarTitle = "展开侧边栏"
 	}
 
-	items := []command.Item{
-		{
-			ID:       "cmd:search",
-			Title:    "搜索与筛选笔记",
-			Detail:   "展开侧边栏并聚焦全文与筛选搜索",
-			Keywords: "search filter find 搜索 筛选 查找 笔记",
-			Shortcut: a.shortcutFor(scSearchNotes),
-			Disabled: editing || !hasBook,
-		},
-		{
-			ID:       "cmd:mode-canvas",
-			Title:    "工作区：画布模式",
-			Detail:   modeDetail(a.mode == canvasMode, false),
-			Keywords: "mode canvas mindmap 画布 脑图 工作区",
-			Disabled: editing || !hasBook,
-		},
-		{
-			ID:       "cmd:mode-split",
-			Title:    "工作区：分屏模式",
-			Detail:   modeDetail(a.mode == splitMode, true),
-			Keywords: "mode split pdf mindmap 分屏 对照阅读",
-			Disabled: editing || !hasDocs,
-		},
-		{
-			ID:       "cmd:mode-pdf",
-			Title:    "工作区：PDF 模式",
-			Detail:   modeDetail(a.mode == pdfMode, true),
-			Keywords: "mode pdf document 阅读 文档",
-			Disabled: editing || !hasDocs,
-		},
-		{
-			ID:       "cmd:layout-cards",
-			Title:    "视图样式：卡片树",
-			Detail:   layoutDetail(notebook.LayoutCards),
-			Keywords: "layout tree cards 视图 样式 卡片树 脑图",
-			Disabled: editing || !hasBook,
-		},
-		{
-			ID:       "cmd:layout-board",
-			Title:    "视图样式：专题框架",
-			Detail:   layoutDetail(notebook.LayoutBoard),
-			Keywords: "layout board frame 视图 样式 专题 框架 看板",
-			Disabled: editing || !hasBook,
-		},
-		{
-			ID:       "cmd:layout-outline",
-			Title:    "视图样式：大纲流",
-			Detail:   layoutDetail(notebook.LayoutOutline),
-			Keywords: "layout outline stream 视图 样式 大纲 列表",
-			Disabled: editing || !hasBook,
-		},
-		{
-			ID:       "cmd:recite",
-			Title:    reciteTitle,
-			Detail:   "遮罩或显示笔记正文与摘录重点",
-			Keywords: "recite mask study flashcard 背诵 遮罩 复习",
-			Shortcut: a.shortcutFor(scToggleRecite),
-			Disabled: editing || !hasBook || a.page != browse,
-		},
+	var items []command.Item
+	if hasBook {
+		items = append(items,
+			command.Item{
+				ID:       "cmd:search",
+				Title:    "搜索与筛选笔记",
+				Detail:   "展开侧边栏并聚焦全文与筛选搜索",
+				Keywords: "search filter find 搜索 筛选 查找 笔记",
+				Shortcut: a.shortcutFor(scSearchNotes),
+				Disabled: editing,
+			},
+			command.Item{
+				ID:       "cmd:mode-canvas",
+				Title:    "工作区：画布模式",
+				Detail:   modeDetail(a.mode == canvasMode, false),
+				Keywords: "mode canvas mindmap 画布 脑图 工作区",
+				Disabled: editing,
+			},
+		)
 	}
-	if a.reciteMode {
+	if hasDocs {
+		items = append(items,
+			command.Item{
+				ID:       "cmd:mode-split",
+				Title:    "工作区：分屏模式",
+				Detail:   modeDetail(a.mode == splitMode, true),
+				Keywords: "mode split pdf mindmap 分屏 对照阅读",
+				Disabled: editing,
+			},
+			command.Item{
+				ID:       "cmd:mode-pdf",
+				Title:    "工作区：PDF 模式",
+				Detail:   modeDetail(a.mode == pdfMode, true),
+				Keywords: "mode pdf document 阅读 文档",
+				Disabled: editing,
+			},
+		)
+	}
+	if hasBook {
+		items = append(items,
+			command.Item{
+				ID:       "cmd:layout-cards",
+				Title:    "视图样式：卡片树",
+				Detail:   layoutDetail(notebook.LayoutCards),
+				Keywords: "layout tree cards 视图 样式 卡片树 脑图",
+				Disabled: editing,
+			},
+			command.Item{
+				ID:       "cmd:layout-board",
+				Title:    "视图样式：专题框架",
+				Detail:   layoutDetail(notebook.LayoutBoard),
+				Keywords: "layout board frame 视图 样式 专题 框架 看板",
+				Disabled: editing,
+			},
+			command.Item{
+				ID:       "cmd:layout-outline",
+				Title:    "视图样式：大纲流",
+				Detail:   layoutDetail(notebook.LayoutOutline),
+				Keywords: "layout outline stream 视图 样式 大纲 列表",
+				Disabled: editing,
+			},
+		)
+		if a.page == browse {
+			items = append(items, command.Item{
+				ID:       "cmd:recite",
+				Title:    reciteTitle,
+				Detail:   "遮罩或显示笔记正文与摘录重点",
+				Keywords: "recite mask study flashcard 背诵 遮罩 复习",
+				Shortcut: a.shortcutFor(scToggleRecite),
+				Disabled: editing,
+			})
+			if a.reciteMode {
+				items = append(items, command.Item{
+					ID:       "cmd:recite-reset",
+					Title:    "全部重新遮盖",
+					Detail:   "重新遮盖当前范围内的所有已揭晓笔记与 PDF 遮罩",
+					Keywords: "recite reset mask hide all 背诵 重新遮盖 全部 重置 复习",
+					Disabled: editing,
+				})
+			}
+		}
 		items = append(items, command.Item{
-			ID:       "cmd:recite-reset",
-			Title:    "全部重新遮盖",
-			Detail:   "重新遮盖当前范围内的所有已揭晓笔记与 PDF 遮罩",
-			Keywords: "recite reset mask hide all 背诵 重新遮盖 全部 重置 复习",
-			Disabled: editing || !hasBook || a.page != browse,
-		})
-	}
-	items = append(items, []command.Item{
-		{
 			ID:       "cmd:sidebar",
 			Title:    sidebarTitle,
 			Detail:   sidebarDetail,
 			Keywords: "sidebar drawer toggle 侧边栏 抽屉 折叠 展开",
 			Shortcut: a.shortcutFor(scToggleSidebar),
-			Disabled: editing || !hasBook,
-		},
-		{
-			ID:       "cmd:scope-all",
-			Title:    "查看全部笔记",
-			Detail:   "清空分组聚焦、搜索与筛选条件",
-			Keywords: "all notes reset scope clear filter 全部 笔记 清空 筛选",
-			Disabled: editing || !hasBook || (a.scope == "" && a.query == "" && !a.hasActiveFilter()),
-		},
-		{
+			Disabled: editing,
+		})
+		if a.scope != "" || a.query != "" || a.hasActiveFilter() {
+			items = append(items, command.Item{
+				ID:       "cmd:scope-all",
+				Title:    "查看全部笔记",
+				Detail:   "清空分组聚焦、搜索与筛选条件",
+				Keywords: "all notes reset scope clear filter 全部 笔记 清空 筛选",
+				Disabled: editing,
+			})
+		}
+	}
+	if hasDocs && a.mode != canvasMode {
+		items = append(items, command.Item{
 			ID:       "cmd:pdf-margin",
 			Title:    "切换 PDF 批注留白",
 			Detail:   "开启或收起 PDF 页侧手写留白区域",
 			Keywords: "pdf margin ink 留白 批注 手写",
-			Disabled: editing || !hasDocs || a.mode == canvasMode,
-		},
-		{
-			ID:       "cmd:pdf-night",
-			Title:    "切换 PDF 夜间反色",
-			Detail:   "在深色模式下智能反转 PDF 页面色彩",
-			Keywords: "pdf night invert dark 反色 夜间 原色",
-			Disabled: editing || !hasDocs || a.mode == canvasMode,
-		},
-		{
+			Disabled: editing,
+		})
+		if a.settings.Appearance != "light" {
+			items = append(items, command.Item{
+				ID:       "cmd:pdf-night",
+				Title:    "切换 PDF 夜间反色",
+				Detail:   "在深色模式下智能反转 PDF 页面色彩",
+				Keywords: "pdf night invert dark 反色 夜间 原色",
+				Disabled: editing,
+			})
+		}
+		items = append(items, command.Item{
 			ID:       "cmd:pdf-search",
 			Title:    "搜索 PDF 全文",
 			Detail:   "开启或关闭当前 PDF 全文关键词检索",
 			Keywords: "pdf search find text 搜索 全文 检索 查找",
-			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
-		},
-		{
-			ID:       "cmd:pdf-thumbs",
-			Title:    "切换 PDF 缩略图",
-			Detail:   "打开或关闭 PDF 页面缩略图列表",
-			Keywords: "pdf thumbs thumbnail pages 缩略图 页码 预览",
-			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "" || a.pdfPageCount() == 0,
-		},
-		{
-			ID:       "cmd:pdf-zoom-in",
-			Title:    "放大 PDF",
-			Detail:   "放大当前 PDF 页面显示比例",
-			Keywords: "pdf zoom in enlarge scale 放大 缩放",
-			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
-		},
-		{
-			ID:       "cmd:pdf-zoom-out",
-			Title:    "缩小 PDF",
-			Detail:   "缩小当前 PDF 页面显示比例",
-			Keywords: "pdf zoom out shrink scale 缩小 缩放",
-			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
-		},
-		{
-			ID:       "cmd:pdf-zoom-fit",
-			Title:    "PDF 适应页宽",
-			Detail:   "将 PDF 恢复至适应页宽（100%）",
-			Keywords: "pdf zoom fit width reset 100 适应 页宽 重置 缩放",
-			Disabled: editing || !hasDocs || a.mode == canvasMode || a.pdf.document == "",
-		},
-		{
+			Disabled: editing,
+		})
+		if a.pdfPageCount() > 0 {
+			items = append(items, command.Item{
+				ID:       "cmd:pdf-thumbs",
+				Title:    "切换 PDF 缩略图",
+				Detail:   "打开或关闭 PDF 页面缩略图列表",
+				Keywords: "pdf thumbs thumbnail pages 缩略图 页码 预览",
+				Disabled: editing,
+			})
+		}
+		items = append(items,
+			command.Item{
+				ID:       "cmd:pdf-zoom-in",
+				Title:    "放大 PDF",
+				Detail:   "放大当前 PDF 页面显示比例",
+				Keywords: "pdf zoom in enlarge scale 放大 缩放",
+				Disabled: editing,
+			},
+			command.Item{
+				ID:       "cmd:pdf-zoom-out",
+				Title:    "缩小 PDF",
+				Detail:   "缩小当前 PDF 页面显示比例",
+				Keywords: "pdf zoom out shrink scale 缩小 缩放",
+				Disabled: editing,
+			},
+			command.Item{
+				ID:       "cmd:pdf-zoom-fit",
+				Title:    "PDF 适应页宽",
+				Detail:   "将 PDF 恢复至适应页宽（100%）",
+				Keywords: "pdf zoom fit width reset 100 适应 页宽 重置 缩放",
+				Disabled: editing,
+			},
+		)
+	}
+	if hasBook && a.page == browse && (a.mode == pdfMode || layout != notebook.LayoutOutline) {
+		items = append(items, command.Item{
 			ID:       "cmd:zoom-fit",
 			Title:    "适应视图缩放",
 			Detail:   "自动缩放以适应当前画布全图或 PDF 页宽",
 			Keywords: "zoom fit reset scale 适应 缩放 全览",
 			Shortcut: a.shortcutFor(scZoomFit),
-			Disabled: editing || !hasBook || a.page != browse || (a.mode != pdfMode && layout == notebook.LayoutOutline),
-		},
-		{
+			Disabled: editing,
+		})
+	}
+	if hasBook && a.page == browse && a.mode != pdfMode && layout != notebook.LayoutOutline {
+		items = append(items, command.Item{
 			ID:       "cmd:zoom-reset",
 			Title:    "重置 100% 画布缩放",
 			Detail:   "将画布恢复至 1:1 原始比例",
 			Keywords: "zoom 100 reset actual 重置 缩放 比例",
 			Shortcut: a.shortcutFor(scZoomReset),
-			Disabled: editing || !hasBook || a.page != browse || a.mode == pdfMode || layout == notebook.LayoutOutline,
-		},
-		{
+			Disabled: editing,
+		})
+	}
+	if a.settings.Appearance != "light" {
+		items = append(items, command.Item{
 			ID:       "cmd:theme-light",
 			Title:    "外观主题：浅色",
 			Detail:   "切换为明亮浅色界面",
 			Keywords: "theme appearance light 浅色 主题 外观",
-			Disabled: editing || a.settings.Appearance == "light",
-		},
-		{
+			Disabled: editing,
+		})
+	}
+	if a.settings.Appearance != "dark" {
+		items = append(items, command.Item{
 			ID:       "cmd:theme-dark",
 			Title:    "外观主题：深色",
 			Detail:   "切换为暗夜深色界面",
 			Keywords: "theme appearance dark night 深色 暗色 主题",
-			Disabled: editing || a.settings.Appearance == "dark",
-		},
-		{
+			Disabled: editing,
+		})
+	}
+	if a.settings.Appearance != "" {
+		items = append(items, command.Item{
 			ID:       "cmd:theme-system",
 			Title:    "外观主题：跟随系统",
 			Detail:   "自动跟随操作系统浅色/深色设置",
 			Keywords: "theme appearance system auto 跟随 系统 主题",
-			Disabled: editing || a.settings.Appearance == "",
-		},
-		{
-			ID:       "cmd:import",
-			Title:    "导入笔记或 PDF…",
-			Detail:   "增量导入 .marginpkg、.marginnotes 或 PDF 文档",
-			Keywords: "import open pdf marginnote 导入 笔记",
-			Disabled: !idle || a.store == nil,
-		},
-		{
+			Disabled: editing,
+		})
+	}
+	items = append(items, command.Item{
+		ID:       "cmd:import",
+		Title:    "导入笔记或 PDF…",
+		Detail:   "增量导入 .marginpkg、.marginnotes 或 PDF 文档",
+		Keywords: "import open pdf marginnote 导入 笔记",
+		Disabled: !idle || a.store == nil,
+	})
+	if hasBook && len(a.tree.book.Notes) > 0 {
+		items = append(items, command.Item{
 			ID:       "cmd:export-md",
 			Title:    "导出 Markdown（.zip）…",
 			Detail:   "将当前笔记本与附图打包为 Markdown 归档",
 			Keywords: "export markdown md zip 导出 笔记",
-			Disabled: !idle || !hasBook || len(a.tree.book.Notes) == 0,
-		},
-		{
+			Disabled: !idle,
+		})
+	}
+	items = append(items,
+		command.Item{
 			ID:       "cmd:export-backup",
 			Title:    "导出整库备份…",
 			Detail:   "打包所有笔记本、手写笔迹、PDF 与设置",
 			Keywords: "backup export archive 备份 导出 整库",
 			Disabled: !idle || a.store == nil,
 		},
-		{
+		command.Item{
 			ID:       "cmd:settings",
 			Title:    "打开设置",
 			Detail:   "配置外观、快捷键、存储备份与更新",
@@ -413,14 +448,14 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			Shortcut: a.shortcutFor(scOpenSettings),
 			Disabled: editing,
 		},
-		{
+		command.Item{
 			ID:       "cmd:check-update",
 			Title:    "检查更新",
 			Detail:   "检查 GitHub 最新版本并下载安装",
 			Keywords: "update upgrade version 更新 检查 版本",
 			Disabled: editing || updateBusy,
 		},
-	}...)
+	)
 
 	seenBooks := map[string]bool{a.bookID: true}
 	for _, b := range a.books {
@@ -510,8 +545,9 @@ func (a *workspace) buildPaletteTreeItems(editing bool) (groups, notes []command
 		var title, detail, keywords string
 		if masked {
 			title = strings.TrimSpace(n.Title)
-			if title == "" {
-				title = "未命名笔记（背诵已遮罩）"
+			isUntitled := title == ""
+			if isUntitled {
+				title = a.untitledReciteCue(id, nil, n) + "（背诵遮罩中）"
 			}
 			if n.Page != nil && *n.Page > 0 {
 				detail = fmt.Sprintf("第 %d 页 · 背诵遮罩中", *n.Page)
@@ -521,6 +557,9 @@ func (a *workspace) buildPaletteTreeItems(editing bool) (groups, notes []command
 			var kw strings.Builder
 			kw.WriteString("note 笔记 ")
 			kw.WriteString(strings.ToLower(title))
+			if isUntitled {
+				kw.WriteString(" 未命名 未命名笔记")
+			}
 			for _, tag := range n.Tags {
 				if t := strings.TrimSpace(tag); t != "" {
 					kw.WriteByte(' ')

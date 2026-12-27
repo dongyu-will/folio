@@ -457,8 +457,9 @@ func TestRestoreBackupZIPRollbackAndPreserveBackupOldDir(t *testing.T) {
 			return orig(oldp, newp)
 		}
 		_, _, err := dst.RestoreBackupZIP(zipPath)
-		if err == nil || !strings.Contains(err.Error(), ".mgnote-old-") {
-			t.Fatalf("expected error referencing preserved backupOldDir, got %v", err)
+		var partialRollback *PartialRollbackError
+		if err == nil || !errors.As(err, &partialRollback) || !strings.Contains(partialRollback.BackupDir, ".mgnote-old-") {
+			t.Fatalf("expected *PartialRollbackError referencing preserved backupOldDir, got %v", err)
 		}
 		entries, readErr := os.ReadDir(dstDir)
 		if readErr != nil {
@@ -828,4 +829,72 @@ func TestSameTopicReimportAndLegacyDeletePreserveLocalInk(t *testing.T) {
 			t.Fatalf("expected ink preserved after reopen, got %+v err=%v", reopen, err)
 		}
 	})
+}
+
+func TestInspectBackupZIP(t *testing.T) {
+	src, _, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	validZip := filepath.Join(t.TempDir(), "valid.zip")
+	f, err := os.Create(validZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.ExportBackupZIP(f); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := InspectBackupZIP(validZip)
+	if err != nil {
+		t.Fatalf("InspectBackupZIP valid: %v", err)
+	}
+	if summary.BookCount != 1 || summary.ExportedAt <= 0 || !summary.HasSettings {
+		t.Fatalf("unexpected backup summary: %+v", summary)
+	}
+
+	writeZip := func(name string, files map[string][]byte) string {
+		p := filepath.Join(t.TempDir(), name)
+		zf, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(zf)
+		for k, v := range files {
+			w, err := zw.Create(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(zw.Close(), zf.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	for _, tc := range []struct {
+		name  string
+		files map[string][]byte
+	}{
+		{"missing-index", map[string][]byte{"readme.txt": []byte("not a backup")}},
+		{"corrupt-index", map[string][]byte{"index.json": []byte("{bad")}},
+		{"manifest-mismatch", map[string][]byte{
+			"index.json":       []byte(`{"version":1,"books":[]}`),
+			backupManifestFile: []byte(`{"version":1,"exportedAt":100,"bookCount":2}`),
+		}},
+		{"zipslip", map[string][]byte{
+			"index.json":   []byte(`{"version":1,"books":[]}`),
+			"../evil.json": []byte(`{}`),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := InspectBackupZIP(writeZip(tc.name+".zip", tc.files)); err == nil {
+				t.Fatalf("expected InspectBackupZIP to reject %s", tc.name)
+			}
+		})
+	}
 }

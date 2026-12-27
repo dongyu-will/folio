@@ -98,6 +98,8 @@ var (
 	errArchiveEntryTooLarge = errors.New("压缩包内的单个文件体积超出安全上限，已取消导入")
 	errArchiveTotalTooLarge = errors.New("压缩包解压后的总大小超出安全上限，已取消导入")
 	errArchiveSizeMismatch  = errors.New("压缩包文件大小声明异常或已损坏，已取消导入")
+	// ErrBackupArchiveInImport marks a Folio full-library backup ZIP passed to note import.
+	ErrBackupArchiveInImport = errors.New("这是 Folio 整库备份文件，请使用「从备份恢复」导入")
 )
 
 type boundedReader struct {
@@ -364,6 +366,9 @@ func readMarginNoteWithCtx(ctx context.Context, path, tempDir, ink string, sink 
 
 	dbEntries := listPackageDBEntries(&archive.Reader)
 	if len(dbEntries) == 0 {
+		if isBackupArchive(&archive.Reader) {
+			return nil, nil, nil, ErrBackupArchiveInImport
+		}
 		return nil, nil, nil, errors.New("压缩包缺少可用的 .marginnotes 数据库")
 	}
 
@@ -621,6 +626,22 @@ func detectImportFormat(path string) string {
 		return ".pdf"
 	}
 	return ""
+}
+
+func isBackupArchive(archive *zip.Reader) bool {
+	var hasManifest, hasIndex bool
+	for _, entry := range archive.File {
+		switch filepath.Clean(entry.Name) {
+		case backupManifestFile:
+			hasManifest = true
+		case "index.json":
+			hasIndex = true
+		}
+		if hasManifest && hasIndex {
+			return true
+		}
+	}
+	return false
 }
 
 func listPackageDBEntries(archive *zip.Reader) []*zip.File {

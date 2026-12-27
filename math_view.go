@@ -416,6 +416,8 @@ func renderDisplayCopyButton(p palette, latex string, onCopy func(string)) {
 		s.NoShrink(true), s.Padding(3, 8), s.Radius(6),
 		s.Background(p.badgeBg), s.BorderWidth(1), s.BorderColor(p.rule),
 		s.Hover(s.BorderColor(p.accent.Alpha(.5)), s.Background(p.inputBg)),
+		touchHitSlop(isMobilePlatform(), 44, 24),
+		pressPoseAttr(false),
 	).OnClick(func() {
 		onCopy(src)
 	}).Children(func() {
@@ -727,11 +729,12 @@ func renderFigraBlock(p palette, dsl string, opts richRenderOpts) {
 			})
 		}
 		frame.Children(func() {
-			ui.Box().Style(
-				s.Width(drawW), s.Height(drawH), s.Radius(6),
+			ui.Row().Style(
+				s.Width(drawW), s.Height(drawH), s.Radius(6), s.Gap(6),
 				s.Align(s.Center), s.Justify(s.Center),
 				s.Background(p.ink.Alpha(.03)),
 			).Children(func() {
+				ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(p.quiet), s.NoShrink(true))
 				ui.Text("图表加载中…").Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true))
 			})
 		})
@@ -768,14 +771,18 @@ func formatParamValue(v float64) string {
 	return s
 }
 
-func figraStageHint(st mathfmt.SessionState) string {
+func figraStageHint(st mathfmt.SessionState, touch bool) string {
+	zoomHint := "滚轮缩放"
+	if touch {
+		zoomHint = "双指缩放"
+	}
 	switch {
 	case st.Has3D:
-		return "拖拽旋转 · 滚轮缩放"
+		return "拖拽旋转 · " + zoomHint
 	case st.HasInteractivePoints:
-		return "拖拽点或画布 · 滚轮缩放"
+		return "拖拽点或画布 · " + zoomHint
 	default:
-		return "拖拽平移 · 滚轮缩放"
+		return "拖拽平移 · " + zoomHint
 	}
 }
 
@@ -1016,16 +1023,19 @@ func (a *workspace) figraPreviewView(
 				canReset bool
 				ready    bool
 				touch    bool
+				narrow   bool
 			}
 			bkMemo := ui.NewMemo(func() barKey {
+				w, _, isDark := getDims()
 				st := stateSig.Get()
 				return barKey{
-					dark:     isDarkMemo.Get(),
+					dark:     isDark,
 					has3D:    st.Has3D,
 					hasPts:   st.HasInteractivePoints,
 					canReset: st.CanReset,
 					ready:    sessionActiveSig.Get(),
 					touch:    a.touchUI(),
+					narrow:   w < 500,
 				}
 			})
 			ui.Dynamic(func() {
@@ -1042,7 +1052,9 @@ func (a *workspace) figraPreviewView(
 				ui.Row().Style(s.Height(52), s.Width(s.Fill), s.Padding(0, 16, 0, 16), s.Gap(8), s.Align(s.Center), s.Background(p.surface)).Children(func() {
 					pillButton(p, "返回", icArrowLeft, true, false, onClose)
 					ui.Text("Figra 图表").Style(s.FontSize(13.5), s.FontWeight(650), s.TextColor(p.ink), s.SingleLine(true))
-					ui.Text("· "+figraStageHint(st)).Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true))
+					if !bk.narrow {
+						ui.Text("· "+figraStageHint(st, bk.touch)).Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true))
+					}
 					ui.Box().Style(s.Grow(1), s.MinWidth(0))
 					designToolbarButton(p, icMinus, "缩小图表", btnSz, false, !bk.ready, func() {
 						doZoomCenter(1 / 1.2)
@@ -1102,6 +1114,19 @@ func (a *workspace) figraPreviewView(
 						pal = dark
 					}
 					paintFigraDiagram(pr, rect, fig, pal.ink)
+				}).OnPinch(func(ev ui.Pinch) {
+					if !sessionActiveSig.Peek() || ev.Scale <= 0 {
+						return
+					}
+					fig := renderSig.Peek()
+					if !fig.OK {
+						return
+					}
+					dx, dy, _, ok := screenToFigraCoords(ev.X, ev.Y, canvasEl.Bounds(), fig)
+					if !ok {
+						dx, dy = fig.Width/2, fig.Height/2
+					}
+					worker.Zoom(float64(ev.Scale), dx, dy)
 				}).OnScroll(func(ev ui.ScrollEvent) bool {
 					if !sessionActiveSig.Peek() || ev.DY == 0 {
 						return false
@@ -1172,7 +1197,8 @@ func (a *workspace) figraPreviewView(
 					return !sessionReadySig.Get() && !renderSig.Get().OK
 				})
 				ui.Show(loadingMemo, func() {
-					ui.Column().Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					ui.Row().Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Gap(8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Spinner().Style(s.Width(14), s.Height(14), s.TextColor(func() s.Color { return paletteNow().quiet }), s.NoShrink(true))
 						ui.Text("图表加载中…").Style(s.FontSize(13), s.TextColor(func() s.Color { return paletteNow().quiet }), s.SingleLine(true))
 					})
 				})

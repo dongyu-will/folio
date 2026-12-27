@@ -262,7 +262,16 @@ func TestWorkspaceErrorShakeCounters(t *testing.T) {
 		t.Fatalf("expected discardPrompt=true and discardShakeRun=1, got prompt=%v run=%d", app.discardPrompt, app.discardShakeRun)
 	}
 	app.requestCancelEdit()
-	if app.editing() || app.discardPrompt || app.discardShakeRun != 1 {
-		t.Fatalf("second cancel should close without incrementing shake again: editing=%v prompt=%v run=%d", app.editing(), app.discardPrompt, app.discardShakeRun)
+	if !app.editing() || !app.discardPrompt || app.discardShakeRun != 2 {
+		t.Fatalf("second cancel must keep editor open and shake guard again: editing=%v prompt=%v run=%d", app.editing(), app.discardPrompt, app.discardShakeRun)
+	}
+	app.handleEditEscape()
+	if !app.editing() || app.discardPrompt || app.draftTitle != "新标题" {
+		t.Fatalf("escape while guard active should continue editing without losing draft: editing=%v prompt=%v title=%q", app.editing(), app.discardPrompt, app.draftTitle)
+	}
+	app.requestCancelEdit()
+	app.confirmDiscardEdit()
+	if app.editing() || app.discardPrompt {
+		t.Fatalf("confirmDiscardEdit should exit editing: editing=%v prompt=%v", app.editing(), app.discardPrompt)
 	}
 }

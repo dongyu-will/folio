@@ -1022,3 +1022,103 @@ func TestFriendlyErrorMapsArchiveLimitErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestBatch4BackupArchiveDetectionAndBatchQueue(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	seedBook := notebook.Book{ID: "bk1", Title: "初始", Roots: []string{"n1"}, Notes: []notebook.Note{{ID: "n1", Title: "节点"}}}
+	seedData, err := json.Marshal(notebook.Library{Books: []notebook.Book{seedBook}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(seedDir, "library.json"), seedData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedStore := notebook.NewStore(seedDir)
+	if _, err := seedStore.Read(); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(t.TempDir(), "folio-backup.zip")
+	bf, err := os.Create(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.ExportBackupZIP(bf); err != nil {
+		_ = bf.Close()
+		t.Fatalf("export backup zip: %v", err)
+	}
+	if err := bf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Passing a Folio backup ZIP to store.Import returns ErrBackupArchiveInImport.
+	if _, err := store.Import(backupPath); !errors.Is(err, notebook.ErrBackupArchiveInImport) {
+		t.Fatalf("expected ErrBackupArchiveInImport, got %v", err)
+	}
+	if got := friendlyError(notebook.ErrBackupArchiveInImport); !strings.Contains(got, "从备份恢复") {
+		t.Fatalf("unexpected friendlyError for backup archive: %q", got)
+	}
+
+	// 2. importPathWithOptions surfaces action toast ("立即恢复" on desktop / "前往备份设置" on picked cache).
+	app := &workspace{store: store}
+	uiCh := make(chan func(), 16)
+	app.postUI = func(fn func()) { uiCh <- fn }
+	drain := func() {
+		for {
+			select {
+			case fn := <-uiCh:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+	app.importPathWithOptions(backupPath, false)()
+	if !app.messageError || app.toastActionLabel != "立即恢复" {
+		t.Fatalf("expected desktop backup detection toast with 立即恢复: err=%v msg=%q action=%q", app.messageError, app.message, app.toastActionLabel)
+	}
+	app.editMode = editNote
+	app.restoreBackupFromPath(backupPath)
+	if app.busy || !app.messageError || !strings.Contains(app.message, "请先保存或关闭") {
+		t.Fatalf("expected restoreBackupFromPath blocked while editing: busy=%v err=%v msg=%q", app.busy, app.messageError, app.message)
+	}
+	app.editMode = editNone
+	app.importPathWithOptions(backupPath, true)()
+	if !app.messageError || app.toastActionLabel != "前往备份设置" {
+		t.Fatalf("expected temp-file backup detection toast with 前往备份设置: err=%v msg=%q action=%q", app.messageError, app.message, app.toastActionLabel)
+	}
+
+	// 3. 2-file chooseImport() initializes unified batch queue covering both files.
+	f1 := filepath.Join(t.TempDir(), "a.marginpkg")
+	f2 := filepath.Join(t.TempDir(), "b.marginpkg")
+	app.openImportDialogFn = func(mygo.OpenDialogOptions) ([]string, error) {
+		return []string{f1, f2}, nil
+	}
+	var seen []string
+	var mu sync.Mutex
+	app.importFileFn = func(path string, _ func(notebook.ImportResult)) (notebook.ImportResult, error) {
+		mu.Lock()
+		seen = append(seen, filepath.Base(path))
+		mu.Unlock()
+		return notebook.ImportResult{Added: 1}, nil
+	}
+	app.chooseImport()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		drain()
+		mu.Lock()
+		n := len(seen)
+		mu.Unlock()
+		if n == 2 && !app.busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	drain()
+	if len(seen) != 2 || seen[0] != "a.marginpkg" || seen[1] != "b.marginpkg" {
+		t.Fatalf("expected both picked files imported sequentially, got %v", seen)
+	}
+	if !strings.Contains(app.message, "已导入 2 个文件") {
+		t.Fatalf("expected unified batch summary toast for 2-file pick, got %q", app.message)
+	}
+}

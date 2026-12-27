@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"net/url"
 	"os"
@@ -134,7 +135,18 @@ func main() {
 	var startupErr error
 	settings, err := store.ReadSettings()
 	if err != nil {
-		startupErr = err
+		if errors.Is(err, notebook.ErrSettingsCorrupt) {
+			if _, bkErr := store.BackupCorruptSettings(); bkErr != nil {
+				log.Printf("folio warning: backup corrupt settings.json: %v", bkErr)
+				app.settingsLoadFailed = true
+				startupErr = errors.New("设置文件损坏且无法备份原文件，已暂停保存设置以保护原文件")
+			} else {
+				startupErr = errors.New("设置文件损坏，已恢复默认设置（原文件已另存备份）")
+			}
+		} else {
+			app.settingsLoadFailed = true
+			startupErr = err
+		}
 	}
 	app.settings = settings
 	library, err := store.Read()
