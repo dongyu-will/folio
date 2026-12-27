@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"image"
 	"image/color"
@@ -2689,4 +2690,92 @@ func TestFigraModalBlocksGlobalShortcuts(t *testing.T) {
 	}
 
 	assertReactiveClean(t, tester)
+}
+
+func TestWorkspacePostUIUpdateAndUpdateUI(t *testing.T) {
+	newApp := func() *workspace {
+		return &workspace{
+			rev:       ui.NewSignal[uint64](0),
+			canvasRev: ui.NewSignal[uint64](0),
+			pdfRev:    ui.NewSignal[uint64](0),
+			inkRev:    ui.NewSignal[uint64](0),
+		}
+	}
+	revs := func(a *workspace) [4]uint64 {
+		return [4]uint64{a.rev.Peek(), a.canvasRev.Peek(), a.pdfRev.Peek(), a.inkRev.Peek()}
+	}
+
+	t.Run("neither win nor postUI set", func(t *testing.T) {
+		app := newApp()
+		called := 0
+		if app.postUIUpdate(func() { called++ }) {
+			t.Fatal("expected postUIUpdate to return false when win and postUI are nil")
+		}
+		if called != 0 {
+			t.Fatalf("expected callback not invoked, got %d", called)
+		}
+		app.updateUI(func() { called++ })
+		if called != 0 {
+			t.Fatalf("expected updateUI callback not invoked when win and postUI are nil, got %d", called)
+		}
+		if got := revs(app); got != ([4]uint64{0, 0, 0, 0}) {
+			t.Fatalf("expected notifyAll not called when win and postUI are nil, revs=%v", got)
+		}
+	})
+
+	t.Run("postUI set with callback and nil fn", func(t *testing.T) {
+		app := newApp()
+		posted := 0
+		app.postUI = func(fn func()) {
+			posted++
+			fn()
+		}
+
+		called := 0
+		if !app.postUIUpdate(func() { called++ }) {
+			t.Fatal("expected postUIUpdate to return true when postUI is set")
+		}
+		if posted != 1 || called != 1 {
+			t.Fatalf("expected postUI and callback invoked once, posted=%d called=%d", posted, called)
+		}
+
+		app.updateUI(func() { called++ })
+		if posted != 2 || called != 2 {
+			t.Fatalf("expected updateUI to dispatch and invoke fn, posted=%d called=%d", posted, called)
+		}
+		if got := revs(app); got != ([4]uint64{1, 1, 1, 1}) {
+			t.Fatalf("expected updateUI to notify all channels, revs=%v", got)
+		}
+
+		app.updateUI(nil)
+		if posted != 3 {
+			t.Fatalf("expected updateUI(nil) to still dispatch via postUI, posted=%d", posted)
+		}
+		if got := revs(app); got != ([4]uint64{2, 2, 2, 2}) {
+			t.Fatalf("expected updateUI(nil) to notify all channels, revs=%v", got)
+		}
+	})
+
+	t.Run("win takes precedence over postUI", func(t *testing.T) {
+		app := newApp()
+		postUICalled := 0
+		app.win = &mygo.Window{}
+		app.postUI = func(fn func()) {
+			postUICalled++
+			fn()
+		}
+
+		if !app.postUIUpdate(func() {}) {
+			t.Fatal("expected postUIUpdate to return true when win is set")
+		}
+		if postUICalled != 0 {
+			t.Fatalf("expected win.Update to take precedence over postUI, postUICalled=%d", postUICalled)
+		}
+
+		app.updateUI(func() {})
+		app.updateUI(nil)
+		if postUICalled != 0 {
+			t.Fatalf("expected updateUI to route through win.Update instead of postUI, postUICalled=%d", postUICalled)
+		}
+	})
 }

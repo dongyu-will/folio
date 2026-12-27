@@ -188,3 +188,73 @@ func TestCodebaseInvariants(t *testing.T) {
 		})
 	}
 }
+
+func TestReactiveMotionInvariants(t *testing.T) {
+	fset := token.NewFileSet()
+
+	// 1. actionBarKey in mindmap_canvas_view.go must not re-add continuous camera or screen-space box fields.
+	canvasFile, err := parser.ParseFile(fset, "mindmap_canvas_view.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse mindmap_canvas_view.go: %v", err)
+	}
+	forbiddenKeyFields := map[string]bool{
+		"selectedX": true,
+		"selectedY": true,
+		"selectedW": true,
+		"selectedH": true,
+		"camX":      true,
+		"camY":      true,
+		"camScale":  true,
+	}
+	foundActionBarKey := false
+	ast.Inspect(canvasFile, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != "actionBarKey" {
+			return true
+		}
+		foundActionBarKey = true
+		st, ok := ts.Type.(*ast.StructType)
+		if !ok {
+			t.Fatalf("actionBarKey is not a struct")
+		}
+		for _, field := range st.Fields.List {
+			for _, name := range field.Names {
+				if forbiddenKeyFields[name.Name] {
+					pos := fset.Position(name.Pos())
+					t.Errorf("%s:%d: actionBarKey must not contain continuous coordinate field %q; position overlays via reactive style closures instead", pos.Filename, pos.Line, name.Name)
+				}
+			}
+		}
+		return false
+	})
+	if !foundActionBarKey {
+		t.Fatal("expected type actionBarKey in mindmap_canvas_view.go")
+	}
+
+	// 2. secondPane in pdf_view.go must not re-wrap showNotesPane in ui.Dynamic / ui.DynamicOn.
+	pdfFile, err := parser.ParseFile(fset, "pdf_view.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse pdf_view.go: %v", err)
+	}
+	uiAlias := importAlias(pdfFile, "github.com/egoist/mygo/ui", "ui")
+	foundSecondPane := false
+	ast.Inspect(pdfFile, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+			return true
+		}
+		lhs, ok := assign.Lhs[0].(*ast.Ident)
+		if !ok || lhs.Name != "secondPane" {
+			return true
+		}
+		foundSecondPane = true
+		if exprContainsSelector(assign.Rhs[0], uiAlias, "Dynamic", "DynamicOn") {
+			pos := fset.Position(assign.Pos())
+			t.Errorf("%s:%d: secondPane must not wrap showNotesPane in %s.Dynamic; pass reactive widthFn/heightFn closures instead", pos.Filename, pos.Line, uiAlias)
+		}
+		return false
+	})
+	if !foundSecondPane {
+		t.Fatal("expected secondPane definition in pdf_view.go")
+	}
+}

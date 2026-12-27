@@ -947,16 +947,7 @@ func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 					title string
 					depth int
 				}
-				cands := a.validParentCandidates(a.selected)
-				allParents := make([]parentOption, 0, len(cands)+1)
-				allParents = append(allParents, parentOption{id: "", title: "顶层（无上级）", depth: 0})
-				titleByID := make(map[string]string, len(cands)+1)
-				titleByID[""] = "顶层（无上级）"
-				for _, cid := range cands {
-					title := noteTitle(a.tree.notes[cid])
-					titleByID[cid] = title
-					allParents = append(allParents, parentOption{id: cid, title: title, depth: a.noteDepth(cid)})
-				}
+				const topParentLabel = "顶层（无上级）"
 				parentOpenSig := ui.NewSignal(false)
 				parentQuerySig := ui.NewSignal("")
 				initParent := a.draftParent
@@ -965,13 +956,40 @@ func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 				}
 				parentSelSig := ui.NewSignal(initParent)
 				isParentSelected := ui.NewSelector(parentSelSig)
-				filteredMemo := ui.NewMemoFunc(func() []parentOption {
-					q := strings.ToLower(strings.TrimSpace(parentQuerySig.Get()))
-					if q == "" {
+				noteID := a.selected
+				var allParents []parentOption
+				var parentsLoaded bool
+				var loadedTreeID uint64
+				loadParents := func() []parentOption {
+					if parentsLoaded && loadedTreeID == a.tree.id {
 						return allParents
 					}
+					cands := a.validParentCandidates(noteID)
+					depths := a.noteDepths()
+					allParents = make([]parentOption, 0, len(cands)+1)
+					allParents = append(allParents, parentOption{id: "", title: topParentLabel, depth: 0})
+					for _, cid := range cands {
+						allParents = append(allParents, parentOption{
+							id:    cid,
+							title: noteTitle(a.tree.notes[cid]),
+							depth: depths[cid],
+						})
+					}
+					parentsLoaded = true
+					loadedTreeID = a.tree.id
+					return allParents
+				}
+				filteredMemo := ui.NewMemoFunc(func() []parentOption {
+					if !parentOpenSig.Get() {
+						return nil
+					}
+					opts := loadParents()
+					q := strings.ToLower(strings.TrimSpace(parentQuerySig.Get()))
+					if q == "" {
+						return opts
+					}
 					var out []parentOption
-					for _, opt := range allParents {
+					for _, opt := range opts {
 						if strings.Contains(strings.ToLower(opt.title), q) {
 							out = append(out, opt)
 						}
@@ -998,10 +1016,13 @@ func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 						ui.Row().Style(s.Gap(5), s.Align(s.Center)).Children(func() {
 							ui.Icon(icCardTree).Style(s.Width(14), s.Height(14), s.TextColor(p.secondary), s.NoShrink(true))
 							ui.Text(func() string {
-								if t, ok := titleByID[parentSelSig.Get()]; ok {
-									return t
+								sel := parentSelSig.Get()
+								if sel != "" && sel != a.tree.root {
+									if n, ok := a.tree.notes[sel]; ok {
+										return noteTitle(n)
+									}
 								}
-								return "顶层（无上级）"
+								return topParentLabel
 							}).Style(s.FontSize(12.5), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(min(220, max(1, width-2*pad-120))))
 							ui.Icon(icChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(p.quiet))
 						})
