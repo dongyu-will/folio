@@ -738,42 +738,55 @@ func TestStrokeBoundsCachePerLayerAndAppend(t *testing.T) {
 		t.Fatalf("unexpected cache state after marker append: %+v", cache)
 	}
 
-	// Appending a pen advances only penRev and keeps penResetRev unchanged.
+	// Appending a pen advances only penRev and keeps penResetRev and sliceResetRev unchanged.
 	s3 := append(slices.Clone(s2), inkStroke{Color: "#0A66FF", Width: 3.5, Points: p2Pts})
 	cache.update(s3)
-	if cache.revision != 3 || cache.penRev != 2 || cache.markerRev != 1 || !cache.penAppended || cache.markerAppended || cache.penCount != 2 || cache.markerCount != 1 || cache.penResetRev != 0 {
+	if cache.revision != 3 || cache.penRev != 2 || cache.markerRev != 1 || !cache.penAppended || cache.markerAppended || cache.penCount != 2 || cache.markerCount != 1 || cache.penResetRev != 0 || cache.sliceResetRev != 0 {
 		t.Fatalf("unexpected cache state after second pen append: %+v", cache)
 	}
 
-	// Same-point-slice lasso recolor of pen stroke must advance penRev & penResetRev (non-append) without touching markerRev.
+	// Undoing the trailing pen stroke shrinks len(strokes): markerResetRev stays 0,
+	// but sliceResetRev MUST advance so marker layer invalidates its drawnIndex cursor.
+	sUndo := slices.Clone(s2)
+	cache.update(sUndo)
+	if cache.penResetRev != 1 || cache.markerResetRev != 0 || cache.sliceResetRev != 1 || cache.penAppended || cache.markerAppended {
+		t.Fatalf("tail undo did not advance sliceResetRev properly: %+v", cache)
+	}
+	// Restore s3 via pure tail append: sliceResetRev stays 1.
+	cache.update(s3)
+	if cache.sliceResetRev != 1 || !cache.penAppended {
+		t.Fatalf("re-appending pen after undo should keep sliceResetRev=1: %+v", cache)
+	}
+
+	// Same-point-slice lasso recolor of pen stroke must advance penRev, penResetRev, and sliceResetRev without touching markerRev.
 	s4 := slices.Clone(s3)
 	s4[0].Color = "#DF343B"
 	cache.update(s4)
-	if cache.penRev != 3 || cache.penResetRev != 1 || cache.penAppended || cache.markerRev != 1 || cache.markerResetRev != 0 {
+	if cache.penRev != 5 || cache.penResetRev != 2 || cache.sliceResetRev != 2 || cache.penAppended || cache.markerRev != 1 || cache.markerResetRev != 0 {
 		t.Fatalf("same-slice pen recolor not detected as non-append pen change: %+v", cache)
 	}
 
-	// Same-point-slice lasso recolor of marker stroke must advance markerRev & markerResetRev without touching penRev.
+	// Same-point-slice lasso recolor of marker stroke must advance markerRev, markerResetRev, and sliceResetRev without touching penRev.
 	s5 := slices.Clone(s4)
 	s5[1].Color = "#56B4FF"
 	cache.update(s5)
-	if cache.markerRev != 2 || cache.markerResetRev != 1 || cache.markerAppended || cache.penRev != 3 || cache.penResetRev != 1 {
+	if cache.markerRev != 2 || cache.markerResetRev != 1 || cache.sliceResetRev != 3 || cache.markerAppended || cache.penRev != 5 || cache.penResetRev != 2 {
 		t.Fatalf("same-slice marker recolor not detected as non-append marker change: %+v", cache)
 	}
 
-	// Deleting the marker stroke removes only the marker layer and bumps markerResetRev.
+	// Deleting the marker stroke removes only the marker layer and bumps markerResetRev and sliceResetRev.
 	s6 := []inkStroke{s5[0], s5[2]}
 	cache.update(s6)
-	if cache.markerCount != 0 || cache.penCount != 2 || cache.markerRev != 3 || cache.markerResetRev != 2 || cache.markerAppended {
+	if cache.markerCount != 0 || cache.penCount != 2 || cache.markerRev != 3 || cache.markerResetRev != 2 || cache.sliceResetRev != 4 || cache.markerAppended {
 		t.Fatalf("deleting marker stroke did not update marker layer properly: %+v", cache)
 	}
 
 	// Width change on pen stroke with same Points slice is detected as non-append.
 	s7 := slices.Clone(s6)
 	s7[0].Width = 6
-	penRevBefore, penResetBefore := cache.penRev, cache.penResetRev
+	penRevBefore, penResetBefore, sliceResetBefore := cache.penRev, cache.penResetRev, cache.sliceResetRev
 	cache.update(s7)
-	if cache.penRev != penRevBefore+1 || cache.penResetRev != penResetBefore+1 || cache.penAppended {
+	if cache.penRev != penRevBefore+1 || cache.penResetRev != penResetBefore+1 || cache.sliceResetRev != sliceResetBefore+1 || cache.penAppended {
 		t.Fatalf("width change not detected as non-append: %+v", cache)
 	}
 }

@@ -50,6 +50,7 @@ type strokeBoundsCache struct {
 	penRev         uint64
 	markerResetRev uint64
 	penResetRev    uint64
+	sliceResetRev  uint64
 	markerCount    int
 	penCount       int
 	markerAppended bool
@@ -128,8 +129,12 @@ func (c *strokeBoundsCache) update(strokes []inkStroke) {
 	c.revision++
 	c.markerCount = markerCount
 	c.penCount = penCount
-	c.markerAppended = markerPrefixSame && addedMarkers > 0
-	c.penAppended = penPrefixSame && addedPens > 0
+	pureTailAppend := len(strokes) >= prevLen && markerPrefixSame && penPrefixSame
+	if !pureTailAppend {
+		c.sliceResetRev++
+	}
+	c.markerAppended = pureTailAppend && addedMarkers > 0
+	c.penAppended = pureTailAppend && addedPens > 0
 	if !markerPrefixSame {
 		c.markerResetRev++
 		c.markerRev++
