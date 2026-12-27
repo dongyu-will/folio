@@ -538,6 +538,150 @@ func TestWarmupPeekFigraAndAsyncDeduplication(t *testing.T) {
 	}
 }
 
+func TestAsyncRenderQueueInterleavedFIFOAndCancelIdleWakeup(t *testing.T) {
+	q := newAsyncRenderQueue(
+		newLRU[mathCacheKey, MathLayout](16),
+		newLRU[figraCacheKey, FigraRender](16),
+	)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	var (
+		orderMu sync.Mutex
+		order   []string
+	)
+	record := func(tag string) {
+		orderMu.Lock()
+		order = append(order, tag)
+		orderMu.Unlock()
+	}
+
+	// Block the single worker on an initial math job so subsequent interleaved
+	// math and Figra jobs accumulate in FIFO order before execution begins.
+	_, hit, _ := q.math.enqueue(
+		mathCacheKey{latex: "gate", displayMode: true, fontSizeQ: 160},
+		func(MathLayout) { record("done:gate") },
+		func() MathLayout {
+			close(started)
+			<-release
+			record("run:gate")
+			return MathLayout{OK: true, Width: 1}
+		},
+	)
+	if hit {
+		t.Fatal("expected cache miss for gate job")
+	}
+	<-started
+
+	var (
+		wg               sync.WaitGroup
+		canceledRan      atomic.Bool
+		canceledCallback atomic.Bool
+	)
+	wg.Add(3)
+
+	_, hit, _ = q.figra.enqueue(
+		figraCacheKey{dsl: "figra-1", theme: "light"},
+		func(FigraRender) {
+			defer wg.Done()
+			record("done:figra-1")
+		},
+		func() FigraRender {
+			record("run:figra-1")
+			return FigraRender{OK: true}
+		},
+	)
+	if hit {
+		t.Fatal("expected cache miss for figra-1")
+	}
+
+	_, hit, _ = q.math.enqueue(
+		mathCacheKey{latex: "math-1", displayMode: false, fontSizeQ: 140},
+		func(MathLayout) {
+			defer wg.Done()
+			record("done:math-1")
+		},
+		func() MathLayout {
+			record("run:math-1")
+			return MathLayout{OK: true, Width: 2}
+		},
+	)
+	if hit {
+		t.Fatal("expected cache miss for math-1")
+	}
+
+	_, hit, _ = q.figra.enqueue(
+		figraCacheKey{dsl: "figra-2", theme: "dark"},
+		func(FigraRender) {
+			defer wg.Done()
+			record("done:figra-2")
+		},
+		func() FigraRender {
+			record("run:figra-2")
+			return FigraRender{OK: true}
+		},
+	)
+	if hit {
+		t.Fatal("expected cache miss for figra-2")
+	}
+
+	// Enqueue a tail job and cancel it before the worker pops it so the
+	// skipped-job branch must broadcast idle to wake waitIdle.
+	_, hit, cancelTail := q.math.enqueue(
+		mathCacheKey{latex: "math-canceled-tail", displayMode: true, fontSizeQ: 160},
+		func(MathLayout) { canceledCallback.Store(true) },
+		func() MathLayout {
+			canceledRan.Store(true)
+			return MathLayout{OK: true}
+		},
+	)
+	if hit {
+		t.Fatal("expected cache miss for canceled tail job")
+	}
+	cancelTail()
+	cancelTail() // idempotent
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	idleErr := make(chan error, 1)
+	go func() {
+		idleErr <- q.waitIdle(ctx)
+	}()
+
+	close(release)
+
+	if err := <-idleErr; err != nil {
+		t.Fatalf("waitIdle did not wake after canceled tail job: %v", err)
+	}
+	wg.Wait()
+
+	if canceledRan.Load() {
+		t.Fatal("canceled tail job must not execute render function")
+	}
+	if canceledCallback.Load() {
+		t.Fatal("canceled tail job must not invoke callback")
+	}
+
+	want := []string{
+		"run:gate", "done:gate",
+		"run:figra-1", "done:figra-1",
+		"run:math-1", "done:math-1",
+		"run:figra-2", "done:figra-2",
+	}
+	orderMu.Lock()
+	got := append([]string(nil), order...)
+	orderMu.Unlock()
+	if len(got) != len(want) {
+		t.Fatalf("execution order = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("execution order[%d] = %q, want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
 func TestSessionWorkerCoalescingAndClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
