@@ -3344,6 +3344,84 @@ func TestInkLayerIncrementalRegressionCounts(t *testing.T) {
 	}
 }
 
+func TestPDFThumbnailsUseNightPaperInDarkNightMode(t *testing.T) {
+	wantRGBA := func(c style.Color) color.RGBA {
+		return color.RGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+	}
+	app := &workspace{}
+	book := notebook.Book{
+		ID:        "thumb-night-book",
+		Title:     "夜间缩略图测试",
+		Documents: []notebook.Document{{ID: "doc1", Title: "高数讲义"}},
+	}
+	app.settings.Appearance = "dark"
+	app.settings.PDFNight = true
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.mode = pdfMode
+	app.pdf.thumbsOpen = true
+	app.pdf.counts = map[string]int{"doc1": 2}
+
+	// Narrow bitmap ensures visible letterbox margins inside the loaded thumbnail box.
+	lightImg := image.NewRGBA(image.Rect(0, 0, 40, 160))
+	draw.Draw(lightImg, lightImg.Bounds(), image.NewUniform(color.RGBA{R: 230, G: 230, B: 230, A: 255}), image.Point{}, draw.Src)
+	nightImg := image.NewRGBA(image.Rect(0, 0, 40, 160))
+	draw.Draw(nightImg, nightImg.Bounds(), image.NewUniform(color.RGBA{R: 48, G: 52, B: 60, A: 255}), image.Point{}, draw.Src)
+	lightBmp := ui.NewBitmap(lightImg)
+	nightBmp := ui.NewBitmap(nightImg)
+
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {light: lightBmp, night: nightBmp, count: 2, side: 160, aspect: 4},
+	}
+	// Leave page 2 unloaded (absent from cache & thumbs) to verify loading tile background.
+	app.pdf.thumbs = map[pageRef]renderedPDFPage{}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	defer tester.Close()
+	tester.SetDark(true)
+	settleFrames(tester, time.Second)
+
+	sampleThumbPaper := func(label string) color.RGBA {
+		t.Helper()
+		r, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("missing thumbnail %q", label)
+		}
+		// Button has 4dp padding + 1.5dp border; sample inside the left letterbox / loading box interior.
+		return tester.Image().RGBAAt(int(r.X+10), int(r.Y+14))
+	}
+
+	// 1. Dark mode + PDFNight=true: loaded (letterbox) and unloaded thumbnails use dark.pdfNightPaper.
+	if got := sampleThumbPaper("第 1 页"); got != wantRGBA(dark.pdfNightPaper) {
+		t.Fatalf("dark night loaded thumbnail box = %v, want dark.pdfNightPaper %v", got, wantRGBA(dark.pdfNightPaper))
+	}
+	if got := sampleThumbPaper("第 2 页"); got != wantRGBA(dark.pdfNightPaper) {
+		t.Fatalf("dark night unloaded thumbnail box = %v, want dark.pdfNightPaper %v", got, wantRGBA(dark.pdfNightPaper))
+	}
+
+	// 2. Dark mode + PDFNight=false: thumbnails stay on dark.mediaPaper to match light PDF pages.
+	app.settings.PDFNight = false
+	app.notifyAll()
+	settleFrames(tester, time.Second)
+	if got := sampleThumbPaper("第 1 页"); got != wantRGBA(dark.mediaPaper) {
+		t.Fatalf("dark non-night loaded thumbnail box = %v, want dark.mediaPaper %v", got, wantRGBA(dark.mediaPaper))
+	}
+	if got := sampleThumbPaper("第 2 页"); got != wantRGBA(dark.mediaPaper) {
+		t.Fatalf("dark non-night unloaded thumbnail box = %v, want dark.mediaPaper %v", got, wantRGBA(dark.mediaPaper))
+	}
+
+	// 3. Light mode + PDFNight=true: thumbnails stay on light.mediaPaper.
+	app.settings.Appearance = "light"
+	app.settings.PDFNight = true
+	app.notifyAll()
+	tester.SetDark(false)
+	settleFrames(tester, time.Second)
+	if got := sampleThumbPaper("第 1 页"); got != wantRGBA(light.mediaPaper) {
+		t.Fatalf("light mode loaded thumbnail box = %v, want light.mediaPaper %v", got, wantRGBA(light.mediaPaper))
+	}
+
+	assertReactiveClean(t, tester)
+}
+
 func TestZoomShortcutRoutingPaletteAndTooltips(t *testing.T) {
 	// 1. Verify zoomShortcutTarget across all mode/layout/hasDoc combinations.
 	for _, tc := range []struct {
