@@ -14,6 +14,24 @@ import (
 	"time"
 )
 
+// corruptShardPreservingStat overwrites a book shard with invalid JSON of the
+// exact same byte size and modification time so tests can prove O(1) operations
+// do not read unrelated shards when index.json shard fingerprints still match.
+func corruptShardPreservingStat(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("{"), max(1, int(info.Size())))
+	if err := os.WriteFile(path, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSingleBookOpsDoNotReadUnrelatedShards(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
@@ -43,19 +61,39 @@ func TestSingleBookOpsDoNotReadUnrelatedShards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Corrupt the unrelated book shard on disk. Any operation that calls s.read()
+	// Corrupt the unrelated book shard on disk while preserving its size/mtime
+	// so index.json fingerprints remain in sync. Any operation that calls s.read()
 	// or opens unrelated shards will fail with a JSON unmarshal error.
 	corruptPath := filepath.Join(store.booksDir(), bookFileName(unrelatedBook.ID))
-	if err := os.WriteFile(corruptPath, []byte("{corrupt-json"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	corruptShardPreservingStat(t, corruptPath)
 
 	// Sanity check: full library Read() must fail on the corrupt shard.
 	if _, err := store.Read(); err == nil {
 		t.Fatal("expected full store.Read() to fail on corrupt unrelated shard")
 	}
 
-	// 1. Store.Book reads only the target shard.
+	// 1. ReadStartup reads index summaries and only the active shard.
+	startup, err := store.ReadStartup(targetBook.ID)
+	if err != nil {
+		t.Fatalf("Store.ReadStartup failed with corrupt unrelated shard: %v", err)
+	}
+	if startup.Active == nil || startup.Active.ID != targetBook.ID || len(startup.Books) != 2 {
+		t.Fatalf("unexpected ReadStartup result: %+v", startup)
+	}
+	if startup.Books[0].NoteCount != 2 || !startup.Books[0].PDFsScanned || startup.Books[1].NoteCount != 1 || !startup.Books[1].PDFsScanned {
+		t.Fatalf("unexpected ReadStartup summaries: %+v", startup.Books)
+	}
+	// Topic-ID matching and fallback to first entry both avoid reading unrelated shards.
+	startupTopic, err := store.ReadStartup("topic:topic-target")
+	if err != nil || startupTopic.Active == nil || startupTopic.Active.ID != targetBook.ID {
+		t.Fatalf("ReadStartup topic match failed: %+v, err=%v", startupTopic, err)
+	}
+	startupFallback, err := store.ReadStartup("nonexistent-book")
+	if err != nil || startupFallback.Active == nil || startupFallback.Active.ID != targetBook.ID {
+		t.Fatalf("ReadStartup fallback failed: %+v, err=%v", startupFallback, err)
+	}
+
+	// 2. Store.Book reads only the target shard.
 	gotBook, err := store.Book(targetBook.ID)
 	if err != nil {
 		t.Fatalf("Store.Book failed with corrupt unrelated shard: %v", err)
@@ -134,7 +172,7 @@ func TestSingleBookOpsDoNotReadUnrelatedShards(t *testing.T) {
 		t.Fatalf("unexpected zip entries: %+v", zr.File)
 	}
 
-	// 7. Media-free DeleteNote reads/writes only the target shard and skips full-library GC.
+	// 7. Media-free DeleteNote reads/writes only the target shard and keeps index NoteCount synced.
 	afterDelete, err := store.DeleteNote(targetBook.ID, newNoteID)
 	if err != nil {
 		t.Fatalf("media-free DeleteNote failed with corrupt unrelated shard: %v", err)
@@ -143,8 +181,35 @@ func TestSingleBookOpsDoNotReadUnrelatedShards(t *testing.T) {
 		t.Fatalf("deleted note %q still present in returned book", newNoteID)
 	}
 
-	// 8. RecoverMedia with already-upgraded startup books does zero store reads.
-	changed, err := store.RecoverMedia(t.TempDir(), []Book{renamedBook, unrelatedBook})
+	// 8. Media-note DeleteNote reads/writes only index.json and the target shard, removing unreferenced clip.
+	excerptClip := excerptBook.Notes[indexNote(&excerptBook, excerptID)].Clip
+	if excerptClip == "" {
+		t.Fatal("expected excerpt note to have a persisted clip filename")
+	}
+	if _, err := os.Stat(store.MediaPath(excerptClip)); err != nil {
+		t.Fatalf("expected excerpt clip on disk before delete: %v", err)
+	}
+	afterMediaDelete, err := store.DeleteNote(targetBook.ID, excerptID)
+	if err != nil {
+		t.Fatalf("media-note DeleteNote failed with corrupt unrelated shard: %v", err)
+	}
+	if indexNote(&afterMediaDelete, excerptID) >= 0 {
+		t.Fatalf("deleted excerpt note %q still present", excerptID)
+	}
+	if _, err := os.Stat(store.MediaPath(excerptClip)); !os.IsNotExist(err) {
+		t.Fatalf("expected unreferenced excerpt clip %s to be deleted, stat err=%v", excerptClip, err)
+	}
+	idxAfter, _, err := store.readIndex()
+	if err != nil {
+		t.Fatalf("readIndex after deletes failed: %v", err)
+	}
+	posAfter := slices.IndexFunc(idxAfter.Books, func(e bookEntry) bool { return e.ID == targetBook.ID })
+	if posAfter < 0 || idxAfter.Books[posAfter].NoteCount != 2 || len(idxAfter.Books[posAfter].MediaRefs) != 0 {
+		t.Fatalf("index.json summary out of sync after deletes: %+v", idxAfter.Books[posAfter])
+	}
+
+	// 9. RecoverMedia with already-upgraded startup summaries does zero store reads.
+	changed, err := store.RecoverMedia(t.TempDir(), startup.Books)
 	if err != nil {
 		t.Fatalf("RecoverMedia failed with corrupt unrelated shard: %v", err)
 	}
@@ -415,6 +480,373 @@ func TestMissingBookStatesDistinct(t *testing.T) {
 	}
 }
 
+func TestDeleteNoteMediaPreservesSameBookCrossBookAndInFlight(t *testing.T) {
+	store := NewStore(t.TempDir())
+	if err := os.MkdirAll(store.mediaDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	sameBookClip := strings.Repeat("a", 64) + ".png"
+	crossBookClip := strings.Repeat("b", 64) + ".png"
+	inFlightClip := strings.Repeat("c", 64) + ".png"
+	uniqueClip := strings.Repeat("d", 64) + ".png"
+	for i, name := range []string{sameBookClip, crossBookClip, inFlightClip, uniqueClip} {
+		if err := os.WriteFile(store.MediaPath(name), makePNG(t, 8, 8, uint8(i+1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	book1 := Book{
+		ID:    "b1/t1",
+		Title: "Book 1",
+		Roots: []string{"n-same-1", "n-same-2", "n-cross", "n-inflight", "n-unique"},
+		Notes: []Note{
+			{ID: "n-same-1", Title: "Same 1", Clip: sameBookClip},
+			{ID: "n-same-2", Title: "Same 2", Blocks: []ContentBlock{{Image: sameBookClip}}},
+			{ID: "n-cross", Title: "Cross", Clip: crossBookClip},
+			{ID: "n-inflight", Title: "InFlight", Clip: inFlightClip},
+			{ID: "n-unique", Title: "Unique", Clip: uniqueClip},
+		},
+	}
+	book2 := Book{
+		ID:    "b2/t2",
+		Title: "Book 2",
+		Roots: []string{"o1"},
+		Notes: []Note{
+			{ID: "o1", Title: "Other Cross", Clip: crossBookClip},
+		},
+	}
+	if err := store.writeAllShards(Library{Books: []Book{book1, book2}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt book2's shard on disk (preserving stat) to prove media-note DeleteNote relies on index.json MediaRefs.
+	corruptShardPreservingStat(t, filepath.Join(store.booksDir(), bookFileName(book2.ID)))
+
+	// 1. Same-book shared media is preserved.
+	if _, err := store.DeleteNote(book1.ID, "n-same-1"); err != nil {
+		t.Fatalf("DeleteNote(n-same-1) failed: %v", err)
+	}
+	if _, err := os.Stat(store.MediaPath(sameBookClip)); err != nil {
+		t.Fatalf("same-book shared media should remain on disk: %v", err)
+	}
+
+	// 2. Cross-book shared media is preserved without reading book2's shard.
+	if _, err := store.DeleteNote(book1.ID, "n-cross"); err != nil {
+		t.Fatalf("DeleteNote(n-cross) failed: %v", err)
+	}
+	if _, err := os.Stat(store.MediaPath(crossBookClip)); err != nil {
+		t.Fatalf("cross-book shared media should remain on disk: %v", err)
+	}
+
+	// 3. In-flight media is preserved even when no remaining note references it.
+	store.addInFlightMedia(inFlightClip)
+	defer store.releaseInFlightMedia(inFlightClip)
+	if _, err := store.DeleteNote(book1.ID, "n-inflight"); err != nil {
+		t.Fatalf("DeleteNote(n-inflight) failed: %v", err)
+	}
+	if _, err := os.Stat(store.MediaPath(inFlightClip)); err != nil {
+		t.Fatalf("in-flight media should remain on disk: %v", err)
+	}
+
+	// 4. Unique unreferenced media is deleted.
+	if _, err := store.DeleteNote(book1.ID, "n-unique"); err != nil {
+		t.Fatalf("DeleteNote(n-unique) failed: %v", err)
+	}
+	if _, err := os.Stat(store.MediaPath(uniqueClip)); !os.IsNotExist(err) {
+		t.Fatalf("unique media should be deleted, stat err=%v", err)
+	}
+}
+
+func TestLegacyV1IndexBackfillAndBackupRestore(t *testing.T) {
+	store := NewStore(t.TempDir())
+	if err := os.MkdirAll(store.mediaDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	clipA := strings.Repeat("e", 64) + ".png"
+	if err := os.WriteFile(store.MediaPath(clipA), makePNG(t, 8, 8, 9), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bookA := Book{
+		ID:           "hash-a/topic-a",
+		Title:        "Book A",
+		Source:       "a.marginpkg",
+		MediaVersion: mediaVersion(""),
+		PDFsScanned:  true,
+		Roots:        []string{"n1"},
+		Notes: []Note{
+			{ID: "n1", Title: "A1", Clip: clipA},
+			{ID: "n2", Title: "A2", Blocks: []ContentBlock{{Image: clipA}}},
+		},
+	}
+	bookB := Book{
+		ID:           "hash-b/topic-b",
+		Title:        "Book B",
+		Source:       "b.marginpkg",
+		MediaVersion: mediaVersion(""),
+		PDFsScanned:  false,
+		Roots:        []string{"m1"},
+		Notes:        []Note{{ID: "m1", Title: "B1"}},
+	}
+	if err := store.writeAllShards(Library{Books: []Book{bookA, bookB}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Downgrade index.json to legacy version 1 (no noteCount, pdfsScanned, or mediaRefs).
+	v1Raw := []byte(`{"version":1,"books":[` +
+		`{"id":"hash-a/topic-a","title":"Book A","source":"a.marginpkg","mediaVersion":5,"file":"` + bookFileName(bookA.ID) + `"},` +
+		`{"id":"hash-b/topic-b","title":"Book B","source":"b.marginpkg","mediaVersion":5,"file":"` + bookFileName(bookB.ID) + `"}` +
+		`]}`)
+	if err := WriteFile(store.indexPath(), v1Raw); err != nil {
+		t.Fatal(err)
+	}
+
+	// First ReadStartup triggers one-time summary backfill while keeping version 1.
+	startup, err := store.ReadStartup(bookB.ID)
+	if err != nil {
+		t.Fatalf("ReadStartup on v1 index failed: %v", err)
+	}
+	if startup.Active == nil || startup.Active.ID != bookB.ID {
+		t.Fatalf("expected active bookB, got %+v", startup.Active)
+	}
+	if len(startup.Books) != 2 || startup.Books[0].NoteCount != 2 || !startup.Books[0].PDFsScanned || startup.Books[1].NoteCount != 1 || startup.Books[1].PDFsScanned {
+		t.Fatalf("unexpected backfilled summaries: %+v", startup.Books)
+	}
+	idxData, err := os.ReadFile(store.indexPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idx libraryIndex
+	if err := json.Unmarshal(idxData, &idx); err != nil {
+		t.Fatal(err)
+	}
+	if idx.Version != 1 || !indexSummariesComplete(idx) || !slices.Equal(idx.Books[0].MediaRefs, []string{clipA}) {
+		t.Fatalf("index.json not backfilled cleanly at version 1: %+v", idx)
+	}
+
+	// Subsequent ReadStartup uses the summary fast path even if bookB's shard is corrupted.
+	if err := os.WriteFile(filepath.Join(store.booksDir(), bookFileName(bookB.ID)), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	startupFast, err := store.ReadStartup(bookA.ID)
+	if err != nil || startupFast.Active == nil || startupFast.Active.ID != bookA.ID {
+		t.Fatalf("ReadStartup summary fast path failed: %+v, err=%v", startupFast, err)
+	}
+
+	// Restore bookB shard so we can test round-trip ExportBackupZIP + RestoreBackupZIP.
+	if err := store.writeBook(bookB); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(t.TempDir(), "backup.zip")
+	f, err := os.Create(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ExportBackupZIP(f); err != nil {
+		f.Close()
+		t.Fatalf("ExportBackupZIP failed: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restoredStore := NewStore(t.TempDir())
+	restoredLib, _, err := restoredStore.RestoreBackupZIP(backupPath)
+	if err != nil {
+		t.Fatalf("RestoreBackupZIP failed: %v", err)
+	}
+	if len(restoredLib.Books) != 2 {
+		t.Fatalf("expected 2 restored books, got %d", len(restoredLib.Books))
+	}
+	restoredIdxData, err := os.ReadFile(restoredStore.indexPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restoredIdx libraryIndex
+	if err := json.Unmarshal(restoredIdxData, &restoredIdx); err != nil {
+		t.Fatal(err)
+	}
+	if restoredIdx.Version != 1 || !indexSummariesComplete(restoredIdx) {
+		t.Fatalf("restored index.json should remain version 1 with complete summaries: %+v", restoredIdx)
+	}
+	restoredStartup, err := restoredStore.ReadStartup(bookA.ID)
+	if err != nil || restoredStartup.Active == nil || restoredStartup.Active.ID != bookA.ID || restoredStartup.Books[0].NoteCount != 2 {
+		t.Fatalf("ReadStartup after RestoreBackupZIP failed: %+v, err=%v", restoredStartup, err)
+	}
+}
+
+func TestDeleteNoteFailClosedOnWriteIndexFailureAndStaleMediaRefs(t *testing.T) {
+	t.Run("writeIndex failure in-process and across fresh Store preserves live media", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(dir)
+		clipPNG := makePNG(t, 10, 10, 7)
+
+		bookA := Book{ID: "a/t1", Title: "Book A", Roots: []string{"a1"}, Notes: []Note{{ID: "a1", Title: "A1"}}}
+		bookB := Book{ID: "b/t2", Title: "Book B", Roots: []string{"b1"}, Notes: []Note{{ID: "b1", Title: "B1"}}}
+		if err := store.writeAllShards(Library{Books: []Book{bookA, bookB}}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Add excerpt with clipPNG to Book A (succeeds cleanly).
+		updatedA, noteA1, err := store.AddExcerptNote(bookA.ID, ExcerptNoteInput{Title: "A Clip 1", ClipPNG: clipPNG})
+		if err != nil {
+			t.Fatalf("AddExcerptNote(A1) failed: %v", err)
+		}
+		_, noteA2, err := store.AddExcerptNote(bookA.ID, ExcerptNoteInput{Title: "A Clip 2", ClipPNG: clipPNG})
+		if err != nil {
+			t.Fatalf("AddExcerptNote(A2) failed: %v", err)
+		}
+		sharedClip := updatedA.Notes[indexNote(&updatedA, noteA1)].Clip
+		if sharedClip == "" {
+			t.Fatal("expected persisted clip filename")
+		}
+
+		// Add excerpt with the SAME clipPNG to Book B, but fail writeIndex after writeBook succeeds!
+		// Now Book B's shard on disk references sharedClip, while index.json's MediaRefs for Book B is stale/empty.
+		store.writeIndexFn = func(string, []byte) error { return errors.New("simulated writeIndex disk full") }
+		if _, _, err := store.AddExcerptNote(bookB.ID, ExcerptNoteInput{Title: "B Clip", ClipPNG: clipPNG}); err == nil {
+			t.Fatal("expected AddExcerptNote(B) to fail when writeIndex fails")
+		}
+		store.writeIndexFn = nil
+
+		// 1. Delete noteA1 in the same Store (indexSummariesDirty == true): sharedClip must survive.
+		if _, err := store.DeleteNote(bookA.ID, noteA1); err != nil {
+			t.Fatalf("DeleteNote(noteA1) failed: %v", err)
+		}
+		if _, err := os.Stat(store.MediaPath(sharedClip)); err != nil {
+			t.Fatalf("live media %s deleted after writeIndex failure (in-process): %v", sharedClip, err)
+		}
+
+		// 2. Open a fresh Store (simulating process restart without in-memory dirty flag) and delete noteA2.
+		// Book B's shard stat drifted from index.json, so DeleteNote must read Book B's real shard and keep sharedClip!
+		freshStore := NewStore(dir)
+		if _, err := freshStore.DeleteNote(bookA.ID, noteA2); err != nil {
+			t.Fatalf("DeleteNote(noteA2) on fresh Store failed: %v", err)
+		}
+		if _, err := os.Stat(freshStore.MediaPath(sharedClip)); err != nil {
+			t.Fatalf("live media %s deleted across restart when Book B index MediaRefs was stale: %v", sharedClip, err)
+		}
+	})
+
+	t.Run("drifted corrupt unrelated shard fails closed without deleting media", func(t *testing.T) {
+		store := NewStore(t.TempDir())
+		if err := os.MkdirAll(store.mediaDir(), 0700); err != nil {
+			t.Fatal(err)
+		}
+		clip := strings.Repeat("f", 64) + ".png"
+		if err := os.WriteFile(store.MediaPath(clip), makePNG(t, 8, 8, 3), 0600); err != nil {
+			t.Fatal(err)
+		}
+		bookA := Book{ID: "a/t1", Title: "Book A", Roots: []string{"n1"}, Notes: []Note{{ID: "n1", Title: "N1", Clip: clip}}}
+		bookB := Book{ID: "b/t2", Title: "Book B", Roots: []string{"m1"}, Notes: []Note{{ID: "m1", Title: "M1"}}}
+		if err := store.writeAllShards(Library{Books: []Book{bookA, bookB}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Overwrite bookB with corrupt JSON of a different size (simulating out-of-band drift + corruption).
+		if err := os.WriteFile(filepath.Join(store.booksDir(), bookFileName(bookB.ID)), []byte("{corrupt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DeleteNote(bookA.ID, "n1"); err != nil {
+			t.Fatalf("DeleteNote should still succeed when unrelated shard is corrupt: %v", err)
+		}
+		// Fail-closed: since bookB drifted and could not be read, clip must NOT be deleted.
+		if _, err := os.Stat(store.MediaPath(clip)); err != nil {
+			t.Fatalf("expected fail-closed GC to preserve media %s when drifted shard is unreadable, err=%v", clip, err)
+		}
+	})
+
+	t.Run("RestoreBackupZIP rebuilds stale MediaRefs before DeleteNote", func(t *testing.T) {
+		srcDir := t.TempDir()
+		srcStore := NewStore(srcDir)
+		if err := os.MkdirAll(srcStore.mediaDir(), 0700); err != nil {
+			t.Fatal(err)
+		}
+		sharedClip := strings.Repeat("9", 64) + ".png"
+		if err := os.WriteFile(srcStore.MediaPath(sharedClip), makePNG(t, 8, 8, 4), 0600); err != nil {
+			t.Fatal(err)
+		}
+		bookA := Book{ID: "a/t1", Title: "Book A", Roots: []string{"a1"}, Notes: []Note{{ID: "a1", Title: "A1", Clip: sharedClip}}}
+		bookB := Book{ID: "b/t2", Title: "Book B", Roots: []string{"b1"}, Notes: []Note{{ID: "b1", Title: "B1", Clip: sharedClip}}}
+		if err := srcStore.writeAllShards(Library{Books: []Book{bookA, bookB}}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Craft a backup ZIP whose index.json claims version 1 + summaryReady:true but omits Book B's MediaRefs.
+		backupPath := filepath.Join(t.TempDir(), "stale-refs-backup.zip")
+		f, err := os.Create(backupPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		staleIdx := makeIndex([]Book{bookA, bookB})
+		staleIdx.Books[1].MediaRefs = nil
+		idxBytes, err := json.Marshal(staleIdx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeZipBytes(zw, "index.json", idxBytes, zip.Deflate, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range []Book{bookA, bookB} {
+			bBytes, err := json.Marshal(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeZipBytes(zw, "books/"+bookFileName(b.ID), bBytes, zip.Deflate, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mediaBytes, err := os.ReadFile(srcStore.MediaPath(sharedClip))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeZipBytes(zw, "media/"+sharedClip, mediaBytes, zip.Store, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		dstStore := NewStore(t.TempDir())
+		if _, _, err := dstStore.RestoreBackupZIP(backupPath); err != nil {
+			t.Fatalf("RestoreBackupZIP failed: %v", err)
+		}
+		// Delete Book A's note: Book B's live reference must have been rebuilt and preserved.
+		if _, err := dstStore.DeleteNote(bookA.ID, "a1"); err != nil {
+			t.Fatalf("DeleteNote after restore failed: %v", err)
+		}
+		if _, err := os.Stat(dstStore.MediaPath(sharedClip)); err != nil {
+			t.Fatalf("live media %s deleted after restoring backup with stale MediaRefs: %v", sharedClip, err)
+		}
+	})
+}
+
+func TestReadStartupPreservesIntegrityErrors(t *testing.T) {
+	// 1. Corrupt index.json -> ErrStoreIntegrity.
+	store1 := NewStore(t.TempDir())
+	if err := os.WriteFile(store1.indexPath(), []byte("{broken-index"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store1.ReadStartup(""); !errors.Is(err, ErrStoreIntegrity) {
+		t.Fatalf("expected ErrStoreIntegrity for corrupt index.json, got %v", err)
+	}
+
+	// 2. Corrupt active book shard -> ErrStoreIntegrity.
+	store2 := NewStore(t.TempDir())
+	bookA := Book{ID: "a/t1", Title: "A", Roots: []string{"n1"}, Notes: []Note{{ID: "n1", Title: "N1"}}}
+	bookB := Book{ID: "b/t2", Title: "B", Roots: []string{"m1"}, Notes: []Note{{ID: "m1", Title: "M1"}}}
+	if err := store2.writeAllShards(Library{Books: []Book{bookA, bookB}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store2.booksDir(), bookFileName(bookA.ID)), []byte("{broken-shard"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store2.ReadStartup(bookA.ID); !errors.Is(err, ErrStoreIntegrity) {
+		t.Fatalf("expected ErrStoreIntegrity for corrupt active shard, got %v", err)
+	}
+}
+
 func TestSaveDocumentPageSidecarPersistenceAndNoShardRewrite(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
@@ -480,7 +912,7 @@ func TestSaveDocumentPageSidecarPersistenceAndNoShardRewrite(t *testing.T) {
 		t.Fatalf("unexpected reading_state.json content: %+v", state)
 	}
 
-	// Verify both Store.Book and Store.Read overlay the sidecar position on current and fresh Store instances.
+	// Verify Store.Book, Store.Read, and Store.ReadStartup overlay the sidecar position on current and fresh Store instances.
 	for _, st := range []*Store{store, NewStore(dir)} {
 		gotBook, err := st.Book(book.ID)
 		if err != nil {
@@ -495,6 +927,13 @@ func TestSaveDocumentPageSidecarPersistenceAndNoShardRewrite(t *testing.T) {
 		}
 		if len(gotLib.Books) != 1 || len(gotLib.Books[0].Documents) != 1 || gotLib.Books[0].Documents[0].LastPage != 12 {
 			t.Fatalf("Store.Read LastPage = %+v, want 12", gotLib.Books)
+		}
+		gotStartup, err := st.ReadStartup(book.ID)
+		if err != nil {
+			t.Fatalf("Store.ReadStartup failed: %v", err)
+		}
+		if gotStartup.Active == nil || len(gotStartup.Active.Documents) != 1 || gotStartup.Active.Documents[0].LastPage != 12 {
+			t.Fatalf("Store.ReadStartup LastPage = %+v, want 12", gotStartup.Active)
 		}
 	}
 
@@ -647,5 +1086,109 @@ func TestDeleteBookPrunesReadingStateAndConcurrentSave(t *testing.T) {
 	if _, err := os.Stat(store.readingStatePath()); !errors.Is(err, os.ErrNotExist) {
 		raw, _ := os.ReadFile(store.readingStatePath())
 		t.Fatalf("expected reading_state.json removed after deleting all books, stat err=%v content=%s", err, raw)
+	}
+}
+
+func TestIndexFailureReportsCommittedNote(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if err := s.writeAllShards(Library{Books: []Book{{ID: "a", Title: "A"}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	diskErr := errors.New("index write failed")
+	s.writeIndexFn = func(string, []byte) error { return diskErr }
+	checkWarning := func(err error) {
+		t.Helper()
+		if !errors.Is(err, ErrIndexAfterCommit) || !errors.Is(err, diskErr) || !s.indexSummariesDirty {
+			t.Fatalf("expected committed write with stale summary, got %v", err)
+		}
+	}
+	book, id, err := s.AddNote("a", "", "one", "test")
+	checkWarning(err)
+	if id == "" || indexNote(&book, id) < 0 {
+		t.Fatal("missing committed note ID")
+	}
+	startup, err := NewStore(s.dir).ReadStartup("a")
+	if err != nil || startup.Active == nil || startup.Books[0].NoteCount != 1 || indexNote(startup.Active, id) < 0 {
+		t.Fatalf("reopened note or count missing: %+v %v", startup, err)
+	}
+	book, excerpt, err := s.AddExcerptNote("a", ExcerptNoteInput{ClipPNG: makePNG(t, 12, 12, 1)})
+	checkWarning(err)
+	pos := indexNote(&book, excerpt)
+	if excerpt == "" || pos < 0 {
+		t.Fatal("missing committed excerpt")
+	}
+	if _, err := os.Stat(s.MediaPath(book.Notes[pos].Clip)); err != nil {
+		t.Fatal(err)
+	}
+	book, err = s.DeleteNote("a", id)
+	checkWarning(err)
+	if indexNote(&book, id) >= 0 {
+		t.Fatal("deleted note still present in returned book")
+	}
+	s.writeIndexFn = nil
+	if _, err := s.RenameBook("a", "updated"); err != nil {
+		t.Fatal(err)
+	}
+	idx, _, err := s.readIndex()
+	if err != nil || idx.Books[0].NoteCount != 1 || len(idx.Books[0].MediaRefs) != 1 {
+		t.Fatalf("summary not repaired on next write: %+v %v", idx, err)
+	}
+	if _, _, err := s.AddNote("missing", "", "test", ""); err == nil || errors.Is(err, ErrIndexAfterCommit) {
+		t.Fatalf("uncommitted write misreported: %v", err)
+	}
+}
+
+func TestLegacyShardFilenameSurvivesSummaryRebuild(t *testing.T) {
+	files := map[string][]byte{
+		"index.json":        []byte(`{"version":1,"books":[{"id":"a","file":"legacy.json"}]}`),
+		"books/legacy.json": []byte(`{"id":"a","title":"Legacy"}`),
+	}
+	for _, source := range []string{"startup", "restore"} {
+		t.Run(source, func(t *testing.T) {
+			s := NewStore(t.TempDir())
+			if source == "restore" {
+				if _, _, err := s.RestoreBackupZIP(makeBackupZip(t, files)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.MkdirAll(s.booksDir(), 0700); err != nil {
+					t.Fatal(err)
+				}
+				for name, data := range files {
+					if err := WriteFile(filepath.Join(s.dir, name), data); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for range 2 {
+				if _, err := NewStore(s.dir).ReadStartup("a"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, id, err := s.AddNote("a", "", "one", "text")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.SaveNote("a", id, "edited", "text"); err != nil {
+				t.Fatal(err)
+			}
+			other := filepath.Join(t.TempDir(), "other.pdf")
+			if err := os.WriteFile(other, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			result, err := s.Import(other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.DeleteBook(result.BookID); err != nil {
+				t.Fatal(err)
+			}
+			idx, lib, err := validateStoreDirectory(s.dir)
+			if err != nil || len(idx.Books) != 1 || idx.Books[0].File != "legacy.json" ||
+				idx.Books[0].ShardSize == 0 || idx.Books[0].NoteCount != 1 ||
+				len(lib.Books[0].Notes) != 1 || lib.Books[0].Notes[0].Title != "edited" {
+				t.Fatalf("lost validated shard binding or edits: %+v %v", idx, err)
+			}
+		})
 	}
 }

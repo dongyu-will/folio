@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"log"
+	"maps"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -46,7 +49,8 @@ const (
 type workspace struct {
 	store              *notebook.Store
 	win                *mygo.Window
-	books              []notebook.Book
+	books              []notebook.BookSummary
+	loadedBooks        map[string]notebook.Book
 	tree               noteTree
 	settings           notebook.Settings
 	preferencesOpen    bool
@@ -56,6 +60,8 @@ type workspace struct {
 
 	bookID, scope, selected, query string
 	bookChoice                     string
+	bookLoadGen                    uint64
+	loadBookFn                     func(string) (notebook.Book, error)
 	activeTrail                    []string
 	page                           screen
 	editMode                       editorMode
@@ -1054,39 +1060,42 @@ func (a *workspace) closeFigraPreview() {
 	a.notify()
 }
 
-func (a *workspace) setLibrary(library notebook.Library, preferred string) {
-	a.books = library.Books
-	a.invalidateSearch()
+func (a *workspace) resolveBookIndex(preferred string) int {
 	if preferred == "" {
 		preferred = a.bookID
 	}
-	i := slices.IndexFunc(a.books, func(b notebook.Book) bool { return b.ID == preferred })
+	i := slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == preferred })
 	if i < 0 {
 		if preferredTopic := notebook.BookTopicID(preferred); preferredTopic != "" {
-			i = slices.IndexFunc(a.books, func(b notebook.Book) bool { return notebook.BookTopicID(b.ID) == preferredTopic })
+			i = slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return notebook.BookTopicID(b.ID) == preferredTopic })
 		}
 	}
 	if i < 0 && len(a.books) > 0 {
 		i = 0
 	}
-	if i < 0 {
-		a.bookID, a.bookChoice, a.scope, a.selected, a.query = "", "", "", "", ""
-		a.activeTrail = nil
-		a.clearMediaCache()
-		a.clearActiveMediaDims()
-		a.cardMenuOpen = false
-		a.pdfHighlightNoteID = ""
-		a.pdfTOCOpen = false
-		a.preview = ""
-		a.figraPreview = ""
-		a.tree = noteTree{}
-		a.invalidateReciteCache()
-		a.loadDrawing("")
-		a.resetPDF(nil)
-		a.page = browse
-		return
-	}
-	book := a.books[i]
+	return i
+}
+
+func (a *workspace) clearActiveBook() {
+	a.bookLoadGen++
+	a.bookID, a.bookChoice, a.scope, a.selected, a.query = "", "", "", "", ""
+	a.activeTrail = nil
+	a.clearMediaCache()
+	a.clearActiveMediaDims()
+	a.cardMenuOpen = false
+	a.pdfHighlightNoteID = ""
+	a.pdfTOCOpen = false
+	a.preview = ""
+	a.figraPreview = ""
+	a.tree = noteTree{}
+	a.invalidateReciteCache()
+	a.loadDrawing("")
+	a.resetPDF(nil)
+	a.page = browse
+}
+
+func (a *workspace) setActiveBook(book notebook.Book) {
+	a.bookLoadGen++
 	a.bookChoice = book.ID
 	a.tree = buildTree(book)
 	a.invalidateReciteCache()
@@ -1136,15 +1145,148 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 	}
 }
 
-func (a *workspace) replaceBook(book notebook.Book) {
-	if i := slices.IndexFunc(a.books, func(b notebook.Book) bool { return b.ID == book.ID }); i >= 0 {
-		a.books[i] = book
+func (a *workspace) setStartupLibrary(startup notebook.StartupLibrary) {
+	a.bookLoadGen++
+	a.books = startup.Books
+	a.loadedBooks = nil
+	a.invalidateSearch()
+	if startup.Active == nil {
+		a.clearActiveBook()
+		return
+	}
+	a.setActiveBook(*startup.Active)
+}
+
+func (a *workspace) setLibrary(library notebook.Library, preferred string) {
+	a.bookLoadGen++
+	a.books = notebook.BookSummaries(library.Books)
+	if (a.store == nil || !a.store.HasPersistedIndex()) && len(library.Books) > 0 {
+		loaded := make(map[string]notebook.Book, len(library.Books))
+		for _, b := range library.Books {
+			loaded[b.ID] = b
+		}
+		a.loadedBooks = loaded
 	} else {
-		a.books = append(a.books, book)
+		a.loadedBooks = nil
+	}
+	a.invalidateSearch()
+	i := a.resolveBookIndex(preferred)
+	if i < 0 {
+		a.clearActiveBook()
+		return
+	}
+	a.setActiveBook(library.Books[i])
+}
+
+func (a *workspace) loadBookFromStore(store *notebook.Store, targetID string, loadFn func(string) (notebook.Book, error)) (notebook.Book, error) {
+	if loadFn != nil {
+		return loadFn(targetID)
+	}
+	return store.Book(targetID)
+}
+
+func (a *workspace) selectBook(preferred string) bool {
+	return a.selectBookWithCallback(preferred, nil)
+}
+
+func (a *workspace) selectBookWithCallback(preferred string, onLoaded func()) bool {
+	if preferred == "" {
+		return false
+	}
+	i := slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == preferred })
+	if i < 0 {
+		if preferredTopic := notebook.BookTopicID(preferred); preferredTopic != "" {
+			i = slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return notebook.BookTopicID(b.ID) == preferredTopic })
+		}
+	}
+	if i < 0 {
+		return false
+	}
+	targetID := a.books[i].ID
+	if targetID == a.bookID {
+		a.bookLoadGen++
+		a.bookChoice = targetID
+		if onLoaded != nil {
+			onLoaded()
+		}
+		return true
+	}
+	if a.store == nil {
+		cached, found := a.loadedBooks[targetID]
+		if !found {
+			return false
+		}
+		a.invalidateSearch()
+		a.setActiveBook(cached)
+		if onLoaded != nil {
+			onLoaded()
+		}
+		return true
+	}
+	applyLoaded := func(loaded notebook.Book, err error) bool {
+		if err != nil {
+			if a.loadedBooks != nil && !errors.Is(err, notebook.ErrStoreIntegrity) && !errors.Is(err, os.ErrNotExist) {
+				if cached, found := a.loadedBooks[targetID]; found {
+					loaded = cached
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			a.bookChoice = a.bookID
+			a.showError(err)
+			return false
+		}
+		if idx := slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == targetID }); idx >= 0 {
+			a.books[idx] = loaded.Summary()
+		}
+		a.invalidateSearch()
+		a.setActiveBook(loaded)
+		if onLoaded != nil {
+			onLoaded()
+		}
+		return true
+	}
+	if a.hasUI() {
+		a.bookChoice = targetID
+		a.bookLoadGen++
+		gen := a.bookLoadGen
+		store := a.store
+		loadFn := a.loadBookFn
+		go func() {
+			a.flushPendingPDFPageSave()
+			loaded, err := a.loadBookFromStore(store, targetID, loadFn)
+			a.updateUI(func() {
+				if a.bookLoadGen != gen || a.editing() {
+					return
+				}
+				if !slices.ContainsFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == targetID }) {
+					a.bookChoice = a.bookID
+					return
+				}
+				applyLoaded(loaded, err)
+			})
+		}()
+		return true
+	}
+	a.flushPendingPDFPageSave()
+	loaded, err := a.loadBookFromStore(a.store, targetID, a.loadBookFn)
+	return applyLoaded(loaded, err)
+}
+
+func (a *workspace) replaceBook(book notebook.Book) {
+	summary := book.Summary()
+	if i := slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == book.ID }); i >= 0 {
+		a.books[i] = summary
+	} else {
+		a.books = append(a.books, summary)
+	}
+	if a.store == nil && a.loadedBooks != nil {
+		a.loadedBooks[book.ID] = book
 	}
 	a.invalidateSearch()
 	if a.bookID == "" {
-		a.setLibrary(notebook.Library{Books: a.books}, book.ID)
+		a.setActiveBook(book)
 		return
 	}
 	if a.bookID == book.ID {
@@ -1152,6 +1294,26 @@ func (a *workspace) replaceBook(book notebook.Book) {
 		a.tree = buildTree(book)
 		a.invalidateReciteCache()
 	}
+}
+
+type librarySnapshot struct {
+	books       []notebook.BookSummary
+	loadedBooks map[string]notebook.Book
+	active      *notebook.Book
+	bookID      string
+}
+
+func (a *workspace) snapshotLibrary() librarySnapshot {
+	snap := librarySnapshot{
+		books:       slices.Clone(a.books),
+		loadedBooks: maps.Clone(a.loadedBooks),
+		bookID:      a.bookID,
+	}
+	if a.bookID != "" {
+		active := a.tree.book
+		snap.active = &active
+	}
+	return snap
 }
 
 func (a *workspace) firstNote() string {
@@ -1813,7 +1975,7 @@ func (a *workspace) ensureReactive() {
 	a.sigBookChoice = bindStr(a.bookChoice, func() string { return a.bookChoice }, func(v string) {
 		a.bookChoice = v
 		if !a.editing() && v != a.bookID {
-			a.setLibrary(notebook.Library{Books: a.books}, v)
+			a.selectBook(v)
 		}
 	})
 	a.sigQuery = bindStr(a.query, func() string { return a.query }, func(v string) { a.query = v })
@@ -2191,40 +2353,41 @@ func (a *workspace) restoreSessionState(raw []byte) {
 	if err := json.Unmarshal(raw, &state); err != nil || state.BookID == "" {
 		return
 	}
-	if !slices.ContainsFunc(a.books, func(b notebook.Book) bool { return b.ID == state.BookID }) {
+	if !slices.ContainsFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == state.BookID }) {
 		return
 	}
-	a.setLibrary(notebook.Library{Books: a.books}, state.BookID)
-	if state.Scope != "" {
-		if _, ok := a.tree.notes[state.Scope]; ok {
-			a.scope = state.Scope
-		}
-	}
-	if state.Selected != "" {
-		if _, ok := a.tree.notes[state.Selected]; ok {
-			if a.tree.validTrail(state.ActiveTrail, state.Selected) {
-				a.setNoteWithTrail(state.Selected, state.ActiveTrail)
-			} else {
-				a.setNote(state.Selected)
+	a.selectBookWithCallback(state.BookID, func() {
+		if state.Scope != "" {
+			if _, ok := a.tree.notes[state.Scope]; ok {
+				a.scope = state.Scope
 			}
 		}
-	}
-	if state.Query != "" {
-		a.query = state.Query
-		a.invalidateSearch()
-	}
-	if state.PDFDocument != "" && slices.ContainsFunc(a.tree.book.Documents, func(d notebook.Document) bool { return d.ID == state.PDFDocument }) {
-		a.setPDFDocument(state.PDFDocument)
-		if state.PDFPage >= 0 {
-			a.setPDFPage(state.PDFPage)
+		if state.Selected != "" {
+			if _, ok := a.tree.notes[state.Selected]; ok {
+				if a.tree.validTrail(state.ActiveTrail, state.Selected) {
+					a.setNoteWithTrail(state.Selected, state.ActiveTrail)
+				} else {
+					a.setNote(state.Selected)
+				}
+			}
 		}
-	}
-	switch state.Mode {
-	case splitMode:
-		a.setMode(splitMode)
-	case pdfMode:
-		a.setMode(pdfMode)
-	case canvasMode:
-		a.setMode(canvasMode)
-	}
+		if state.Query != "" {
+			a.query = state.Query
+			a.invalidateSearch()
+		}
+		if state.PDFDocument != "" && slices.ContainsFunc(a.tree.book.Documents, func(d notebook.Document) bool { return d.ID == state.PDFDocument }) {
+			a.setPDFDocument(state.PDFDocument)
+			if state.PDFPage >= 0 {
+				a.setPDFPage(state.PDFPage)
+			}
+		}
+		switch state.Mode {
+		case splitMode:
+			a.setMode(splitMode)
+		case pdfMode:
+			a.setMode(pdfMode)
+		case canvasMode:
+			a.setMode(canvasMode)
+		}
+	})
 }

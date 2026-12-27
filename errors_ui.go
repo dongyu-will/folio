@@ -57,6 +57,9 @@ func friendlyError(err error) string {
 	if err == nil {
 		return ""
 	}
+	if errors.Is(err, notebook.ErrIndexAfterCommit) {
+		return notebook.ErrIndexAfterCommit.Error()
+	}
 	if errors.Is(err, context.Canceled) {
 		return "已取消操作"
 	}

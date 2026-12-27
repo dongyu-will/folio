@@ -690,7 +690,7 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 			a.trackUI()
 			count := 0
 			for _, book := range a.books {
-				count += len(book.Notes)
+				count += book.NoteCount
 			}
 			usage := fmt.Sprintf("%d 本笔记本 · %d 条笔记", len(a.books), count)
 			if a.storageBytes > 0 {
@@ -814,12 +814,9 @@ func (a *workspace) renameBook(title string) {
 	a.work(func() func() {
 		book, err := a.store.RenameBook(bookID, trimmed)
 		return func() {
-			if err != nil {
-				a.showError(err)
-				return
+			if a.acceptBookWrite(book, err) && err == nil {
+				a.showMessage("已重命名笔记本", false)
 			}
-			a.replaceBook(book)
-			a.showMessage("已重命名笔记本", false)
 		}
 	})
 }

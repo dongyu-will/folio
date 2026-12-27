@@ -696,18 +696,23 @@ func TestWave3ImportQueueCancelAndEditingGuard(t *testing.T) {
 	beforeBookID := app.bookID
 	beforeBooks := slices.Clone(app.books)
 	beforeBooksCount := len(beforeBooks)
+	previewBooks := make([]notebook.Book, 0, len(beforeBooks)+1)
+	for _, b := range beforeBooks {
+		previewBooks = append(previewBooks, notebook.Book{ID: b.ID, Title: b.Title})
+	}
+	previewBooks = append(previewBooks, notebook.Book{
+		ID:    "preview-cancel",
+		Title: "预览取消",
+		Roots: []string{"pn1"},
+		Notes: []notebook.Note{{ID: "pn1", Title: "预览"}},
+	})
 	started := make(chan struct{})
 	release := make(chan struct{})
 	app.importFileFn = func(path string, preview func(notebook.ImportResult)) (notebook.ImportResult, error) {
 		if preview != nil {
 			preview(notebook.ImportResult{
-				Library: notebook.Library{Books: append(slices.Clone(beforeBooks), notebook.Book{
-					ID:    "preview-cancel",
-					Title: "预览取消",
-					Roots: []string{"pn1"},
-					Notes: []notebook.Note{{ID: "pn1", Title: "预览"}},
-				})},
-				BookID: "preview-cancel",
+				Library: notebook.Library{Books: slices.Clone(previewBooks)},
+				BookID:  "preview-cancel",
 			})
 		}
 		close(started)

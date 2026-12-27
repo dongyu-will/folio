@@ -564,7 +564,7 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	changed, err := store.RecoverMedia(pkgDir, preLib.Books)
+	changed, err := store.RecoverMedia(pkgDir, BookSummaries(preLib.Books))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +575,7 @@ func TestImportV5MetadataRectsLayoutBlocksGhostsAndRecoverUpgrade(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	changedAgain, err := store.RecoverMedia(pkgDir, upgradedLib.Books)
+	changedAgain, err := store.RecoverMedia(pkgDir, BookSummaries(upgradedLib.Books))
 	if err != nil {
 		t.Fatal(err)
 	}

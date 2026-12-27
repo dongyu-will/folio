@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -161,6 +162,75 @@ func BenchmarkSingleBookOps(b *testing.B) {
 			if _, err := store.ExportMarkdownZIPWithStats(target.ID, io.Discard); err != nil {
 				b.Fatal(err)
 			}
+		}
+	})
+}
+
+func BenchmarkStartupAndMediaDelete(b *testing.B) {
+	const (
+		numBooks     = 50
+		notesPerBook = 1000
+	)
+
+	b.Run("StoreRead_50x1000", func(b *testing.B) {
+		store, _ := seedBenchmarkLibrary(b, numBooks, notesPerBook)
+		b.ResetTimer()
+		for range b.N {
+			if _, err := store.Read(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("ReadStartup_50x1000", func(b *testing.B) {
+		store, target := seedBenchmarkLibrary(b, numBooks, notesPerBook)
+		b.ResetTimer()
+		for range b.N {
+			if _, err := store.ReadStartup(target.ID); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("DeleteNoteWithMedia_50x1000", func(b *testing.B) {
+		store, target := seedBenchmarkLibrary(b, numBooks, notesPerBook)
+		if err := os.MkdirAll(store.mediaDir(), 0700); err != nil {
+			b.Fatal(err)
+		}
+		clipName := strings.Repeat("f", 64) + ".png"
+		clipBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}
+		target.Notes[1].Clip = clipName
+		if err := store.writeBook(target); err != nil {
+			b.Fatal(err)
+		}
+		idx, _, err := store.readIndex()
+		if err != nil {
+			b.Fatal(err)
+		}
+		idx.Books[0] = makeBookEntry(target)
+		if err := store.writeIndex(idx); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(store.MediaPath(clipName), clipBytes, 0600); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for range b.N {
+			if _, err := store.DeleteNote(target.ID, "n1"); err != nil {
+				b.Fatal(err)
+			}
+			b.StopTimer()
+			if err := store.writeBook(target); err != nil {
+				b.Fatal(err)
+			}
+			idx.Books[0] = makeBookEntry(target)
+			if err := store.writeIndex(idx); err != nil {
+				b.Fatal(err)
+			}
+			if err := os.WriteFile(store.MediaPath(clipName), clipBytes, 0600); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
 		}
 	})
 }

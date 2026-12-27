@@ -283,7 +283,7 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 			return ImportResult{}, err
 		}
 	}
-	_, library, err := s.readIndexAndLibraryLocked()
+	prevIndex, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		releaseDoc()
 		if created {
@@ -306,7 +306,7 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 		}
 	}
 	library.Books = append(library.Books, book)
-	if err := s.writeAllShards(library, map[string]bool{book.ID: true}); err != nil {
+	if _, err := s.writeAllShardsTracked(prevIndex, library, map[string]bool{book.ID: true}); err != nil {
 		releaseDoc()
 		if created {
 			s.cleanupCreatedDocuments([]string{doc.ID}, library.Books[:len(library.Books)-1])
