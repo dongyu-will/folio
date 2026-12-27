@@ -54,40 +54,44 @@ type inkLayers struct {
 }
 
 type drawingState struct {
-	data             notebook.Drawing
-	loadErr          error
-	saveFailed       bool
-	undo             []notebook.Drawing
-	redo             []notebook.Drawing
-	historyGen       uint64
-	gesture          inkGesture
-	lasso            []inkPoint
-	selected         []int
-	tool             inkTool
-	color            int
-	penWidth         float32
-	penColor         int
-	markerColor      int
-	penSavedWidth    float32
-	markerWidth      float32
-	lastEraser       inkTool
-	lastWriteTool    inkTool
-	stylusDetected   bool
-	penOnlyTouch     bool
-	gestureLockHold  bool
-	shapeOff         bool
-	dockOpen         bool
-	pdfDockCollapsed bool
-	toolPrefs        bool
-	penBrowseMode    bool
-	strokeConsumed   bool
-	canvas           inkLayers
-	pdf              inkLayers
-	shapeSnapAt      time.Time
-	shapeSnapKey     string
-	shapeSnapPoints  []inkPoint
-	shapeSnapWidth   float32
-	shapeCancel      func()
+	data                notebook.Drawing
+	loadErr             error
+	saveFailed          bool
+	undo                []notebook.Drawing
+	redo                []notebook.Drawing
+	historyGen          uint64
+	gesture             inkGesture
+	lasso               []inkPoint
+	selected            []int
+	tool                inkTool
+	color               int
+	penWidth            float32
+	penColor            int
+	markerColor         int
+	penSavedWidth       float32
+	markerWidth         float32
+	lastEraser          inkTool
+	lastWriteTool       inkTool
+	stylusDetected      bool
+	penOnlyTouch        bool
+	gestureLockHold     bool
+	shapeOff            bool
+	dockOpen            bool
+	pdfDockCollapsed    bool
+	toolPrefs           bool
+	penBrowseMode       bool
+	strokeConsumed      bool
+	canvas              inkLayers
+	pdf                 inkLayers
+	shapeSnapAt         time.Time
+	shapeSnapKey        string
+	shapeSnapPoints     []inkPoint
+	shapeSnapWidth      float32
+	shapeCancel         func()
+	excerptTargetParent string
+	excerptTargetSet    bool
+	excerptChildMode    bool
+	excerptLastNoteID   string
 }
 
 func (d *drawingState) canvasToolActive() bool {
@@ -861,7 +865,9 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 			s.Align(s.Center), s.Gap(10), trFloatingBarStatic,
 		).Children(func() {
 			a.renderInkRetryPills(p)
-			if d.toolPrefs {
+			if mode != canvasMode && d.tool == excerptTool {
+				a.excerptTargetStrip(p, width)
+			} else if d.toolPrefs {
 				a.penOptions(p, width)
 			}
 			ui.Row().Style(
@@ -905,6 +911,8 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 							if tool == penTool || tool == markerTool {
 								d.lastWriteTool = tool
 								d.syncBrushForTool(tool)
+							} else if tool == excerptTool {
+								a.initExcerptTarget()
 							}
 						}
 						a.notify()
@@ -1270,5 +1278,280 @@ func (a *workspace) penOptions(p palette, paneWidth float32) {
 			ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
 		}
 		ui.Row().Style(s.Gap(gap), s.Align(s.Center)).Children(weights)
+	})
+}
+
+type excerptParentOption struct {
+	id    string
+	title string
+	depth int
+}
+
+const excerptTopLevelLabel = "顶层（无上级）"
+
+func (a *workspace) defaultExcerptParentID() string {
+	parentID := a.selected
+	if parentID == a.tree.root {
+		parentID = ""
+	}
+	if parentID != "" {
+		if _, ok := a.tree.notes[parentID]; !ok {
+			parentID = ""
+		}
+	}
+	if parentID == "" && a.scope != "" && a.scope != a.tree.root {
+		if _, ok := a.tree.notes[a.scope]; ok {
+			parentID = a.scope
+		}
+	}
+	return parentID
+}
+
+func (a *workspace) initExcerptTarget() {
+	a.drawing.excerptTargetParent = a.defaultExcerptParentID()
+	a.drawing.excerptTargetSet = true
+	a.drawing.excerptLastNoteID = ""
+}
+
+func (a *workspace) resolvedExcerptParentID() string {
+	if !a.drawing.excerptTargetSet {
+		return a.defaultExcerptParentID()
+	}
+	id := a.drawing.excerptTargetParent
+	if id == "" || id == a.tree.root {
+		return ""
+	}
+	if _, ok := a.tree.notes[id]; !ok {
+		return ""
+	}
+	return id
+}
+
+func (a *workspace) setExcerptTargetParent(id string) {
+	if id == a.tree.root {
+		id = ""
+	}
+	if id != "" {
+		if _, ok := a.tree.notes[id]; !ok {
+			id = ""
+		}
+	}
+	a.drawing.excerptTargetParent = id
+	a.drawing.excerptTargetSet = true
+}
+
+func (a *workspace) setExcerptChildMode(child bool) {
+	if a.drawing.excerptChildMode == child {
+		return
+	}
+	a.drawing.excerptChildMode = child
+	if child {
+		candidate := a.drawing.excerptLastNoteID
+		if candidate == "" || candidate == a.tree.root {
+			candidate = a.selected
+		}
+		if candidate != "" && candidate != a.tree.root {
+			if _, ok := a.tree.notes[candidate]; ok {
+				a.drawing.excerptTargetParent = candidate
+				a.drawing.excerptTargetSet = true
+			}
+		}
+	}
+	hapticSelection()
+	a.notify()
+}
+
+func (a *workspace) excerptTargetStrip(p palette, paneWidth float32) {
+	d := &a.drawing
+	touch := a.touchUI()
+
+	allParents := make([]excerptParentOption, 0, len(a.tree.order)+1)
+	allParents = append(allParents, excerptParentOption{id: "", title: excerptTopLevelLabel, depth: 0})
+	titleByID := make(map[string]string, len(a.tree.order)+1)
+	titleByID[""] = excerptTopLevelLabel
+	for _, cid := range a.tree.order {
+		if cid == "" || cid == a.tree.root {
+			continue
+		}
+		title := noteTitle(a.tree.notes[cid])
+		titleByID[cid] = title
+		allParents = append(allParents, excerptParentOption{id: cid, title: title, depth: a.noteDepth(cid)})
+	}
+
+	curParent := a.resolvedExcerptParentID()
+	parentOpenSig := ui.NewSignal(false)
+	parentQuerySig := ui.NewSignal("")
+	parentSelSig := ui.NewSignal(curParent)
+	isParentSelected := ui.NewSelector(parentSelSig)
+	filteredMemo := ui.NewMemoFunc(func() []excerptParentOption {
+		q := strings.ToLower(strings.TrimSpace(parentQuerySig.Get()))
+		if q == "" {
+			return allParents
+		}
+		var out []excerptParentOption
+		for _, opt := range allParents {
+			if strings.Contains(strings.ToLower(opt.title), q) {
+				out = append(out, opt)
+			}
+		}
+		return out
+	}, slices.Equal)
+
+	stripH, pillH, padX, gap := float32(38), float32(26), float32(10), float32(8)
+	fontSize := float32(12)
+	if touch {
+		stripH, pillH, padX, gap = 44, 32, 12, 8
+		fontSize = 12.5
+	}
+	stack := paneWidth < 340 || (touch && paneWidth < 400)
+	showPrefix := paneWidth >= 420 && !stack
+	titleMaxW := clamp(paneWidth-260, 72, 180)
+	if stack {
+		titleMaxW = clamp(paneWidth-96, 80, 220)
+	}
+	popW := min(float32(280), max(float32(200), paneWidth-24))
+
+	dir := s.Direction(s.Horizontal)
+	radius := float32(99)
+	padAttr := s.Padding(0, padX)
+	heightAttr := s.Height(stripH)
+	if stack {
+		dir = s.Direction(s.Vertical)
+		radius = 14
+		padAttr = s.Padding(6, 10)
+		heightAttr = s.MinHeight(stripH)
+		gap = 6
+	}
+
+	modePill := func(key, title, tip string, active bool, onClick func()) {
+		var stateAttr s.Attr
+		fg := p.secondary
+		weight := 500
+		if active {
+			fg = p.accent
+			weight = 550
+			stateAttr = s.Of(
+				s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+				s.Checked(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
+			)
+		} else {
+			stateAttr = s.Of(
+				s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+				s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+			)
+		}
+		ui.ButtonBase().Key(key).Style(
+			s.Height(pillH), s.Padding(0, 10), s.Radius(99),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.TextColor(fg), stateAttr,
+			touchHitSlop(touch, 44, pillH), pressPoseAttr(false),
+		).Label(title).Tooltip(tip).FocusRingColor(p.accent).Selected(active).OnClick(onClick).Children(func() {
+			ui.Text(title).Style(s.FontSize(fontSize), s.FontWeight(weight), s.SingleLine(true))
+		})
+	}
+
+	ui.Row().Key("excerpt-target-strip").Style(
+		dir, heightAttr, padAttr, s.Radius(radius), s.Gap(gap), s.Align(s.Center), s.Justify(s.Center),
+		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+		s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
+		trFloatingBarStatic,
+	).Children(func() {
+		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+			ui.Icon(icFolder).Style(s.Width(15), s.Height(15), s.TextColor(p.secondary), s.NoShrink(true))
+			if showPrefix {
+				ui.Text("摘录至").Style(s.FontSize(fontSize), s.FontWeight(500), s.TextColor(p.secondary), s.SingleLine(true))
+			}
+			targetBtn := ui.ButtonBase().Key("excerpt-target-btn").Style(
+				s.Height(pillH), s.Padding(0, 10), s.Radius(99),
+				s.Background(p.tint), s.TextColor(p.accent),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.Hover(s.Background(p.tintBorder.Alpha(.45))),
+				s.Pressed(s.Background(p.tintBorder.Alpha(.65))),
+				touchHitSlop(touch, 44, pillH), pressPoseAttr(false),
+			).Label("选择摘录目标分组").Tooltip("切换摘录归属分组").FocusRingColor(p.accent).OnClick(func() {
+				next := !parentOpenSig.Peek()
+				if next {
+					parentQuerySig.Set("")
+				}
+				parentOpenSig.Set(next)
+			})
+			targetBtn.Children(func() {
+				ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+					ui.Text(func() string {
+						if t, ok := titleByID[parentSelSig.Get()]; ok {
+							return t
+						}
+						return excerptTopLevelLabel
+					}).Style(s.FontSize(fontSize), s.FontWeight(550), s.TextColor(p.accent), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(titleMaxW))
+					ui.Icon(icChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(p.accent), s.NoShrink(true))
+				})
+			})
+			ui.PopoverBase(targetBtn, parentOpenSig, func(panel ui.Element) {
+				panel.Key("excerpt-target-popover").Style(
+					s.Width(popW), s.MaxHeight(300), s.Radius(10), s.Overflow(s.Clip),
+					s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+					s.Shadow(
+						s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+						s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -6, Color: p.shadow},
+					),
+					trPopover,
+				)
+				rowH := float32(32)
+				if touch {
+					rowH = 40
+				}
+				ui.Column().Style(s.Width(s.Fill), s.MaxHeight(300)).Children(func() {
+					ui.Box().Style(s.Width(s.Fill), s.Padding(8), s.NoShrink(true)).Children(func() {
+						ui.SearchField(parentQuerySig).Placeholder("搜索目标分组…").Label("搜索目标分组").
+							Style(s.Width(s.Fill), s.Height(32), s.Radius(7), s.FontSize(12.5),
+								s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink))
+					})
+					horizontalRule(p)
+					ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+						ui.Box().Style(s.Width(s.Fill), s.Padding(16), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							ui.Text("无匹配分组").Style(s.FontSize(12.5), s.TextColor(p.quiet))
+						})
+					})
+					list := ui.List(filteredMemo, func(opt excerptParentOption) string { return opt.id }, func(opt excerptParentOption, _ ui.ListRow) {
+						padLeft := float32(10 + min(opt.depth, 5)*14)
+						ui.ButtonBase().Key("ex-parent-"+opt.id).Label(opt.title).Style(
+							s.Width(s.Fill), s.Height(rowH), s.Padding(0, 10, 0, padLeft), s.Align(s.Center), s.Gap(6),
+							s.Hover(s.Background(p.hover)),
+							s.Pressed(s.Background(p.pressed)),
+							s.Dynamic(func() s.Attr {
+								if isParentSelected.Is(opt.id) {
+									return s.Of(s.Background(p.tint), s.TextColor(p.accent))
+								}
+								return s.Of(s.TextColor(p.ink))
+							}),
+						).FocusRingColor(p.accent).OnClick(func() {
+							a.setExcerptTargetParent(opt.id)
+							parentSelSig.Set(opt.id)
+							parentOpenSig.Set(false)
+							hapticSelection()
+							a.notify()
+						}).Children(func() {
+							ui.Icon(icFolder).Style(s.Width(14), s.Height(14), s.NoShrink(true))
+							ui.Text(opt.title).Style(s.FontSize(12.5), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+							ui.Show(func() bool { return isParentSelected.Is(opt.id) }, func() {
+								ui.Icon(icCheck).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+							})
+						})
+					})
+					list.RowHeight(rowH).Key("excerpt-parent-list").Label("摘录目标分组列表").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MaxHeight(240))
+				})
+			})
+		})
+		if !stack {
+			ui.Box().Style(s.Width(1), s.Height(16), s.Background(p.rule))
+		}
+		ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+			modePill("excerpt-mode-sibling", "同级追加", "连续摘录追加为当前目标分组的同级子卡片", !d.excerptChildMode, func() {
+				a.setExcerptChildMode(false)
+			})
+			modePill("excerpt-mode-child", "缩进子级", "下一次摘录缩进为最新摘录卡片的子级", d.excerptChildMode, func() {
+				a.setExcerptChildMode(true)
+			})
+		})
 	})
 }

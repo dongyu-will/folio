@@ -234,11 +234,12 @@ func (a *workspace) dockBottomReserve() float32 {
 	if a.mode == pdfMode || a.mode == splitMode {
 		dockVisible = !(a.drawing.pdfDockCollapsed && a.drawing.tool == panTool)
 	}
+	hasStrip := a.drawing.toolPrefs || (a.mode != canvasMode && a.drawing.tool == excerptTool)
 	if a.touchUI() {
 		if !dockVisible {
 			return 84
 		}
-		if a.drawing.toolPrefs {
+		if hasStrip {
 			if a.mode == splitMode || (a.lastViewW > 0 && a.lastViewW < 430) {
 				return 176
 			}
@@ -249,7 +250,7 @@ func (a *workspace) dockBottomReserve() float32 {
 	if !dockVisible {
 		return 72
 	}
-	if a.drawing.toolPrefs {
+	if hasStrip {
 		return 128
 	}
 	return 96

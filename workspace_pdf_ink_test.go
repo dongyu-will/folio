@@ -2887,3 +2887,196 @@ func TestBatch3PDFInkAndStylusUX(t *testing.T) {
 
 	assertReactiveClean(t, tester)
 }
+
+func TestExcerptTargetParentPinningAndStrip(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	tmpPDF := filepath.Join(t.TempDir(), "线性代数讲义.pdf")
+	if err := os.WriteFile(tmpPDF, []byte("%PDF-1.7\n%%EOF\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Import(tmpPDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, ch3, err := store.AddNote(res.BookID, "", "第三章 特征值与特征向量", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, ch4, err := store.AddNote(res.BookID, "", "第四章 二次型", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.setNote(ch3)
+	docID := app.tree.book.Documents[0].ID
+	app.mode = pdfMode
+	pageImage := image.NewRGBA(image.Rect(0, 0, 420, 600))
+	draw.Draw(pageImage, pageImage.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, draw.Src)
+	pageBmp := ui.NewBitmap(pageImage)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docID, 0}: {light: pageBmp, night: pageBmp, raster: pageImage, count: 12},
+	}
+
+	tester := ui.NewTester(app.view, 1200, 820)
+	tester.Frame()
+
+	// 1. Before activating excerptTool, the floating target strip must be hidden.
+	if _, ok := tester.Find("选择摘录目标分组"); ok {
+		t.Fatal("expected excerpt target strip hidden before activating excerptTool")
+	}
+	if _, ok := tester.Find("同级追加"); ok {
+		t.Fatal("expected placement toggle hidden before activating excerptTool")
+	}
+
+	// 2. Activating excerptTool shows the floating strip initialized from a.selected ("ch3").
+	if err := tester.Click("框选摘录"); err != nil {
+		t.Fatalf("click 框选摘录: %v", err)
+	}
+	if app.drawing.tool != excerptTool {
+		t.Fatalf("expected excerptTool, got %v", app.drawing.tool)
+	}
+	if _, ok := tester.Find("选择摘录目标分组"); !ok {
+		t.Fatal("expected excerpt target strip button visible when excerptTool active")
+	}
+	if !tester.HasText("第三章 特征值与特征向量") {
+		t.Fatalf("expected pinned parent title on floating strip, texts=%v", tester.Texts())
+	}
+	if !tester.Checked("同级追加") || tester.Checked("缩进子级") {
+		t.Fatalf("expected 同级追加 selected by default, sibling=%v child=%v", tester.Checked("同级追加"), tester.Checked("缩进子级"))
+	}
+
+	dragBox := func(y0, y1 float32) {
+		t.Helper()
+		sheet, ok := tester.Find("PDF 原页与留白")
+		if !ok {
+			t.Fatal("PDF page sheet missing")
+		}
+		tester.FingerDown(ui.Point{X: sheet.X + 70, Y: sheet.Y + y0})
+		tester.FingerMove(ui.Point{X: sheet.X + 170, Y: sheet.Y + (y0+y1)/2})
+		tester.FingerMove(ui.Point{X: sheet.X + 260, Y: sheet.Y + y1})
+		tester.FingerUp(ui.Point{X: sheet.X + 260, Y: sheet.Y + y1})
+		tester.Frame()
+	}
+
+	// 3. Three consecutive box drags in pdfMode create 3 sibling children under ch3.
+	dragBox(80, 140)
+	dragBox(160, 220)
+	dragBox(240, 300)
+
+	ch3Children := app.tree.notes[ch3].Children
+	if len(ch3Children) != 3 {
+		t.Fatalf("expected 3 sibling children under ch3, got %d (%v)", len(ch3Children), ch3Children)
+	}
+	for _, cid := range ch3Children {
+		if app.tree.parent[cid] != ch3 {
+			t.Fatalf("expected excerpt %q parent=%q, got %q", cid, ch3, app.tree.parent[cid])
+		}
+		if len(app.tree.notes[cid].Children) != 0 {
+			t.Fatalf("expected sibling excerpt %q to have 0 children, got %v", cid, app.tree.notes[cid].Children)
+		}
+	}
+	if !tester.HasText("已摘录至「第三章 特征值与特征向量」") || !tester.HasText("分屏查看") {
+		t.Fatalf("expected destination-aware toast with 分屏查看, texts=%v", tester.Texts())
+	}
+
+	// 4. Switching target parent via the searchable strip popover updates the label and routes the next excerpt without leaving pdfMode.
+	if err := tester.Click("选择摘录目标分组"); err != nil {
+		t.Fatalf("click 选择摘录目标分组: %v", err)
+	}
+	if err := tester.Click("搜索目标分组"); err != nil {
+		t.Fatalf("click 搜索目标分组: %v", err)
+	}
+	tester.Type("二次型")
+	tester.Frame()
+	if err := tester.Click("第四章 二次型"); err != nil {
+		t.Fatalf("click 第四章 二次型 in popover: %v", err)
+	}
+	if app.mode != pdfMode {
+		t.Fatalf("expected to stay in pdfMode after picking parent, got %v", app.mode)
+	}
+	if app.resolvedExcerptParentID() != ch4 {
+		t.Fatalf("expected pinned parent %q, got %q", ch4, app.resolvedExcerptParentID())
+	}
+	if !tester.HasText("第四章 二次型") {
+		t.Fatalf("expected strip to show new parent 第四章 二次型, texts=%v", tester.Texts())
+	}
+
+	dragBox(320, 380)
+	ch4Children := app.tree.notes[ch4].Children
+	if len(ch4Children) != 1 {
+		t.Fatalf("expected 1 excerpt under ch4, got %d (%v)", len(ch4Children), ch4Children)
+	}
+	ex4ID := ch4Children[0]
+	if !tester.HasText("已摘录至「第四章 二次型」") {
+		t.Fatalf("expected toast naming 第四章 二次型, texts=%v", tester.Texts())
+	}
+
+	// 5. Toggling to 缩进子级 routes the next excerpt under the most recent excerpt and updates the displayed parent label.
+	if err := tester.Click("缩进子级"); err != nil {
+		t.Fatalf("click 缩进子级: %v", err)
+	}
+	if !app.drawing.excerptChildMode || !tester.Checked("缩进子级") {
+		t.Fatal("expected 缩进子级 active")
+	}
+	if app.resolvedExcerptParentID() != ex4ID {
+		t.Fatalf("expected child mode target parent to switch to latest excerpt %q, got %q", ex4ID, app.resolvedExcerptParentID())
+	}
+	ex4Title := noteTitle(app.tree.notes[ex4ID])
+	if !tester.HasText(ex4Title) {
+		t.Fatalf("expected strip label to display latest excerpt %q, texts=%v", ex4Title, tester.Texts())
+	}
+
+	dragBox(400, 460)
+	ex4Kids := app.tree.notes[ex4ID].Children
+	if len(ex4Kids) != 1 {
+		t.Fatalf("expected 1 nested child under %q, got %v", ex4ID, ex4Kids)
+	}
+	ex5ID := ex4Kids[0]
+	if app.resolvedExcerptParentID() != ex5ID {
+		t.Fatalf("expected child mode target parent to advance to %q, got %q", ex5ID, app.resolvedExcerptParentID())
+	}
+
+	// 6. Switch back to 同级追加 and verify splitMode also keeps siblings under the pinned target.
+	if err := tester.Click("同级追加"); err != nil {
+		t.Fatalf("click 同级追加: %v", err)
+	}
+	app.setMode(splitMode)
+	tester.Frame()
+	if _, ok := tester.Find("选择摘录目标分组"); !ok {
+		t.Fatal("expected excerpt target strip visible in splitMode")
+	}
+	dragBox(90, 150)
+	dragBox(170, 230)
+	if len(app.tree.notes[ex5ID].Children) != 2 {
+		t.Fatalf("expected 2 sibling children under %q in splitMode, got %v", ex5ID, app.tree.notes[ex5ID].Children)
+	}
+
+	// 7. Narrow width & Dark mode parity.
+	tester.SetDark(true)
+	tester.Resize(320, 760)
+	tester.Frame()
+	if _, ok := tester.Find("选择摘录目标分组"); !ok {
+		t.Fatal("expected excerpt target strip visible in narrow dark mode")
+	}
+	tester.SetDark(false)
+	tester.Resize(1200, 820)
+	tester.Frame()
+
+	// 8. Switching away to panTool or penTool closes the floating strip.
+	if err := tester.Click("浏览与选择"); err != nil {
+		t.Fatalf("click 浏览与选择: %v", err)
+	}
+	if _, ok := tester.Find("选择摘录目标分组"); ok {
+		t.Fatal("expected excerpt target strip hidden after switching to panTool")
+	}
+	if err := tester.Click("钢笔"); err != nil {
+		t.Fatalf("click 钢笔: %v", err)
+	}
+	if _, ok := tester.Find("选择摘录目标分组"); ok {
+		t.Fatal("expected excerpt target strip hidden after switching to penTool")
+	}
+
+	assertReactiveClean(t, tester)
+}
