@@ -10,14 +10,17 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 )
 
 const (
-	userNotePrefix  = "user-"
-	topicBookPrefix = "topic:"
+	userNotePrefix       = "user-"
+	topicBookPrefix      = "topic:"
+	readingStateFileName = "reading_state.json"
+	readingStateVersion  = 1
 )
 
 // ErrStoreIntegrity marks missing, corrupted, or mismatched local store metadata/shards.
@@ -40,13 +43,42 @@ type bookEntry struct {
 	File         string `json:"file"`
 }
 
+type documentReadingPos struct {
+	LastPage          int   `json:"lastPage"`
+	LastPageUpdatedAt int64 `json:"lastPageUpdatedAt"`
+}
+
+type readingStateFile struct {
+	Version int                                      `json:"version"`
+	Books   map[string]map[string]documentReadingPos `json:"books,omitempty"`
+}
+
+type readingStateCache struct {
+	valid   bool
+	exists  bool
+	size    int64
+	modTime time.Time
+	state   readingStateFile
+}
+
+type validatedShardBinding struct {
+	file    string
+	size    int64
+	modTime time.Time
+	docs    map[string]documentReadingPos
+}
+
 type Store struct {
 	dir               string
 	mu                sync.Mutex
 	rev               uint64
+	shardCache        map[string]validatedShardBinding
 	settingsMu        sync.Mutex
 	drawingMu         sync.Mutex
 	drawingJournals   map[string]drawingJournal
+	readingMu         sync.Mutex
+	readingState      readingStateCache
+	readingEpoch      atomic.Uint64
 	inkRenderer       string
 	inFlightMu        sync.Mutex
 	inFlightMedia     map[string]int
@@ -66,10 +98,11 @@ func NewStore(dir string) *Store {
 
 func (s *Store) SetInkRenderer(path string) { s.inkRenderer = path }
 
-func (s *Store) indexPath() string  { return filepath.Join(s.dir, "index.json") }
-func (s *Store) legacyPath() string { return filepath.Join(s.dir, "library.json") }
-func (s *Store) booksDir() string   { return filepath.Join(s.dir, "books") }
-func (s *Store) mediaDir() string   { return filepath.Join(s.dir, "media") }
+func (s *Store) indexPath() string        { return filepath.Join(s.dir, "index.json") }
+func (s *Store) legacyPath() string       { return filepath.Join(s.dir, "library.json") }
+func (s *Store) readingStatePath() string { return filepath.Join(s.dir, readingStateFileName) }
+func (s *Store) booksDir() string         { return filepath.Join(s.dir, "books") }
+func (s *Store) mediaDir() string         { return filepath.Join(s.dir, "media") }
 
 func bookFileName(bookID string) string {
 	return fmt.Sprintf("%x.json", sha256.Sum256([]byte(bookID)))
@@ -168,11 +201,21 @@ func validateStoreDirectory(dir string) (libraryIndex, Library, error) {
 }
 
 func (s *Store) readIndexAndLibraryLocked() (libraryIndex, Library, error) {
+	s.readingMu.Lock()
+	defer s.readingMu.Unlock()
+	return s.readIndexAndLibraryWithReadingLocked()
+}
+
+func (s *Store) readIndexAndLibraryWithReadingLocked() (libraryIndex, Library, error) {
 	idx, migrated, err := s.readIndex()
 	if err != nil {
 		return libraryIndex{}, Library{}, err
 	}
+	readingState := s.loadReadingStateLocked()
 	if migrated != nil {
+		for i := range migrated.Books {
+			applyReadingStateToBook(&migrated.Books[i], readingState)
+		}
 		return idx, *migrated, nil
 	}
 	if err := validateFullLibraryIndex(idx); err != nil {
@@ -184,6 +227,7 @@ func (s *Store) readIndexAndLibraryLocked() (libraryIndex, Library, error) {
 		if err != nil {
 			return libraryIndex{}, Library{}, err
 		}
+		applyReadingStateToBook(&book, readingState)
 		books = append(books, book)
 	}
 	return idx, Library{Books: books}, nil
@@ -280,6 +324,7 @@ func (s *Store) writeBook(book Book) error {
 	if err := WriteFile(filepath.Join(s.booksDir(), bookFileName(book.ID)), data); err != nil {
 		return err
 	}
+	delete(s.shardCache, book.ID)
 	s.rev++
 	return nil
 }
@@ -418,6 +463,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	resultBookID := ""
 	dirty := make(map[string]bool)
 	var staleBookFiles []string
+	var staleBookIDs []string
 	changed := false
 	mergedUpdate := false
 
@@ -471,6 +517,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			target.UpdatedAt = max(time.Now().Unix(), target.UpdatedAt)
 			if target.ID != oldID {
 				staleBookFiles = append(staleBookFiles, oldFile)
+				staleBookIDs = append(staleBookIDs, oldID)
 			}
 			dirty[target.ID] = true
 			result.Updated++
@@ -530,6 +577,12 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 		releaseDocs()
 		for _, oldFile := range staleBookFiles {
 			_ = os.Remove(filepath.Join(s.booksDir(), oldFile))
+		}
+		if len(staleBookIDs) > 0 {
+			for _, oldID := range staleBookIDs {
+				delete(s.shardCache, oldID)
+			}
+			s.pruneReadingState(staleBookIDs...)
 		}
 		sink.finalize(referencedMedia(library.Books))
 		if mergedUpdate {
@@ -1109,6 +1162,9 @@ func (s *Store) readIndexedBookShard(bookID string) (indexedBookShard, bool, err
 	if err != nil {
 		return indexedBookShard{}, false, fmt.Errorf("请求笔记本 %q：%w", bookID, err)
 	}
+	s.readingMu.Lock()
+	applyReadingStateToBook(&book, s.loadReadingStateLocked())
+	s.readingMu.Unlock()
 	return indexedBookShard{idx: idx, pos: pos, book: book}, true, nil
 }
 
@@ -1120,35 +1176,260 @@ func (s *Store) readBookShard(bookID string) (Book, bool, error) {
 	return shard.book, true, nil
 }
 
-// SaveDocumentPage persists the last viewed page (1-based) for a single document.
+func emptyReadingState() readingStateFile {
+	return readingStateFile{Version: readingStateVersion}
+}
+
+func (s *Store) loadReadingStateLocked() readingStateFile {
+	path := s.readingStatePath()
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if !s.readingState.valid || s.readingState.exists {
+			s.readingState = readingStateCache{
+				valid:  true,
+				exists: false,
+				state:  emptyReadingState(),
+			}
+		}
+		return s.readingState.state
+	}
+	if err != nil {
+		return emptyReadingState()
+	}
+	if s.readingState.valid && s.readingState.exists &&
+		s.readingState.size == info.Size() && s.readingState.modTime.Equal(info.ModTime()) {
+		return s.readingState.state
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return emptyReadingState()
+	}
+	var state readingStateFile
+	if err := json.Unmarshal(data, &state); err != nil || state.Version != readingStateVersion {
+		// Fall back cleanly to shard values if the sidecar is corrupt or unsupported.
+		s.readingState = readingStateCache{
+			valid:   true,
+			exists:  true,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+			state:   emptyReadingState(),
+		}
+		return s.readingState.state
+	}
+	s.readingState = readingStateCache{
+		valid:   true,
+		exists:  true,
+		size:    info.Size(),
+		modTime: info.ModTime(),
+		state:   state,
+	}
+	return s.readingState.state
+}
+
+func (s *Store) writeReadingStateLocked(state readingStateFile) error {
+	state.Version = readingStateVersion
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		return err
+	}
+	path := s.readingStatePath()
+	if err := WriteFile(path, data); err != nil {
+		s.readingState.valid = false
+		return err
+	}
+	if info, err := os.Stat(path); err == nil {
+		s.readingState = readingStateCache{
+			valid:   true,
+			exists:  true,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+			state:   state,
+		}
+	} else {
+		s.readingState = readingStateCache{state: state}
+	}
+	return nil
+}
+
+func applyReadingStateToBook(book *Book, state readingStateFile) {
+	if book == nil || len(book.Documents) == 0 || len(state.Books) == 0 {
+		return
+	}
+	docs := state.Books[book.ID]
+	if len(docs) == 0 {
+		return
+	}
+	for i := range book.Documents {
+		pos, ok := docs[book.Documents[i].ID]
+		if !ok || pos.LastPage <= 0 {
+			continue
+		}
+		if book.Documents[i].LastPage == 0 || pos.LastPageUpdatedAt > book.Documents[i].LastPageUpdatedAt {
+			book.Documents[i].LastPage = pos.LastPage
+			book.Documents[i].LastPageUpdatedAt = pos.LastPageUpdatedAt
+			if pos.LastPageUpdatedAt > book.UpdatedAt {
+				book.UpdatedAt = pos.LastPageUpdatedAt
+			}
+		}
+	}
+}
+
+func (s *Store) pruneReadingState(bookIDs ...string) {
+	s.readingMu.Lock()
+	defer s.readingMu.Unlock()
+	s.readingEpoch.Add(1)
+	if len(bookIDs) == 0 {
+		return
+	}
+	state := s.loadReadingStateLocked()
+	if len(state.Books) == 0 {
+		return
+	}
+	changed := false
+	for _, id := range bookIDs {
+		if _, ok := state.Books[id]; ok {
+			delete(state.Books, id)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	if len(state.Books) == 0 {
+		if err := os.Remove(s.readingStatePath()); err == nil || errors.Is(err, os.ErrNotExist) {
+			s.readingState = readingStateCache{
+				valid:  true,
+				exists: false,
+				state:  emptyReadingState(),
+			}
+			return
+		}
+	}
+	_ = s.writeReadingStateLocked(state)
+}
+
+func (s *Store) resolveValidatedShardLocked(bookID string) (validatedShardBinding, bool, error) {
+	idx, _, err := s.readIndex()
+	if err != nil {
+		return validatedShardBinding{}, false, err
+	}
+	pos := slices.IndexFunc(idx.Books, func(e bookEntry) bool { return e.ID == bookID })
+	if pos < 0 {
+		delete(s.shardCache, bookID)
+		return validatedShardBinding{}, false, nil
+	}
+	entry := idx.Books[pos]
+	if err := validateBookEntryFile(entry.File); err != nil {
+		delete(s.shardCache, bookID)
+		return validatedShardBinding{}, false, fmt.Errorf("请求笔记本 %q：%w：%w", bookID, ErrStoreIntegrity, err)
+	}
+	info, err := os.Stat(filepath.Join(s.booksDir(), entry.File))
+	if err != nil {
+		delete(s.shardCache, bookID)
+		return validatedShardBinding{}, false, fmt.Errorf("请求笔记本 %q：%w：无法读取笔记本 %q 的分片文件 %q：%w", bookID, ErrStoreIntegrity, entry.ID, entry.File, err)
+	}
+	if cached, ok := s.shardCache[bookID]; ok &&
+		cached.file == entry.File && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+		return cached, true, nil
+	}
+	book, err := readValidatedBookShardFromDir(s.booksDir(), entry)
+	if err != nil {
+		delete(s.shardCache, bookID)
+		return validatedShardBinding{}, false, fmt.Errorf("请求笔记本 %q：%w", bookID, err)
+	}
+	docs := make(map[string]documentReadingPos, len(book.Documents))
+	for _, d := range book.Documents {
+		docs[d.ID] = documentReadingPos{
+			LastPage:          d.LastPage,
+			LastPageUpdatedAt: d.LastPageUpdatedAt,
+		}
+	}
+	binding := validatedShardBinding{
+		file:    entry.File,
+		size:    info.Size(),
+		modTime: info.ModTime(),
+		docs:    docs,
+	}
+	if s.shardCache == nil {
+		s.shardCache = make(map[string]validatedShardBinding)
+	}
+	s.shardCache[bookID] = binding
+	return binding, true, nil
+}
+
+// SaveDocumentPage persists the last viewed page (1-based) for a single document
+// in the lightweight reading_state.json sidecar without rewriting the full book shard.
 func (s *Store) SaveDocumentPage(bookID, docID string, lastPage int) error {
 	if bookID == "" || docID == "" || lastPage < 1 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	book, found, err := s.readBookShard(bookID)
-	if err != nil || !found {
-		return err
-	}
-	changed := false
-	for i := range book.Documents {
-		if book.Documents[i].ID == docID {
-			if book.Documents[i].LastPage != lastPage {
-				now := time.Now().Unix()
-				book.Documents[i].LastPage = lastPage
-				book.Documents[i].LastPageUpdatedAt = max(now, book.Documents[i].LastPageUpdatedAt+1)
-				book.UpdatedAt = max(now, book.UpdatedAt)
-				changed = true
-			}
-			break
+	for range 4 {
+		s.mu.Lock()
+		binding, found, err := s.resolveValidatedShardLocked(bookID)
+		epoch := s.readingEpoch.Load()
+		s.mu.Unlock()
+		if err != nil || !found {
+			return err
 		}
+		shardPos, ok := binding.docs[docID]
+		if !ok {
+			return nil
+		}
+
+		s.readingMu.Lock()
+		if s.readingEpoch.Load() != epoch {
+			s.readingMu.Unlock()
+			continue
+		}
+		state := s.loadReadingStateLocked()
+		curPage := shardPos.LastPage
+		curUpdatedAt := shardPos.LastPageUpdatedAt
+		var prevPos documentReadingPos
+		var hadBook, hadDoc bool
+		if bookDocs := state.Books[bookID]; bookDocs != nil {
+			hadBook = true
+			if pos, exists := bookDocs[docID]; exists {
+				hadDoc = true
+				prevPos = pos
+				if pos.LastPage > 0 && (curPage == 0 || pos.LastPageUpdatedAt > curUpdatedAt) {
+					curPage = pos.LastPage
+					curUpdatedAt = pos.LastPageUpdatedAt
+				}
+			}
+		}
+		if curPage == lastPage {
+			s.readingMu.Unlock()
+			return nil
+		}
+		now := time.Now().Unix()
+		nextPos := documentReadingPos{
+			LastPage:          lastPage,
+			LastPageUpdatedAt: max(now, curUpdatedAt+1),
+		}
+		if state.Books == nil {
+			state.Books = make(map[string]map[string]documentReadingPos)
+		}
+		if state.Books[bookID] == nil {
+			state.Books[bookID] = make(map[string]documentReadingPos)
+		}
+		state.Books[bookID][docID] = nextPos
+		writeErr := s.writeReadingStateLocked(state)
+		if writeErr != nil {
+			if hadDoc {
+				state.Books[bookID][docID] = prevPos
+			} else if hadBook {
+				delete(state.Books[bookID], docID)
+			} else {
+				delete(state.Books, bookID)
+			}
+		}
+		s.readingMu.Unlock()
+		return writeErr
 	}
-	if !changed {
-		return nil
-	}
-	return s.writeBook(book)
+	return nil
 }
 
 // NormalizeTags cleans, strips leading #, deduplicates, and preserves order.
@@ -1504,6 +1785,8 @@ func (s *Store) DeleteBook(bookID string) (Library, error) {
 	if err := s.writeIndex(makeIndex(library.Books)); err != nil {
 		return Library{}, err
 	}
+	delete(s.shardCache, removedBook.ID)
+	s.pruneReadingState(removedBook.ID)
 	_ = os.Remove(filepath.Join(s.booksDir(), removedFile))
 	if !drawingStillReferenced {
 		s.deleteDrawing(removedBook.ID)
