@@ -752,13 +752,6 @@ func figraRenderFromSessionResp(resp mathfmt.SessionResp) mathfmt.FigraRender {
 	}
 }
 
-func figraStateFromSessionResp(resp mathfmt.SessionResp) mathfmt.SessionState {
-	if resp.State != nil {
-		return *resp.State
-	}
-	return mathfmt.SessionState{}
-}
-
 func formatParamValue(v float64) string {
 	s := strconv.FormatFloat(v, 'f', 2, 64)
 	if strings.ContainsRune(s, '.') {
