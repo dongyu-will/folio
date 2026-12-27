@@ -96,6 +96,9 @@ func (a *workspace) openPreferencesAtStorage() {
 }
 
 func (a *workspace) openPreferencesAtBook() {
+	if a.editing() || a.preview != "" || a.figraPreview != "" {
+		return
+	}
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}

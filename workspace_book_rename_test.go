@@ -162,11 +162,11 @@ func TestBookSettingsInlineRenameAndValidation(t *testing.T) {
 	assertNoReactiveViolations(t, tester, "TestBookSettingsInlineRenameAndValidation")
 }
 
-func TestToolbarEditCueAndScopedCanvasView(t *testing.T) {
+func TestToolbarTitleOmitsSettingsPencilButtonAndPreservesScopedHeading(t *testing.T) {
 	store := notebook.NewStore(t.TempDir())
 	app := &workspace{store: store}
 	book := notebook.Book{
-		ID:    "cue-book",
+		ID:    "toolbar-book",
 		Title: "高等数学笔记",
 		Roots: []string{"ch1"},
 		Notes: []notebook.Note{
@@ -181,23 +181,15 @@ func TestToolbarEditCueAndScopedCanvasView(t *testing.T) {
 	defer tester.Close()
 	tester.Frame()
 
-	// Unscoped toolbar exposes the 重命名笔记本 edit cue and clicking it opens Settings at 笔记本管理.
-	if _, ok := tester.Find("重命名笔记本"); !ok {
-		t.Fatal("expected toolbar edit cue labeled 重命名笔记本")
+	// Unscoped toolbar shows the book title EditableText without a redundant settings pencil button.
+	if !tester.HasText("高等数学笔记") {
+		t.Fatalf("expected book title 高等数学笔记 in toolbar; texts=%v", tester.Texts())
 	}
-	if err := tester.Click("重命名笔记本"); err != nil {
-		t.Fatalf("click toolbar 重命名笔记本: %v", err)
-	}
-	tester.Frame()
-	if !app.preferencesOpen || app.settingsBookReq == 0 {
-		t.Fatalf("expected toolbar edit cue to open Settings at 笔记本管理: open=%v req=%d", app.preferencesOpen, app.settingsBookReq)
-	}
-	if !tester.HasText("笔记本名称") {
-		t.Fatalf("expected 笔记本名称 in Settings after clicking toolbar edit cue; texts=%v", tester.Texts())
+	if _, ok := tester.Find("重命名笔记本"); ok {
+		t.Fatal("toolbar should not render a separate 重命名笔记本 button next to EditableText")
 	}
 
-	// Close Settings and scope canvas to a branch: toolbar keeps static branch title and omits edit cue.
-	app.preferencesOpen = false
+	// Scoping canvas to a branch still switches toolbar title to the static branch heading.
 	app.selectScope("ch1")
 	app.notify()
 	tester.Frame()
@@ -205,10 +197,52 @@ func TestToolbarEditCueAndScopedCanvasView(t *testing.T) {
 		t.Fatalf("expected scoped branch heading 第一章 in toolbar; texts=%v", tester.Texts())
 	}
 	if _, ok := tester.Find("重命名笔记本"); ok {
-		t.Fatal("scoped canvas view should hide toolbar 重命名笔记本 cue")
+		t.Fatal("scoped canvas view should not render 重命名笔记本 button")
 	}
 
-	assertNoReactiveViolations(t, tester, "TestToolbarEditCueAndScopedCanvasView")
+	assertNoReactiveViolations(t, tester, "TestToolbarTitleOmitsSettingsPencilButtonAndPreservesScopedHeading")
+}
+
+func TestOpenPreferencesAtBookBlockedInEditingAndPreviewStates(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*workspace)
+	}{
+		{
+			name:  "editing",
+			setup: func(a *workspace) { a.editMode = editNote },
+		},
+		{
+			name:  "image-preview",
+			setup: func(a *workspace) { a.preview = "img-1" },
+		},
+		{
+			name:  "figra-preview",
+			setup: func(a *workspace) { a.figraPreview = "figra-1" },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &workspace{store: notebook.NewStore(t.TempDir())}
+			book := notebook.Book{
+				ID:    "guard-book",
+				Title: "高等数学笔记",
+				Roots: []string{"n1"},
+				Notes: []notebook.Note{{ID: "n1", Title: "第一章"}},
+			}
+			app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+			tc.setup(app)
+
+			app.openPreferencesAtBook()
+			if app.preferencesOpen {
+				t.Fatalf("%s: openPreferencesAtBook must not open Settings", tc.name)
+			}
+			if app.settingsBookReq != 0 {
+				t.Fatalf("%s: openPreferencesAtBook must not increment settingsBookReq, got %d", tc.name, app.settingsBookReq)
+			}
+		})
+	}
 }
 
 func TestBookRenameResponsiveAndThemeMatrix(t *testing.T) {

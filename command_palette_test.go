@@ -97,3 +97,47 @@ func TestCommandPaletteRenameBookOpensSettingsInScopedCanvas(t *testing.T) {
 		t.Fatalf("expected 笔记本管理 rename controls in Settings during scoped canvas view; texts=%v", tester.Texts())
 	}
 }
+
+func TestCommandPaletteRenameBookBlockedInEditingAndPreviewStates(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*workspace)
+	}{
+		{
+			name:  "editing",
+			setup: func(a *workspace) { a.editMode = editNote },
+		},
+		{
+			name:  "image-preview",
+			setup: func(a *workspace) { a.preview = "img-1" },
+		},
+		{
+			name:  "figra-preview",
+			setup: func(a *workspace) { a.figraPreview = "figra-1" },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &workspace{store: notebook.NewStore(t.TempDir())}
+			book := notebook.Book{
+				ID:    "guard-pal-book",
+				Title: "高等数学笔记",
+				Roots: []string{"n1"},
+				Notes: []notebook.Note{{ID: "n1", Title: "第一章"}},
+			}
+			app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+			tc.setup(app)
+
+			app.commandPaletteOpen = true
+			app.runCommandPaletteItem("cmd:rename-book")
+
+			if app.preferencesOpen {
+				t.Fatalf("%s: cmd:rename-book must not open Settings", tc.name)
+			}
+			if app.settingsBookReq != 0 {
+				t.Fatalf("%s: cmd:rename-book must not increment settingsBookReq, got %d", tc.name, app.settingsBookReq)
+			}
+		})
+	}
+}
