@@ -2123,13 +2123,17 @@ func (a *workspace) pdfThumbList(p palette, key string, listWFn, listHFn func() 
 				if active {
 					numColor = p.accent
 				}
+				thumbPaper := p.mediaPaper
+				if k.dark {
+					thumbPaper = p.pdfNightPaper
+				}
 				ui.ButtonBase().Key(fmt.Sprintf("thumb-%d", pageIdx)).Style(
 					s.Width(s.Fill), s.Height(itemH), s.NoShrink(true), s.Padding(4), s.Radius(8),
 					s.BorderWidth(1.5),
 					hoverPressSurfaceAttrs(p, active, p.canvas, p.rule, p.selectedBg, p.accent),
 				).Label(fmt.Sprintf("第 %d 页", pageIdx+1)).OnClick(func() { onSelect(pageIdx) }).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(3)).Children(func() {
-						ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Radius(5), s.Overflow(s.Clip), s.Background(p.mediaPaper), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Radius(5), s.Overflow(s.Clip), s.Background(thumbPaper), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							if ready && thumb.err == nil && thumb.light != nil {
 								img := thumb.light
 								if k.dark && thumb.night != nil {

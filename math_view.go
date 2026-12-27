@@ -626,7 +626,7 @@ func renderResolvedFigraBlock(p palette, dsl string, fig mathfmt.FigraRender, op
 		ui.Box().Style(
 			s.Width(availW), s.NoShrink(true), s.Padding(5), s.Radius(6),
 			s.Align(s.Center), s.Justify(s.Center),
-			s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(p.rule),
+			s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.rule),
 		).Children(func() {
 			ui.Box().Style(s.Width(drawW), s.Height(drawH)).Draw(func(pr *ui.Painter, rect ui.Rect) {
 				paintFigraDiagram(pr, rect, fig, p.ink)
@@ -637,7 +637,7 @@ func renderResolvedFigraBlock(p palette, dsl string, fig mathfmt.FigraRender, op
 
 	hint := figraInlineHint(fig.Meta)
 	frame := ui.ButtonBase().Label("放大 Figra 图表").Style(
-		s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.mediaPaper),
+		s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.surface),
 		s.BorderWidth(1), s.BorderColor(p.rule), s.Padding(10),
 		s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft}),
 		s.Hover(
@@ -710,14 +710,14 @@ func renderFigraBlock(p palette, dsl string, opts richRenderOpts) {
 			ui.Box().Style(
 				s.Width(availW), s.NoShrink(true), s.Padding(5), s.Radius(6),
 				s.Align(s.Center), s.Justify(s.Center),
-				s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(p.rule),
+				s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.rule),
 			).Children(func() {
 				ui.Box().Style(s.Width(drawW), s.Height(drawH), s.Radius(4), s.Background(p.ink.Alpha(.04)))
 			})
 			return
 		}
 		frame := ui.ButtonBase().Label("放大 Figra 图表").Style(
-			s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.mediaPaper),
+			s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.surface),
 			s.BorderWidth(1), s.BorderColor(p.rule), s.Padding(10),
 			s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft}),
 			pressPoseAttr(opts.onOpenFigra == nil),
