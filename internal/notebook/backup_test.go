@@ -457,8 +457,9 @@ func TestRestoreBackupZIPRollbackAndPreserveBackupOldDir(t *testing.T) {
 			return orig(oldp, newp)
 		}
 		_, _, err := dst.RestoreBackupZIP(zipPath)
-		if err == nil || !strings.Contains(err.Error(), ".mgnote-old-") {
-			t.Fatalf("expected error referencing preserved backupOldDir, got %v", err)
+		var partialRollback *PartialRollbackError
+		if err == nil || !errors.As(err, &partialRollback) || !strings.Contains(partialRollback.BackupDir, ".mgnote-old-") {
+			t.Fatalf("expected *PartialRollbackError referencing preserved backupOldDir, got %v", err)
 		}
 		entries, readErr := os.ReadDir(dstDir)
 		if readErr != nil {
@@ -828,4 +829,155 @@ func TestSameTopicReimportAndLegacyDeletePreserveLocalInk(t *testing.T) {
 			t.Fatalf("expected ink preserved after reopen, got %+v err=%v", reopen, err)
 		}
 	})
+}
+
+func TestInspectBackupZIP(t *testing.T) {
+	src, _, _, _ := seedStoreForBackupTest(t, t.TempDir())
+	validZip := filepath.Join(t.TempDir(), "valid.zip")
+	f, err := os.Create(validZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.ExportBackupZIP(f); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := InspectBackupZIP(validZip)
+	if err != nil {
+		t.Fatalf("InspectBackupZIP valid: %v", err)
+	}
+	if summary.BookCount != 1 || summary.ExportedAt <= 0 || !summary.HasSettings {
+		t.Fatalf("unexpected backup summary: %+v", summary)
+	}
+
+	writeZip := func(name string, files map[string][]byte) string {
+		p := filepath.Join(t.TempDir(), name)
+		zf, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(zf)
+		for k, v := range files {
+			w, err := zw.Create(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(zw.Close(), zf.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	for _, tc := range []struct {
+		name  string
+		files map[string][]byte
+	}{
+		{"missing-index", map[string][]byte{"readme.txt": []byte("not a backup")}},
+		{"corrupt-index", map[string][]byte{"index.json": []byte("{bad")}},
+		{"manifest-mismatch", map[string][]byte{
+			"index.json":       []byte(`{"version":1,"books":[]}`),
+			backupManifestFile: []byte(`{"version":1,"exportedAt":100,"bookCount":2}`),
+		}},
+		{"zipslip", map[string][]byte{
+			"index.json":   []byte(`{"version":1,"books":[]}`),
+			"../evil.json": []byte(`{}`),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := InspectBackupZIP(writeZip(tc.name+".zip", tc.files)); err == nil {
+				t.Fatalf("expected InspectBackupZIP to reject %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestBackupZIPPreservesSidecarReadingPositionsAndRollback(t *testing.T) {
+	srcDir := t.TempDir()
+	src, book, _, docID := seedStoreForBackupTest(t, srcDir)
+
+	// Persist a newer page in reading_state.json without rewriting the shard.
+	if err := src.SaveDocumentPage(book.ID, docID, 42); err != nil {
+		t.Fatalf("SaveDocumentPage failed: %v", err)
+	}
+
+	backupZip := filepath.Join(t.TempDir(), "sidecar-backup.zip")
+	f, err := os.Create(backupZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.ExportBackupZIP(f); err != nil {
+		_ = f.Close()
+		t.Fatalf("ExportBackupZIP failed: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify manifest remains version 1 and reading_state.json is not embedded in archive.
+	zr, err := zip.OpenReader(backupZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range zr.File {
+		if entry.Name == readingStateFileName {
+			_ = zr.Close()
+			t.Fatalf("backup archive should stay v1 without %s", readingStateFileName)
+		}
+	}
+	_ = zr.Close()
+
+	// Seed destination store with its own book and sidecar reading position.
+	dstDir := t.TempDir()
+	dst := NewStore(dstDir)
+	origBook := Book{
+		ID:        "orig-sidecar-book",
+		Title:     "原笔记本",
+		Documents: []Document{{ID: "orig-doc", Title: "原讲义.pdf", LastPage: 1}},
+	}
+	if err := dst.writeAllShards(Library{Books: []Book{origBook}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.SaveDocumentPage(origBook.ID, "orig-doc", 99); err != nil {
+		t.Fatalf("seed dst SaveDocumentPage failed: %v", err)
+	}
+
+	// 1. Failed restore rolls back both on-disk reading_state.json and in-memory cache.
+	origHook := backupPostSwapHook
+	backupPostSwapHook = func() error { return errors.New("injected post-swap failure") }
+	_, _, restoreErr := dst.RestoreBackupZIP(backupZip)
+	backupPostSwapHook = origHook
+	if restoreErr == nil {
+		t.Fatal("expected injected post-swap restore failure")
+	}
+	rolledBack, err := dst.Book(origBook.ID)
+	if err != nil || len(rolledBack.Documents) != 1 || rolledBack.Documents[0].LastPage != 99 {
+		t.Fatalf("expected rolled-back sidecar LastPage=99, got=%+v err=%v", rolledBack.Documents, err)
+	}
+	if _, err := os.Stat(dst.readingStatePath()); err != nil {
+		t.Fatalf("expected reading_state.json restored on rollback, stat err=%v", err)
+	}
+
+	// 2. Clean restore materializes LastPage=42 from the v1 archive and removes stale reading_state.json.
+	lib, _, err := dst.RestoreBackupZIP(backupZip)
+	if err != nil {
+		t.Fatalf("RestoreBackupZIP failed: %v", err)
+	}
+	if len(lib.Books) != 1 || len(lib.Books[0].Documents) != 1 || lib.Books[0].Documents[0].LastPage != 42 {
+		t.Fatalf("expected restored LastPage=42, got %+v", lib.Books)
+	}
+	if _, err := os.Stat(dst.readingStatePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale reading_state.json removed after restore, stat err=%v", err)
+	}
+	reloaded, err := dst.Book(book.ID)
+	if err != nil || len(reloaded.Documents) != 1 || reloaded.Documents[0].LastPage != 42 {
+		t.Fatalf("expected dst.Book LastPage=42 after restore, got=%+v err=%v", reloaded.Documents, err)
+	}
 }

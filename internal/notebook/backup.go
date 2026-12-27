@@ -22,6 +22,26 @@ type backupManifest struct {
 	BookCount  int   `json:"bookCount"`
 }
 
+// BackupSummary describes metadata pre-inspected from a backup archive before restore confirmation.
+type BackupSummary struct {
+	ExportedAt  int64
+	BookCount   int
+	HasSettings bool
+}
+
+// PartialRollbackError indicates that a failed restore could not roll back cleanly
+// and preserves the directory path holding prior user data for manual recovery.
+type PartialRollbackError struct {
+	BackupDir string
+	Cause     error
+}
+
+func (e *PartialRollbackError) Error() string {
+	return fmt.Sprintf("恢复备份失败且回滚未完全完成，原数据已保留在 %s：%v", e.BackupDir, e.Cause)
+}
+
+func (e *PartialRollbackError) Unwrap() error { return e.Cause }
+
 var backupDirs = []string{"books", "drawings", "media", "documents"}
 
 var (
@@ -77,8 +97,10 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 	defer s.settingsMu.Unlock()
 	s.drawingMu.Lock()
 	defer s.drawingMu.Unlock()
+	s.readingMu.Lock()
+	defer s.readingMu.Unlock()
 
-	_, lib, err := s.readIndexAndLibraryLocked()
+	_, lib, err := s.readIndexAndLibraryWithReadingLocked()
 	if err != nil {
 		return fmt.Errorf("读取笔记本库失败：%w", err)
 	}
@@ -286,6 +308,108 @@ func validateBackupEntryName(raw string) (string, bool) {
 	}
 }
 
+const backupInspectJSONLimit int64 = 16 << 20
+
+func readBoundedZipFile(f *zip.File, limit int64) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("备份中存在单个文件过大，已取消恢复")
+	}
+	return data, nil
+}
+
+// InspectBackupZIP validates archive structure and reads summary metadata without extracting to disk.
+func InspectBackupZIP(zipPath string) (BackupSummary, error) {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return BackupSummary{}, fmt.Errorf("无法打开备份文件：%w", err)
+	}
+	defer r.Close()
+
+	if len(r.File) > backupMaxEntries {
+		return BackupSummary{}, errors.New("备份包含的文件数量过多，已取消恢复")
+	}
+	var declaredTotal int64
+	seen := make(map[string]bool, len(r.File))
+	var indexFile, manifestFile *zip.File
+	var hasSettings bool
+	for _, f := range r.File {
+		if f.FileInfo().IsDir() {
+			cleanDir := strings.TrimSuffix(f.Name, "/")
+			if cleanDir != "" && !slices.Contains(backupDirs, cleanDir) {
+				return BackupSummary{}, fmt.Errorf("备份包含非法目录：%s", f.Name)
+			}
+			continue
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return BackupSummary{}, fmt.Errorf("备份包含不允许的符号链接：%s", f.Name)
+		}
+		rel, ok := validateBackupEntryName(f.Name)
+		if !ok {
+			return BackupSummary{}, fmt.Errorf("备份包含非法或不受支持的路径：%s", f.Name)
+		}
+		if seen[rel] {
+			return BackupSummary{}, fmt.Errorf("备份包含重复文件：%s", rel)
+		}
+		seen[rel] = true
+		if f.UncompressedSize64 > uint64(backupMaxEntryBytes) {
+			return BackupSummary{}, errors.New("备份中存在单个文件过大，已取消恢复")
+		}
+		if f.UncompressedSize64 > uint64(backupMaxTotalBytes)-uint64(declaredTotal) {
+			return BackupSummary{}, errors.New("备份解压后总大小超出上限，已取消恢复")
+		}
+		declaredTotal += int64(f.UncompressedSize64)
+		switch rel {
+		case "index.json":
+			indexFile = f
+		case backupManifestFile:
+			manifestFile = f
+		case "settings.json":
+			hasSettings = true
+		}
+	}
+	if indexFile == nil {
+		return BackupSummary{}, errors.New("备份文件缺少 index.json")
+	}
+	idxData, err := readBoundedZipFile(indexFile, min(backupInspectJSONLimit, backupMaxEntryBytes))
+	if err != nil {
+		return BackupSummary{}, fmt.Errorf("备份索引损坏：%w", err)
+	}
+	var idx libraryIndex
+	if err := json.Unmarshal(idxData, &idx); err != nil {
+		return BackupSummary{}, fmt.Errorf("备份索引损坏：%w", err)
+	}
+	if err := validateFullLibraryIndex(idx); err != nil {
+		return BackupSummary{}, fmt.Errorf("备份索引损坏：%w", err)
+	}
+	var manifest backupManifest
+	if manifestFile != nil {
+		manifestData, err := readBoundedZipFile(manifestFile, min(backupInspectJSONLimit, backupMaxEntryBytes))
+		if err != nil {
+			return BackupSummary{}, errors.New("备份版本不受当前版本支持")
+		}
+		if err := json.Unmarshal(manifestData, &manifest); err != nil || manifest.Version < 1 || manifest.Version > 1 {
+			return BackupSummary{}, errors.New("备份版本不受当前版本支持")
+		}
+		if manifest.BookCount != len(idx.Books) {
+			return BackupSummary{}, fmt.Errorf("备份清单记录 %d 本笔记本，但索引包含 %d 本，已取消恢复", manifest.BookCount, len(idx.Books))
+		}
+	}
+	return BackupSummary{
+		ExportedAt:  manifest.ExportedAt,
+		BookCount:   len(idx.Books),
+		HasSettings: hasSettings,
+	}, nil
+}
+
 // RestoreBackupZIP validates and atomically replaces the local store from a backup archive.
 func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	if s == nil {
@@ -434,14 +558,18 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	defer s.settingsMu.Unlock()
 	s.drawingMu.Lock()
 	defer s.drawingMu.Unlock()
+	s.readingMu.Lock()
+	defer s.readingMu.Unlock()
 
 	backupOldDir, err := os.MkdirTemp(s.dir, ".mgnote-old-*")
 	if err != nil {
 		return Library{}, Settings{}, mapDiskSpaceError(err)
 	}
 
-	swapTargets := []string{"index.json", "settings.json", "books", "drawings", "media", "documents"}
+	swapTargets := []string{"index.json", "settings.json", readingStateFileName, "books", "drawings", "media", "documents"}
 	prevJournals := s.drawingJournals
+	prevReadingState := s.readingState
+	prevShardCache := s.shardCache
 	var movedToOld []string
 	var promoted []string
 	rollback := func() error {
@@ -461,13 +589,18 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		}
 		if len(errs) == 0 {
 			s.drawingJournals = prevJournals
+			s.readingState = prevReadingState
+			s.shardCache = prevShardCache
 		}
 		return errors.Join(errs...)
 	}
 	failWithRollback := func(cause error) (Library, Settings, error) {
 		if rbErr := rollback(); rbErr != nil {
 			// Keep backupOldDir on disk so the user can recover prior data manually.
-			return Library{}, Settings{}, fmt.Errorf("恢复备份失败且回滚未完全完成，原数据已保留在 %s：%w", backupOldDir, errors.Join(cause, rbErr))
+			return Library{}, Settings{}, &PartialRollbackError{
+				BackupDir: backupOldDir,
+				Cause:     errors.Join(cause, rbErr),
+			}
 		}
 		_ = os.RemoveAll(backupOldDir)
 		return Library{}, Settings{}, cause
@@ -495,13 +628,16 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		}
 	}
 	s.drawingJournals = nil
+	s.readingState = readingStateCache{}
+	s.shardCache = nil
+	s.readingEpoch.Add(1)
 
 	if backupPostSwapHook != nil {
 		if err := backupPostSwapHook(); err != nil {
 			return failWithRollback(err)
 		}
 	}
-	lib, err := s.read()
+	_, lib, err := s.readIndexAndLibraryWithReadingLocked()
 	if err != nil {
 		return failWithRollback(err)
 	}

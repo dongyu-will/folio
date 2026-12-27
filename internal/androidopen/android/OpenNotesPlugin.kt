@@ -38,8 +38,11 @@ class OpenNotesPlugin : MyGoPlugin {
     private val pdfIdleScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val fgPdfSlot = PdfRendererSlot(pdfForeground)
     private val bgPdfSlot = PdfRendererSlot(pdfBackground)
+    private val copyCancelGen = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile
     private var deferredInstallPath: String? = null
+
+    private class CopyCanceledException : Exception()
 
     init {
         PluginHost.onIntent = ::open
@@ -51,6 +54,10 @@ class OpenNotesPlugin : MyGoPlugin {
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         when (method) {
             "take" -> reply.success(pending.poll())
+            "cancelImport" -> {
+                copyCancelGen.incrementAndGet()
+                reply.success(null)
+            }
             "setAppearance" -> {
                 LaunchCover.setAppearance(args.optString("appearance", ""))
                 reply.success(null)
@@ -398,26 +405,35 @@ class OpenNotesPlugin : MyGoPlugin {
         }
     }
 
-    private fun extractUris(intent: Intent): List<Uri> = when (intent.action) {
-        Intent.ACTION_VIEW -> listOfNotNull(intent.data)
-        Intent.ACTION_SEND -> listOfNotNull(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+    private fun extractUris(intent: Intent): List<Uri> {
+        val out = LinkedHashSet<Uri>()
+        when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data?.let { out.add(it) }
+            Intent.ACTION_SEND -> {
+                val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                single?.let { out.add(it) }
             }
-        )
-        Intent.ACTION_SEND_MULTIPLE -> {
-            val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list?.filterNotNull()?.forEach { out.add(it) }
             }
-            list?.filterNotNull().orEmpty()
         }
-        else -> emptyList()
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { out.add(it) }
+            }
+        }
+        return out.toList()
     }
 
     private fun open(intent: Intent) {
@@ -425,10 +441,13 @@ class OpenNotesPlugin : MyGoPlugin {
             it.scheme == ContentResolver.SCHEME_CONTENT || it.scheme == ContentResolver.SCHEME_FILE
         }
         if (uris.isEmpty()) return
+        val gen = copyCancelGen.get()
         for (uri in uris) {
             worker.execute {
                 val result = try {
-                    JSONObject().put("path", copyNote(uri).absolutePath)
+                    JSONObject().put("path", copyNote(uri, gen).absolutePath)
+                } catch (_: CopyCanceledException) {
+                    return@execute
                 } catch (err: IOException) {
                     JSONObject().put("error", err.message ?: "无法读取笔记文件")
                 } catch (_: Exception) {
@@ -450,7 +469,8 @@ class OpenNotesPlugin : MyGoPlugin {
         }
     }
 
-    private fun copyNote(uri: Uri): File {
+    private fun copyNote(uri: Uri, cancelGen: Int): File {
+        if (copyCancelGen.get() != cancelGen) throw CopyCanceledException()
         val context = PluginHost.context
         val resolver = context.contentResolver
         var displayName: String? = null
@@ -514,6 +534,9 @@ class OpenNotesPlugin : MyGoPlugin {
             fun resolveFormatFromHeader(): String {
                 return when {
                     knownExt -> rawName
+                    ext == "zip" && headerLen >= 4 &&
+                        header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+                        header[2] == 0x03.toByte() && header[3] == 0x04.toByte() -> rawName
                     headerLen >= 4 &&
                         header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
                         header[2] == 0x03.toByte() && header[3] == 0x04.toByte() -> {
@@ -536,6 +559,7 @@ class OpenNotesPlugin : MyGoPlugin {
                     val buffer = ByteArray(256 * 1024)
                     var size = 0L
                     while (true) {
+                        if (copyCancelGen.get() != cancelGen) throw CopyCanceledException()
                         val read = input.read(buffer)
                         if (read < 0) break
                         if (headerLen < header.size) {

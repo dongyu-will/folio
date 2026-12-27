@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
@@ -34,25 +35,27 @@ const (
 )
 
 type pdfState struct {
-	document       string
-	page           int
-	displayed      pdfDisplay
-	cache          map[pageRef]renderedPDFPage
-	recent         []pageRef
-	thumbs         map[pageRef]renderedPDFPage
-	thumbRecent    []pageRef
-	foreground     *pageRef
-	background     map[pdfBackgroundKey]struct{}
-	nightWork      bool
-	prefetchRef    pageRef
-	prefetchAt     time.Time
-	prefetchCancel func()
-	qualityRef     pageRef
-	qualitySide    int
-	qualityAt      time.Time
-	qualityCancel  func()
-	counts         map[string]int
-	serial         int
+	document         string
+	page             int
+	displayed        pdfDisplay
+	cache            map[pageRef]renderedPDFPage
+	recent           []pageRef
+	thumbs           map[pageRef]renderedPDFPage
+	thumbRecent      []pageRef
+	foreground       *pageRef
+	foregroundSeq    uint64
+	foregroundCancel context.CancelFunc
+	background       map[pdfBackgroundKey]struct{}
+	nightWork        bool
+	prefetchRef      pageRef
+	prefetchAt       time.Time
+	prefetchCancel   func()
+	qualityRef       pageRef
+	qualitySide      int
+	qualityAt        time.Time
+	qualityCancel    func()
+	counts           map[string]int
+	serial           int
 
 	scroll                   *ui.ScrollState
 	zoom                     float32
@@ -68,7 +71,10 @@ type pdfState struct {
 
 	thumbsOpen      bool
 	thumbScroll     *ui.ScrollState
+	thumbNeedScroll bool
+	tocNeedScroll   bool
 	searchOpen      bool
+	focusSearch     bool
 	searchQuery     string
 	searchHits      []pdfSearchHit
 	searchTruncated bool
@@ -103,14 +109,27 @@ func (a *workspace) syncPDFJump(text string) {
 }
 
 func (a *workspace) setPDFTOC(open bool) {
+	if open && !a.pdfTOCOpen {
+		a.pdf.tocNeedScroll = true
+	}
 	a.pdfTOCOpen = open
 	if a.sigPDFTOC != nil {
 		a.sigPDFTOC.Set(open)
 	}
 }
 
+func (a *workspace) cancelPDFForeground() {
+	if a.pdf.foregroundCancel != nil {
+		a.pdf.foregroundCancel()
+		a.pdf.foregroundCancel = nil
+	}
+	a.pdf.foreground = nil
+	a.pdf.foregroundSeq++
+}
+
 func (a *workspace) resetPDF(documents []notebook.Document) {
 	a.cancelPDFSearch()
+	a.cancelPDFForeground()
 	if a.pdf.prefetchCancel != nil {
 		a.pdf.prefetchCancel()
 	}
@@ -118,19 +137,21 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 		a.pdf.qualityCancel()
 	}
 	a.pdf = pdfState{
-		serial:       a.pdf.serial + 1,
-		searchSeq:    a.pdf.searchSeq,
-		marginOpen:   a.settings.PDFMarginOpen,
-		margin:       a.settings.PDFMargin,
-		scroll:       ui.NewScrollState(),
-		thumbScroll:  ui.NewScrollState(),
-		searchScroll: ui.NewScrollState(),
-		displayed:    pdfDisplay{scroll: ui.NewScrollState()},
+		serial:        a.pdf.serial + 1,
+		foregroundSeq: a.pdf.foregroundSeq,
+		searchSeq:     a.pdf.searchSeq,
+		marginOpen:    a.settings.PDFMarginOpen,
+		margin:        a.settings.PDFMargin,
+		scroll:        ui.NewScrollState(),
+		thumbScroll:   ui.NewScrollState(),
+		searchScroll:  ui.NewScrollState(),
+		displayed:     pdfDisplay{scroll: ui.NewScrollState()},
 	}
 	a.maskFades.clear()
 	a.pdfHighlightNoteID = ""
 	a.setPDFTOC(false)
 	a.mode = canvasMode
+	a.sidebarHiddenForSplit = false
 	if len(documents) > 0 {
 		a.pdf.document = documents[0].ID
 		if documents[0].LastPage > 0 {
@@ -139,7 +160,15 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 		} else {
 			a.pdf.jumpPageText = "1"
 		}
-		if len(a.tree.book.Notes) == 0 {
+		if a.settings.WorkspaceMode != "" {
+			restoredMode := workspaceModeFromString(a.settings.WorkspaceMode)
+			if restoredMode == splitMode {
+				a.enterSplitMode()
+			} else {
+				a.mode = restoredMode
+				a.sidebarHiddenForSplit = false
+			}
+		} else if len(a.tree.book.Notes) == 0 {
 			a.mode = pdfMode
 		}
 	}
@@ -156,6 +185,7 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 // and image thumbnails without touching on-disk files or showing a toast.
 func (a *workspace) releaseMemoryCaches() {
 	a.cancelPDFSearch()
+	a.cancelPDFForeground()
 	a.pdf.searchBusy = false
 	a.pdf.searchSeq++
 	closePDFRendererCache()
@@ -256,7 +286,10 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 		}
 	} else {
 		if p.foreground != nil {
-			return nil
+			if *p.foreground == ref {
+				return nil
+			}
+			a.cancelPDFForeground()
 		}
 		if _, ok := p.background[pdfBackgroundKey{ref: ref, request: pdfPrefetch}]; ok {
 			return nil
@@ -266,14 +299,21 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 	if path == "" {
 		return fmt.Errorf("找不到所选 PDF")
 	}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	var fgSeq uint64
 	if background {
 		if p.background == nil {
 			p.background = make(map[pdfBackgroundKey]struct{}, pdfBackgroundPoolSize)
 		}
 		p.background[bgKey] = struct{}{}
 	} else {
+		p.foregroundSeq++
+		fgSeq = p.foregroundSeq
+		ctx, cancel = context.WithCancel(context.Background())
 		refCopy := ref
 		p.foreground = &refCopy
+		p.foregroundCancel = cancel
 	}
 	serial := p.serial
 	renderFn := a.renderPDFFn
@@ -281,9 +321,12 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 		renderFn = renderPDFWithContext
 	}
 	go func() {
-		item, err := renderFn(context.Background(), path, ref.page, side, background)
+		if cancel != nil {
+			defer cancel()
+		}
+		item, err := renderFn(ctx, path, ref.page, side, background)
 		item.err = err
-		if err == nil && dark && (request == pdfVisible || request == pdfUpgrade) {
+		if err == nil && ctx.Err() == nil && dark && (request == pdfVisible || request == pdfUpgrade) {
 			item.night = ui.NewBitmap(nightPDF(item.raster))
 		}
 		a.postUIUpdate(func() {
@@ -291,10 +334,19 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 				return
 			}
 			p := &a.pdf
+			if !background && fgSeq != p.foregroundSeq {
+				return
+			}
 			if background {
 				delete(p.background, bgKey)
-			} else if p.foreground != nil && *p.foreground == ref {
-				p.foreground = nil
+			} else {
+				if p.foreground != nil && *p.foreground == ref {
+					p.foreground = nil
+				}
+				p.foregroundCancel = nil
+			}
+			if !background && errors.Is(err, context.Canceled) {
+				return
 			}
 			if item.count > 0 {
 				if p.counts == nil {
@@ -432,6 +484,9 @@ func (a *workspace) setPDFPage(page int) {
 		nextPage = count - 1
 	}
 	a.pdf.page = nextPage
+	if a.pdf.foreground != nil && *a.pdf.foreground != (pageRef{a.pdf.document, nextPage}) {
+		a.cancelPDFForeground()
+	}
 	a.androidInk.pdf = penZone{}
 	ensurePDFScroll(&a.pdf.scroll).ScrollTo(0, 0)
 	a.pdf.focusedHighlightNoteID = ""
@@ -538,6 +593,7 @@ func (a *workspace) flushPendingSplitSave() {
 func (a *workspace) setPDFDocument(id string) {
 	a.flushPendingPDFPageSave()
 	if a.pdf.document != id {
+		a.cancelPDFForeground()
 		a.pdf.displayed = pdfDisplay{scroll: ui.NewScrollState()}
 		a.pdf.thumbsOpen = false
 		ensurePDFScroll(&a.pdf.thumbScroll).ScrollTo(0, 0)
@@ -571,6 +627,9 @@ func (a *workspace) togglePDFThumbs() {
 		return
 	}
 	a.pdf.thumbsOpen = !a.pdf.thumbsOpen
+	if a.pdf.thumbsOpen {
+		a.pdf.thumbNeedScroll = true
+	}
 	a.notifyPDF()
 }
 
@@ -579,6 +638,9 @@ func (a *workspace) setPDFThumbsOpen(open bool) {
 		return
 	}
 	a.pdf.thumbsOpen = open
+	if open {
+		a.pdf.thumbNeedScroll = true
+	}
 	a.notifyPDF()
 }
 
@@ -589,6 +651,28 @@ func (a *workspace) activePDFDocument() (notebook.Document, bool) {
 		}
 	}
 	return notebook.Document{}, false
+}
+
+func workspaceModeString(m workspaceMode) string {
+	switch m {
+	case pdfMode:
+		return notebook.WorkspacePDF
+	case splitMode:
+		return notebook.WorkspaceSplit
+	default:
+		return notebook.WorkspaceCanvas
+	}
+}
+
+func workspaceModeFromString(raw string) workspaceMode {
+	switch raw {
+	case notebook.WorkspacePDF:
+		return pdfMode
+	case notebook.WorkspaceSplit:
+		return splitMode
+	default:
+		return canvasMode
+	}
 }
 
 func (a *workspace) setMode(mode workspaceMode) {
@@ -605,6 +689,15 @@ func (a *workspace) setMode(mode workspaceMode) {
 	} else {
 		a.mode = mode
 		a.sidebarHiddenForSplit = false
+	}
+	want := workspaceModeString(mode)
+	if a.settings.WorkspaceMode != want {
+		a.settings.WorkspaceMode = want
+		if a.store != nil && !a.settingsLoadFailed {
+			if err := a.store.SaveSettings(a.settings); err != nil {
+				log.Printf("folio warning: save workspaceMode %q: %v", want, err)
+			}
+		}
 	}
 	if prev != mode {
 		a.drawing.gesture = inkGesture{}
@@ -650,7 +743,14 @@ func (a *workspace) setLayoutMode(mode string) {
 		a.canvasReady = false
 		a.focusSelected = true
 		a.cardMenuOpen = false
-		if a.outlineScroll != nil {
+		if mode == notebook.LayoutOutline {
+			if a.selected != "" {
+				a.outlineFocusID = a.selected
+				a.outlineFocusRev++
+			} else if a.outlineScroll != nil {
+				a.outlineScroll.ScrollTo(0, 0)
+			}
+		} else if a.outlineScroll != nil {
 			a.outlineScroll.ScrollTo(0, 0)
 		}
 		a.notify()
@@ -823,9 +923,21 @@ func (a *workspace) clearPDFSearch() {
 	a.notifyPDF()
 }
 
+func (a *workspace) openPDFSearchAndFocus() {
+	if a.editing() || a.mode == canvasMode || a.pdf.document == "" {
+		return
+	}
+	a.pdf.searchOpen = true
+	a.pdf.focusSearch = true
+	a.notifyPDF()
+}
+
 func (a *workspace) togglePDFSearch() {
 	a.pdf.searchOpen = !a.pdf.searchOpen
-	if !a.pdf.searchOpen {
+	if a.pdf.searchOpen {
+		a.pdf.focusSearch = true
+	} else {
+		a.pdf.focusSearch = false
 		a.cancelPDFSearch()
 		a.pdf.searchBusy = false
 		a.pdf.searchSeq++
@@ -1109,6 +1221,9 @@ func (a *workspace) mapHighlightRect(hr notebook.HighlightRect, original ui.Rect
 func (a *workspace) toggleMaskAt(docID string, pageZeroBased int, original ui.Rect, x, y float32) bool {
 	pageNo := pageZeroBased + 1
 	for _, n := range a.tree.book.Notes {
+		if !a.noteMatchesPDFDoc(n, docID) {
+			continue
+		}
 		for mi, mr := range n.MaskRects {
 			if mr.Page != pageNo {
 				continue
@@ -1160,7 +1275,12 @@ func cropPDFRegionPNG(src *image.RGBA, rect notebook.HighlightRect) []byte {
 
 func (a *workspace) createExcerpt(box ui.Rect) {
 	rect := a.regionFromPoints(box)
-	if rect.W < .012 || rect.H < .008 || a.store == nil || a.bookID == "" || a.busy {
+	if rect.W < .012 || rect.H < .008 {
+		a.showMessage("框选区域过小，请拖动框选完整内容", false)
+		a.notify()
+		return
+	}
+	if a.store == nil || a.bookID == "" || a.busy {
 		return
 	}
 	bookID := a.bookID
@@ -1176,6 +1296,12 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 	}
 	if parentID == "" && a.scope != "" && a.scope != a.tree.root {
 		parentID = a.scope
+	}
+	parentTitle := ""
+	if parentID != "" {
+		if pn, ok := a.tree.notes[parentID]; ok {
+			parentTitle = noteTitle(pn)
+		}
 	}
 
 	ref := pageRef{docID, pageIdx}
@@ -1218,14 +1344,18 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 		a.focusSelected = true
 		a.pdfHighlightNoteID = newID
 		hapticSuccess()
+		toastMsg := "已摘录为笔记卡片"
+		if parentTitle != "" {
+			toastMsg = fmt.Sprintf("已摘录到「%s」", parentTitle)
+		}
 		if a.mode == pdfMode {
-			a.showActionMessage("已摘录为笔记卡片", "分屏查看", func() {
+			a.showActionMessage(toastMsg, "分屏查看", func() {
 				a.setMode(splitMode)
 				a.focusSelected = true
 				a.notify()
 			})
 		} else {
-			a.showMessage("已摘录为笔记卡片", false)
+			a.showMessage(toastMsg, false)
 		}
 		a.notifyAll()
 	}

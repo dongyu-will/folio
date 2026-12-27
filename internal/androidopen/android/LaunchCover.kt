@@ -5,7 +5,14 @@ import android.app.Application
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -63,6 +70,8 @@ internal object LaunchCover {
     private var onActivityResumedListener: ((Activity) -> Unit)? = null
     private var coverView: ImageView? = null
     private var resumeFrame: Bitmap? = null
+    private var resumeFrameOrientation = Configuration.ORIENTATION_UNDEFINED
+    private var showingResumeFrame = false
     private var captureSequence = 0
     private var surfaceLost = false
     private var state = State.IDLE
@@ -117,6 +126,9 @@ internal object LaunchCover {
             if (!surfaceLost) {
                 clearResumeFrame()
                 return
+            }
+            if (resumeFrame != null && resumeFrameOrientation != activity.resources.configuration.orientation) {
+                clearResumeFrame()
             }
             surfaceLost = false
             applyWindowBackground(activity)
@@ -248,7 +260,12 @@ internal object LaunchCover {
             val activity = currentActivity?.get() ?: PluginHost.activity
             val color = resolveColor(activity ?: ctx)
             activity?.window?.setBackgroundDrawable(ColorDrawable(color))
-            coverView?.setBackgroundColor(color)
+            coverView?.let { view ->
+                view.setBackgroundColor(color)
+                if (!showingResumeFrame) {
+                    view.setImageDrawable(ColdBrandDrawable(color == COLOR_DARK, view.resources.displayMetrics.density))
+                }
+            }
         }
     }
 
@@ -309,13 +326,21 @@ internal object LaunchCover {
             (height * scale).toInt().coerceAtLeast(1),
             Bitmap.Config.ARGB_8888,
         )
+        val orientation = activity.resources.configuration.orientation
         try {
             PixelCopy.request(surface, frame, { result ->
                 if (result == PixelCopy.SUCCESS && currentActivity?.get() === activity &&
                     request == captureSequence
                 ) {
                     resumeFrame = frame
-                    if (state != State.FADING) coverView?.setImageBitmap(frame)
+                    resumeFrameOrientation = orientation
+                    if (state != State.FADING) {
+                        coverView?.let { view ->
+                            view.scaleType = ImageView.ScaleType.FIT_CENTER
+                            view.setImageBitmap(frame)
+                            showingResumeFrame = true
+                        }
+                    }
                 }
             }, main)
         } catch (_: IllegalArgumentException) {
@@ -326,16 +351,85 @@ internal object LaunchCover {
     private fun clearResumeFrame() {
         captureSequence++
         resumeFrame = null
+        resumeFrameOrientation = Configuration.ORIENTATION_UNDEFINED
+        showingResumeFrame = false
+    }
+
+    private class ColdBrandDrawable(private val dark: Boolean, private val density: Float) : Drawable() {
+        private val sizePx = (56f * density).toInt().coerceAtLeast(1)
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (dark) 0xFF2E8BFF.toInt() else 0xFF007AFF.toInt()
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = 2.6f * density
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        override fun getIntrinsicWidth(): Int = sizePx
+        override fun getIntrinsicHeight(): Int = sizePx
+
+        override fun draw(canvas: Canvas) {
+            val rect = RectF(bounds)
+            val corner = 14f * density
+            canvas.drawRoundRect(rect, corner, corner, bgPaint)
+            val cx = rect.centerX()
+            val cy = rect.centerY()
+            val w = rect.width() * 0.27f
+            val h = rect.height() * 0.20f
+            val book = Path().apply {
+                moveTo(cx, cy - h * 0.65f)
+                quadTo(cx - w * 0.5f, cy - h * 1.05f, cx - w, cy - h * 0.72f)
+                lineTo(cx - w, cy + h * 0.75f)
+                quadTo(cx - w * 0.5f, cy + h * 0.45f, cx, cy + h * 0.85f)
+                quadTo(cx + w * 0.5f, cy + h * 0.45f, cx + w, cy + h * 0.75f)
+                lineTo(cx + w, cy - h * 0.72f)
+                quadTo(cx + w * 0.5f, cy - h * 1.05f, cx, cy - h * 0.65f)
+                moveTo(cx, cy - h * 0.65f)
+                lineTo(cx, cy + h * 0.85f)
+            }
+            canvas.drawPath(book, strokePaint)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            bgPaint.alpha = alpha
+            strokePaint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            bgPaint.colorFilter = colorFilter
+            strokePaint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     private fun attachCover(activity: Activity) {
         val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+        if (resumeFrame != null && resumeFrameOrientation != activity.resources.configuration.orientation) {
+            clearResumeFrame()
+        }
         val color = resolveColor(activity)
+        val applyContent = { view: ImageView ->
+            val frame = resumeFrame
+            if (frame != null) {
+                view.scaleType = ImageView.ScaleType.FIT_CENTER
+                view.setImageBitmap(frame)
+                showingResumeFrame = true
+            } else {
+                view.scaleType = ImageView.ScaleType.CENTER
+                view.setImageDrawable(ColdBrandDrawable(color == COLOR_DARK, activity.resources.displayMetrics.density))
+                showingResumeFrame = false
+            }
+        }
         val existing = coverView
         if (existing != null && existing.parent === content) {
             existing.animate().cancel()
             existing.setBackgroundColor(color)
-            existing.setImageBitmap(resumeFrame)
+            applyContent(existing)
             existing.alpha = 1f
             existing.visibility = View.VISIBLE
             existing.isClickable = true
@@ -347,8 +441,7 @@ internal object LaunchCover {
         }
         val view = ImageView(activity).apply {
             setBackgroundColor(color)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageBitmap(resumeFrame)
+            applyContent(this)
             alpha = 1f
             isClickable = true
             isFocusable = false
@@ -473,7 +566,7 @@ internal object LaunchCover {
         val view = coverView
         // The saved frame and the live surface show the same workspace, so a
         // single swap avoids fading through SurfaceView's transparent region.
-        if (view == null || !view.isAttachedToWindow || view.drawable != null) {
+        if (view == null || !view.isAttachedToWindow || showingResumeFrame) {
             if (view != null) removeCoverView(view)
             if (isResumed) clearResumeFrame()
             state = State.IDLE

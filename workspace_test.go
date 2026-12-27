@@ -293,7 +293,7 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 
 	// No customizable Folio menu items should hardcode accelerators (let ShortcutRecorder stay conflict-free).
 	for _, it := range []*mygo.MenuItem{
-		refs.checkUpdate, refs.prefs, refs.commandPalette, refs.importItem, refs.exportMD, refs.exportBackup,
+		refs.checkUpdate, refs.prefs, refs.commandPalette, refs.importItem, refs.exportMD, refs.exportBackup, refs.restoreBackup,
 		refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
 	} {
 		if it.Accelerator != "" {
@@ -302,11 +302,14 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		if it.Icon == nil {
 			t.Fatalf("missing native menu icon for %q", it.Label)
 		}
+		if strings.TrimSpace(it.ToolTip) == "" {
+			t.Fatalf("missing tooltip for menu item %q", it.Label)
+		}
 	}
 
 	// Initial state: bookNoDocs has notes, no docs, sidebar visible, canvas mode.
-	if !refs.importItem.IsEnabled() || !refs.exportMD.IsEnabled() || !refs.exportBackup.IsEnabled() {
-		t.Fatal("expected import/export menu items enabled")
+	if !refs.importItem.IsEnabled() || !refs.exportMD.IsEnabled() || !refs.exportBackup.IsEnabled() || !refs.restoreBackup.IsEnabled() {
+		t.Fatal("expected import/export/restore menu items enabled")
 	}
 	if !refs.modeCanvas.IsEnabled() || !refs.modeCanvas.IsChecked() || refs.modeSplit.IsEnabled() || refs.modePDF.IsEnabled() {
 		t.Fatalf("unexpected initial mode menu states: canvas=(%v,%v) split=(%v,%v) pdf=(%v,%v)",
@@ -363,6 +366,43 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 	}
 	app.busy = false
 	app.notify()
+
+	// Active image or Figra preview disables Settings and Check for Updates in the menu bar.
+	app.preview = "preview.png"
+	app.notify()
+	if refs.prefs.IsEnabled() || refs.checkUpdate.IsEnabled() {
+		t.Fatalf("expected prefs and checkUpdate disabled during image preview: prefs=%v checkUpdate=%v",
+			refs.prefs.IsEnabled(), refs.checkUpdate.IsEnabled())
+	}
+	refs.prefs.Click(refs.prefs, nil)
+	refs.checkUpdate.Click(refs.checkUpdate, nil)
+	if app.preferencesOpen {
+		t.Fatal("expected menu clicks during image preview not to open Settings")
+	}
+	app.preview = ""
+	app.notify()
+	if !refs.prefs.IsEnabled() || !refs.checkUpdate.IsEnabled() {
+		t.Fatalf("expected prefs and checkUpdate re-enabled after closing image preview: prefs=%v checkUpdate=%v",
+			refs.prefs.IsEnabled(), refs.checkUpdate.IsEnabled())
+	}
+
+	app.figraPreview = "figra-spec"
+	app.notify()
+	if refs.prefs.IsEnabled() || refs.checkUpdate.IsEnabled() {
+		t.Fatalf("expected prefs and checkUpdate disabled during Figra preview: prefs=%v checkUpdate=%v",
+			refs.prefs.IsEnabled(), refs.checkUpdate.IsEnabled())
+	}
+	refs.prefs.Click(refs.prefs, nil)
+	refs.checkUpdate.Click(refs.checkUpdate, nil)
+	if app.preferencesOpen {
+		t.Fatal("expected menu clicks during Figra preview not to open Settings")
+	}
+	app.figraPreview = ""
+	app.notify()
+	if !refs.prefs.IsEnabled() || !refs.checkUpdate.IsEnabled() {
+		t.Fatalf("expected prefs and checkUpdate re-enabled after closing Figra preview: prefs=%v checkUpdate=%v",
+			refs.prefs.IsEnabled(), refs.checkUpdate.IsEnabled())
+	}
 
 	// Taskbar / Dock progress coordinator: priority, deduplication, and cleanup.
 	var emitted []mygo.ProgressBar

@@ -151,11 +151,13 @@ func (a *workspace) view() {
 			paletteOpen  bool
 			editing      bool
 			pdfTOC       bool
+			pdfSearch    bool
 			page         screen
 			hasLasso     bool
 			drawActive   bool
 			cardMenu     bool
 			hasBook      bool
+			hasDoc       bool
 			wide         bool
 			mode         workspaceMode
 			layout       string
@@ -173,11 +175,13 @@ func (a *workspace) view() {
 				paletteOpen:  a.commandPaletteOpen,
 				editing:      a.editing(),
 				pdfTOC:       a.pdfTOCOpen,
+				pdfSearch:    a.pdf.searchOpen && a.mode != canvasMode,
 				page:         a.page,
 				hasLasso:     len(a.drawing.selected) > 0 || len(a.drawing.lasso) > 0,
 				drawActive:   a.drawing.tool != panTool,
 				cardMenu:     a.cardMenuOpen,
 				hasBook:      a.bookID != "",
+				hasDoc:       a.pdf.document != "",
 				wide:         wide,
 				mode:         a.mode,
 				layout:       a.settings.LayoutMode(),
@@ -195,13 +199,26 @@ func (a *workspace) view() {
 			case k.preview:
 				closePreview := func() {
 					a.preview = ""
-					a.previewZoom = 1
+					a.previewZoom = previewZoomMin
+					a.previewDir = 0
+					a.notify()
+				}
+				zoomPreview := func(factor float32) {
+					if factor <= 0 {
+						a.previewZoom = previewZoomMin
+					} else {
+						a.previewZoom = clamp(max(previewZoomMin, a.previewZoom)*factor, previewZoomMin, 16)
+					}
 					a.notify()
 				}
 				ui.Shortcut(0, ui.KeyBack, closePreview)
 				ui.Shortcut(0, ui.KeyEscape, closePreview)
 				ui.Shortcut(0, ui.KeyLeft, func() { a.stepPreviewImage(-1); a.notify() })
 				ui.Shortcut(0, ui.KeyRight, func() { a.stepPreviewImage(1); a.notify() })
+				ui.Shortcut(0, ui.KeyEqual, func() { zoomPreview(1.25) })
+				ui.Shortcut(ui.Shift, ui.KeyEqual, func() { zoomPreview(1.25) })
+				ui.Shortcut(0, ui.KeyMinus, func() { zoomPreview(1 / 1.25) })
+				ui.Shortcut(0, ui.Key0, func() { zoomPreview(0) })
 			case k.figraPreview:
 				ui.Shortcut(0, ui.KeyBack, a.closeFigraPreview)
 				ui.Shortcut(0, ui.KeyEscape, a.closeFigraPreview)
@@ -213,8 +230,8 @@ func (a *workspace) view() {
 				ui.Shortcut(0, ui.KeyBack, closeSettings)
 				ui.Shortcut(0, ui.KeyEscape, closeSettings)
 			case k.editing:
-				ui.Shortcut(0, ui.KeyBack, func() { a.requestCancelEdit(); a.notify() })
-				ui.Shortcut(0, ui.KeyEscape, func() { a.requestCancelEdit(); a.notify() })
+				ui.Shortcut(0, ui.KeyBack, a.handleEditEscape)
+				ui.Shortcut(0, ui.KeyEscape, a.handleEditEscape)
 				ui.Shortcut(ui.Cmd, ui.KeyS, func() {
 					if (a.editMode == editNote || a.editMode == editNewChild) && !a.busy {
 						a.saveEditor()
@@ -232,6 +249,10 @@ func (a *workspace) view() {
 				closeTOC := func() { a.setPDFTOC(false); a.notifyPDF() }
 				ui.Shortcut(0, ui.KeyBack, closeTOC)
 				ui.Shortcut(0, ui.KeyEscape, closeTOC)
+			case k.pdfSearch:
+				closeSearch := func() { a.togglePDFSearch() }
+				ui.Shortcut(0, ui.KeyBack, closeSearch)
+				ui.Shortcut(0, ui.KeyEscape, closeSearch)
 			case k.page != browse:
 				back := func() {
 					a.page = browse
@@ -262,6 +283,10 @@ func (a *workspace) view() {
 			if k.hasBook && !k.preview && !k.prefs && !k.editing && !k.paletteOpen {
 				bindShortcut(a.shortcutFor(scToggleSidebar), a.toggleSidebar)
 				bindShortcut(a.shortcutFor(scSearchNotes), func() {
+					if k.mode == pdfMode && a.pdf.document != "" && k.page == browse {
+						a.openPDFSearchAndFocus()
+						return
+					}
 					a.focusSidebarSearch(k.wide)
 				})
 			}
@@ -282,11 +307,13 @@ func (a *workspace) view() {
 						a.setPDFPage(a.pdf.page + 1)
 					})
 				}
-				if k.mode == pdfMode {
+				switch zoomShortcutTargetFor(k.mode, k.layout, k.hasDoc) {
+				case zoomTargetPDF:
 					bindShortcut(a.shortcutFor(scZoomIn), func() { a.zoomPDF(1.18) })
 					bindShortcut(a.shortcutFor(scZoomOut), func() { a.zoomPDF(1 / 1.18) })
 					bindShortcut(a.shortcutFor(scZoomFit), func() { a.zoomPDF(0) })
-				} else if k.layout != notebook.LayoutOutline {
+					bindShortcut(a.shortcutFor(scZoomReset), func() { a.zoomPDF(-1) })
+				case zoomTargetCanvas:
 					bindShortcut(a.shortcutFor(scZoomIn), func() {
 						a.zoomAt(a.scale*1.18, a.canvasWidth/2, a.canvasHeight/2)
 					})
@@ -408,12 +435,6 @@ func (a *workspace) view() {
 								IgnoreInput(func() bool { a.trackUI(); return a.page != detail }).Children(func() {
 								ui.Show(func() bool { a.trackUI(); return a.page == detail }, func() {
 									a.noteModal(p, paneW, paneH)
-								})
-							})
-							ui.Box().Key("settings-modal-host").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.ZIndex(20), s.Align(s.Center), s.Justify(s.Center)).
-								IgnoreInput(func() bool { a.trackUI(); return !a.preferencesOpen }).Children(func() {
-								ui.Show(func() bool { a.trackUI(); return a.preferencesOpen }, func() {
-									a.settingsCard(p, paneW, paneH)
 								})
 							})
 						})
@@ -625,23 +646,35 @@ func (a *workspace) view() {
 			})
 		})
 
-		wideEmptyPrefs := ui.NewMemo(func() bool {
+		wideSettingsOpen := ui.NewMemo(func() bool {
 			a.trackUI()
 			_, _, _, _, wide, _ := getMetrics()
-			return a.preferencesOpen && wide && a.bookID == ""
+			return wide && a.preferencesOpen
 		})
-		ui.Show(wideEmptyPrefs, func() {
-			ui.Box().Key("settings-modal-host").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.ZIndex(20), s.Align(s.Center), s.Justify(s.Center)).
-				Children(func() {
-					ui.Dynamic(func() {
-						dk := dimsKey.Get()
-						p := light
-						if dk.dark {
-							p = dark
-						}
-						a.settingsCard(p, dk.width, dk.height)
+		ui.Show(wideSettingsOpen, func() {
+			closeSettings := func() {
+				a.preferencesOpen = false
+				a.notify()
+			}
+			ui.Overlay(func() {
+				trackOverlayMount()
+				ui.Box().Key("settings-modal-host").Style(s.Dynamic(func() s.Attr {
+					in := safe.Get()
+					return s.Of(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Padding(in.Top, in.Right, in.Bottom, in.Left))
+				})).Modal().
+					OverlayShortcut(0, ui.KeyEscape, closeSettings).
+					OverlayShortcut(0, ui.KeyBack, closeSettings).
+					Children(func() {
+						ui.Dynamic(func() {
+							dk := dimsKey.Get()
+							p := light
+							if dk.dark {
+								p = dark
+							}
+							a.settingsCard(p, dk.width, dk.height)
+						})
 					})
-				})
+			})
 		})
 
 		previewOpenMemo := ui.NewMemo(func() bool {
@@ -656,6 +689,14 @@ func (a *workspace) view() {
 				a.notify()
 			}
 			ui.Overlay(func() {
+				zoomPreview := func(factor float32) {
+					if factor <= 0 {
+						a.previewZoom = previewZoomMin
+					} else {
+						a.previewZoom = clamp(max(previewZoomMin, a.previewZoom)*factor, previewZoomMin, 16)
+					}
+					a.notify()
+				}
 				ui.Box().Key("image-modal-host").Style(s.Dynamic(func() s.Attr {
 					in := safe.Get()
 					return s.Of(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Padding(in.Top, in.Right, in.Bottom, in.Left))
@@ -664,6 +705,10 @@ func (a *workspace) view() {
 					OverlayShortcut(0, ui.KeyBack, closePreview).
 					OverlayShortcut(0, ui.KeyLeft, func() { a.stepPreviewImage(-1) }).
 					OverlayShortcut(0, ui.KeyRight, func() { a.stepPreviewImage(1) }).
+					OverlayShortcut(0, ui.KeyEqual, func() { zoomPreview(1.25) }).
+					OverlayShortcut(ui.Shift, ui.KeyEqual, func() { zoomPreview(1.25) }).
+					OverlayShortcut(0, ui.KeyMinus, func() { zoomPreview(1 / 1.25) }).
+					OverlayShortcut(0, ui.Key0, func() { zoomPreview(0) }).
 					Children(func() {
 						ui.Dynamic(func() {
 							dk := dimsKey.Get()
@@ -820,7 +865,7 @@ func (a *workspace) statusToast(getMetrics func() (w, h, width, height float32, 
 			timeout = 5 * time.Second
 		}
 		actionFn := a.toastActionFn
-		if k.err || k.actionLabel == "" || actionFn == nil {
+		if k.actionLabel == "" || actionFn == nil {
 			actionFn = nil
 		}
 		gen := k.gen
@@ -907,14 +952,18 @@ func (a *workspace) statusToast(getMetrics func() (w, h, width, height float32, 
 				txtWrap = s.LineHeight(1.35)
 			}
 			ui.Text(t.Title).Style(s.FontSize(12.5), s.FontWeight(550), s.TextColor(fg), s.Shrink(1), s.MinWidth(0), txtWrap)
-			if t.Action != "" && t.OnAction != nil && !isErr {
+			if t.Action != "" && t.OnAction != nil {
+				btnBg, btnHover, btnPress := p.accent, p.accentTop, p.accentBot
+				if isErr {
+					btnBg, btnHover, btnPress = p.danger, p.danger.Alpha(.88), p.danger.Alpha(.78)
+				}
 				t.ActionButton().Key("toast-action").Style(
 					s.Height(24), s.Padding(0, 8, 0, 8), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-					s.Background(p.accent),
-					s.Hover(s.Background(p.accentTop)),
-					s.Pressed(s.Background(p.accentBot)),
+					s.Background(btnBg),
+					s.Hover(s.Background(btnHover)),
+					s.Pressed(s.Background(btnPress)),
 					pressPoseAttr(false),
-				).FocusRingColor(p.accent).Children(func() {
+				).FocusRingColor(btnBg).Children(func() {
 					ui.Text(t.Action).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(p.onAccent), s.SingleLine(true))
 				})
 			}
@@ -1028,8 +1077,8 @@ func (a *workspace) updateBanner(p palette) bool {
 				s.Hover(s.Background(p.accentTop)),
 				s.Pressed(s.Background(p.accentBot)),
 				s.Disabled(s.Background(p.accent.Alpha(.45))),
-				pressPoseAttr(a.editing()),
-			).Label(primaryLabel).Disabled(a.editing()).FocusRingColor(p.accent).OnClick(primaryFn).Children(func() {
+				pressPoseAttr(a.editing() || (st.phase == updateRelaunchRequired && a.busy)),
+			).Label(primaryLabel).Disabled(a.editing() || (st.phase == updateRelaunchRequired && a.busy)).FocusRingColor(p.accent).OnClick(primaryFn).Children(func() {
 				ui.Text(primaryLabel).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(p.onAccent), s.SingleLine(true))
 			})
 			ui.ButtonBase().Key("update-banner-dismiss").Style(
@@ -1130,11 +1179,25 @@ func (a *workspace) mobileHeader(p palette, side bool) {
 			}
 		})
 		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
-			brandMark(p, 22)
-			ui.Text("Folio").Style(s.FontSize(15), s.FontWeight(700), s.LetterSpacing(-0.3), s.TextColor(p.ink), s.SingleLine(true))
+			ui.Dynamic(func() {
+				a.trackUI()
+				if a.bookID != "" && !side && a.page == detail && a.editing() {
+					heading, headingIcon, _ := a.editorHeading()
+					ui.Icon(headingIcon).Style(s.Width(17), s.Height(17), s.TextColor(p.accent), s.NoShrink(true))
+					ui.Text(heading).Style(s.FontSize(15), s.FontWeight(700), s.LetterSpacing(-0.3), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"))
+					return
+				}
+				brandMark(p, 22)
+				ui.Text("Folio").Style(s.FontSize(15), s.FontWeight(700), s.LetterSpacing(-0.3), s.TextColor(p.ink), s.SingleLine(true))
+			})
 		})
-		a.transferButton(p)
-		a.mobileSettingsButton(p)
+		ui.Show(func() bool {
+			a.trackUI()
+			return !(a.bookID != "" && !side && a.page == detail && a.editing())
+		}, func() {
+			a.transferButton(p)
+			a.mobileSettingsButton(p)
+		})
 	})
 	horizontalRule(p)
 }

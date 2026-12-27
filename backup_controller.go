@@ -2,7 +2,11 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
@@ -31,6 +35,10 @@ func (a *workspace) exportBackup() {
 		if err := errors.Join(writeErr, tmp.Close()); err != nil {
 			return func() { a.showError(err) }
 		}
+		a.updateUI(func() {
+			a.clearWorkProgress()
+			a.clearPendingMessage()
+		})
 		saved, err := mygo.Dialog.SaveCopy(tmpPath, fileName)
 		return func() {
 			if err != nil {
@@ -48,12 +56,22 @@ func (a *workspace) restoreBackup() {
 	if a.busy || a.store == nil {
 		return
 	}
+	if a.editing() {
+		a.showMessage("请先保存或关闭当前编辑中的笔记，再恢复备份", true)
+		a.notify()
+		return
+	}
 	win := a.window()
+	localCount := len(a.books)
 	a.work(func() func() {
+		var filters []mygo.FileFilter
+		if runtime.GOOS != "android" {
+			filters = []mygo.FileFilter{{Name: "Folio 备份压缩包", Extensions: []string{"zip"}}}
+		}
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:  win,
 			Title:   "选择整库备份压缩包",
-			Filters: []mygo.FileFilter{{Name: "Folio Backup ZIP", Extensions: []string{"zip"}}},
+			Filters: filters,
 		})
 		if err != nil {
 			return func() { a.showError(err) }
@@ -63,51 +81,106 @@ func (a *workspace) restoreBackup() {
 		}
 		chosen := paths[0]
 		defer cleanupAndroidPickedFiles(chosen)
-		res, msgErr := mygo.Dialog.Message(mygo.MessageOptions{
-			Parent:             win,
-			Type:               mygo.MessageWarning,
-			Title:              "恢复整库备份",
-			Message:            "确定要从备份恢复全部笔记本与设置吗？",
-			Detail:             "当前本地的所有笔记本、手写批注、PDF 与设置将被备份内容替换，此操作无法撤销。",
-			Buttons:            []string{"取消", "确认恢复"},
-			CancelButton:       0,
-			DestructiveButtons: []int{1},
-		})
-		if msgErr != nil {
-			return func() { a.showError(msgErr) }
-		}
-		if res.Button != 1 {
-			return func() {}
-		}
-		a.updateUI(func() {
-			a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
-			a.showProgress("正在恢复整库备份…")
-		})
-		a.restoreInFlight.Store(true)
-		a.drawingWrites.suspendFlush()
-		restoredOK := false
-		defer func() {
-			if restoredOK {
-				a.clearPendingSaves()
-				a.drawingWrites.resumeFlush(true)
-			} else {
-				a.drawingWrites.resumeFlush(false)
-			}
-			a.restoreInFlight.Store(false)
-		}()
-		closePDFRendererCache()
-		lib, restoredSettings, err := a.store.RestoreBackupZIP(chosen)
-		if err == nil {
-			restoredOK = true
-		}
-		return func() {
-			if err != nil {
-				a.showError(err)
-				return
-			}
-			a.applyRestoredLibrary(lib, restoredSettings)
-		}
+		return a.confirmAndRestoreBackup(chosen, localCount, win)
 	})
+}
+
+func (a *workspace) restoreBackupFromPath(path string) {
+	if a.busy || a.store == nil || strings.TrimSpace(path) == "" {
+		return
+	}
+	if a.editing() {
+		a.showMessage("请先保存或关闭当前编辑中的笔记，再恢复备份", true)
+		a.notify()
+		return
+	}
+	win := a.window()
+	localCount := len(a.books)
+	a.work(func() func() {
+		return a.confirmAndRestoreBackup(path, localCount, win)
+	})
+}
+
+func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *mygo.Window) func() {
+	summary, inspectErr := notebook.InspectBackupZIP(chosen)
+	if inspectErr != nil {
+		return func() { a.showError(inspectErr) }
+	}
+	baseName := filepath.Base(chosen)
+	var metaParts []string
+	if summary.ExportedAt > 0 {
+		metaParts = append(metaParts, time.Unix(summary.ExportedAt, 0).Local().Format("2006-01-02 15:04")+" 备份")
+	}
+	metaParts = append(metaParts, fmt.Sprintf("含 %d 本笔记本", summary.BookCount))
+	metaDesc := ""
+	for i, part := range metaParts {
+		if i > 0 {
+			metaDesc += "，"
+		}
+		metaDesc += part
+	}
+	msgOpts := mygo.MessageOptions{
+		Parent:       win,
+		Title:        "恢复整库备份",
+		Message:      "确定要从这份备份恢复笔记库吗？",
+		Buttons:      []string{"取消", "确认恢复"},
+		CancelButton: 0,
+	}
+	if localCount > 0 {
+		msgOpts.Type = mygo.MessageWarning
+		msgOpts.Detail = fmt.Sprintf("将用「%s」（%s）替换当前本地的 %d 本笔记本、手写批注、PDF 与设置，此操作无法撤销。", baseName, metaDesc, localCount)
+		msgOpts.DestructiveButtons = []int{1}
+	} else {
+		msgOpts.Type = mygo.MessageInfo
+		msgOpts.Detail = fmt.Sprintf("将从「%s」（%s）恢复笔记库与设置。", baseName, metaDesc)
+	}
+	res, msgErr := mygo.Dialog.Message(msgOpts)
+	if msgErr != nil {
+		return func() { a.showError(msgErr) }
+	}
+	if res.Button != 1 {
+		return func() {}
+	}
+	a.updateUI(func() {
+		a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
+		a.showProgress("正在恢复整库备份…")
+	})
+	a.restoreInFlight.Store(true)
+	a.drawingWrites.suspendFlush()
+	restoredOK := false
+	defer func() {
+		if restoredOK {
+			a.clearPendingSaves()
+			a.drawingWrites.resumeFlush(true)
+		} else {
+			a.drawingWrites.resumeFlush(false)
+		}
+		a.restoreInFlight.Store(false)
+	}()
+	closePDFRendererCache()
+	lib, restoredSettings, err := a.store.RestoreBackupZIP(chosen)
+	if err == nil {
+		restoredOK = true
+	} else {
+		var partialRollback *notebook.PartialRollbackError
+		if errors.As(err, &partialRollback) {
+			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+				Parent:  win,
+				Type:    mygo.MessageError,
+				Title:   "恢复备份未完成",
+				Message: "回滚原数据时遇到异常，请手动保留以下目录以恢复数据：",
+				Detail:  partialRollback.BackupDir,
+				Buttons: []string{"知道了"},
+			})
+		}
+	}
+	return func() {
+		if err != nil {
+			a.showError(err)
+			return
+		}
+		a.applyRestoredLibrary(lib, restoredSettings)
+	}
 }
 
 func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings notebook.Settings) {
@@ -116,8 +189,12 @@ func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings 
 	a.releaseMemoryCaches()
 	a.resetMediaDims()
 	a.settings = restoredSettings
+	a.settingsLoadFailed = false
 	a.shortcutRev++
 	syncAppTheme(restoredSettings.Appearance)
+	if win := a.window(); win != nil {
+		_ = win.SetBackgroundColor(windowBackgroundForAppearance(restoredSettings.Appearance))
+	}
 	a.preferencesOpen = false
 	targetID := restoredSettings.LastBookID
 	if targetID == "" && len(lib.Books) > 0 {
@@ -127,6 +204,10 @@ func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings 
 	a.bookID = ""
 	a.setLibrary(lib, targetID)
 	a.refreshStorageBytes()
-	a.showMessage("已从备份恢复笔记库", false)
+	if len(lib.Books) > 0 {
+		a.showMessage(fmt.Sprintf("已从备份恢复 %d 本笔记本", len(lib.Books)), false)
+	} else {
+		a.showMessage("已从备份恢复设置", false)
+	}
 	a.notifyAll()
 }

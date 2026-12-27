@@ -54,8 +54,11 @@ func TestWorkbenchCanvasGesturesAndSettings(t *testing.T) {
 	if app.scale < scale*1.20 {
 		t.Fatal("canvas did not zoom")
 	}
+	if err := tester.Click("收敛性"); err != nil || app.page != browse || !app.cardMenuOpen {
+		t.Fatalf("first click on canvas node should open action bar: %v (page %v menu %v)", err, app.page, app.cardMenuOpen)
+	}
 	if err := tester.Click("收敛性"); err != nil || app.page != detail {
-		t.Fatalf("canvas did not open the node: %v (page %v)", err, app.page)
+		t.Fatalf("double-click on canvas node did not open detail: %v (page %v)", err, app.page)
 	}
 	tester.Key(0, ui.KeyEscape)
 
@@ -154,7 +157,7 @@ func TestGraphLayoutModesAndMultiBranchExpansion(t *testing.T) {
 	if app.page != browse || !app.cardMenuOpen || app.selected != "n3" {
 		t.Fatalf("first click on canvas card should select in-place with action bar: page=%v menu=%v sel=%q", app.page, app.cardMenuOpen, app.selected)
 	}
-	if !tester.HasText("详情") || !tester.HasText("子笔记") {
+	if !tester.HasText("详情") || !tester.HasText("+ 子笔记") {
 		t.Fatal("floating card action bar did not render expected actions")
 	}
 	click("详情")
@@ -306,7 +309,7 @@ func TestTwoDimensionalMultiColumnAndZoomControls(t *testing.T) {
 			t.Fatalf("collapsing top-level framework must not move it into 核心卡片: %+v", collapsedSecs)
 		}
 	}
-	if err := tester.Click("展开或折叠重点专题"); err != nil {
+	if err := tester.Click("展开或收起重点专题"); err != nil {
 		t.Fatal(err)
 	}
 	if !app.expanded["b1"] {
@@ -987,7 +990,7 @@ func TestTouchZoomHitTargetsAndMinimapInvalidation(t *testing.T) {
 	touchApp.notifyCanvas()
 	tt.Frame()
 
-	foldRect, ok := tt.Find("展开或折叠分支节点")
+	foldRect, ok := tt.Find("展开或收起分支节点")
 	if !ok {
 		t.Fatalf("expected branch fold toggle to be visible at scale=0.48; texts=%v", tt.Texts())
 	}
@@ -1543,4 +1546,155 @@ func TestPickedTargetsSelectedBoxParity(t *testing.T) {
 	if !tt.HasText("详情") {
 		t.Fatalf("expected cardActionBar fallback to fw isFrameHead node when header is off-screen; texts=%v", tt.Texts())
 	}
+}
+
+func TestBatch2MindmapReciteFilterAndClickUX(t *testing.T) {
+	p5 := int64(5)
+	book := notebook.Book{
+		ID:    "b2-book",
+		Title: "批次2验证",
+		Roots: []string{"root"},
+		Documents: []notebook.Document{
+			{ID: "docA", Title: "A.pdf"},
+			{ID: "docB", Title: "B.pdf"},
+		},
+		Notes: []notebook.Note{
+			{ID: "root", Title: "根章节", Children: []string{"branch", "tagOnly", "pagedSecret"}},
+			{ID: "branch", Title: "分支A", Children: []string{"leaf"}, Tags: []string{"重点"}},
+			{ID: "leaf", Title: "叶子A", Body: "分支下内容", BookMD5: "docA", MaskRects: []notebook.HighlightRect{{Page: 1, X: 0.1, Y: 0.1, W: 0.2, H: 0.1}}},
+			{ID: "tagOnly", Title: "纯标签卡", Tags: []string{"概念"}},
+			{ID: "pagedSecret", Title: "", Page: &p5, Body: "绝不能剧透的答案", BookMD5: "docB", MaskRects: []notebook.HighlightRect{{Page: 1, X: 0.3, Y: 0.3, W: 0.2, H: 0.1}}},
+		},
+	}
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.setExpanded("branch", true)
+	app.setNote("leaf")
+
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+
+	// 1. Collapsing an ancestor of selected node in 卡片树 moves selection up and stays collapsed.
+	app.toggleBranch("branch")
+	tt.Frame()
+	if app.expanded["branch"] || app.selected != "branch" {
+		t.Fatalf("expected branch collapsed and selection moved up: expanded=%v selected=%q", app.expanded["branch"], app.selected)
+	}
+	app.setExpanded("branch", true)
+	app.setNote("leaf")
+	app.setAllExpanded(false)
+	tt.Frame()
+	if app.expanded["branch"] || app.selected != "branch" {
+		t.Fatalf("expected setAllExpanded(false) to collapse branch and move selection to direct child: expanded=%v selected=%q", app.expanded["branch"], app.selected)
+	}
+
+	// 2. Click / slow re-click / double-click decoupling & cardActionBar overflow menu.
+	app.cardMenuOpen = false
+	app.selectGraphNodeAt("branch", []string{"root", "branch"}, time.Unix(100, 0))
+	if app.page != browse || !app.cardMenuOpen {
+		t.Fatalf("1st click on already-selected closed card must open bar, not detail: page=%v menu=%v", app.page, app.cardMenuOpen)
+	}
+	// Slow re-click retracts action bar.
+	app.selectGraphNodeAt("branch", []string{"root", "branch"}, time.Unix(101, 0))
+	if app.page != browse || app.cardMenuOpen {
+		t.Fatalf("slow re-click must close bar without opening detail: page=%v menu=%v", app.page, app.cardMenuOpen)
+	}
+	// Open bar then fast double-click opens detail.
+	base := time.Unix(200, 0)
+	app.selectGraphNodeAt("branch", []string{"root", "branch"}, base)
+	app.selectGraphNodeAt("branch", []string{"root", "branch"}, base.Add(200*time.Millisecond))
+	if app.page != detail || app.cardMenuOpen {
+		t.Fatalf("double-click must open detail modal: page=%v menu=%v", app.page, app.cardMenuOpen)
+	}
+	app.page = browse
+	app.cardMenuOpen = true
+	app.notify()
+	tt.Frame()
+	if _, ok := tt.AccessNamed("更多操作"); !ok {
+		t.Fatal("expected 更多操作 button in cardActionBar")
+	}
+
+	// 3. Recite mode: untitled paged card does NOT leak body text on mindmap, outline, or reader.
+	app.cardMenuOpen = false
+	app.reciteMode = true
+	app.revealRev++
+	app.notifyAll()
+	tt.Frame()
+	if tt.HasText("绝不能剧透的答案") {
+		t.Fatalf("mindmap leaked untitled paged card answer while masked; texts=%v", tt.Texts())
+	}
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.notifyAll()
+	tt.Frame()
+	if tt.HasText("绝不能剧透的答案") {
+		t.Fatalf("outline leaked untitled paged card answer while masked; texts=%v", tt.Texts())
+	}
+	// Tag-only note must NOT show a dead mask in outline mode.
+	app.openNote("tagOnly")
+	app.notify()
+	tt.Frame()
+	if tt.HasText("背诵模式：已隐藏正文") {
+		t.Fatal("tag-only note should not be masked")
+	}
+	app.openNote("pagedSecret")
+	app.notify()
+	tt.Frame()
+	if tt.HasText("绝不能剧透的答案") {
+		t.Fatalf("reader leaked untitled paged card answer while masked; texts=%v", tt.Texts())
+	}
+
+	// 4. Multi-PDF MaskRects filtering & reciteStudyBar button disabling.
+	app.page = browse
+	app.mode = pdfMode
+	app.pdf.document = "docA"
+	app.revealRev++
+	rev, tot := app.reciteProgress()
+	if rev != 0 || tot != 1 {
+		t.Fatalf("expected only docA mask counted (0/1), got %d/%d", rev, tot)
+	}
+	app.notifyAll()
+	tt.Frame()
+	if info, ok := tt.AccessNamed("全部重新遮盖"); !ok || !info.Disabled {
+		t.Fatalf("expected 全部重新遮盖 disabled at 0/1; ok=%v info=%+v", ok, info)
+	}
+	app.revealAllRecite()
+	tt.Frame()
+	if info, ok := tt.AccessNamed("全部揭晓"); !ok || !info.Disabled {
+		t.Fatalf("expected 全部揭晓 disabled at 1/1; ok=%v info=%+v", ok, info)
+	}
+
+	// 5. Global active filter bar & clicking #tag in reader closes modal and shows filter bar.
+	app.reciteMode = false
+	app.mode = canvasMode
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.openNote("branch")
+	app.notify()
+	tt.Frame()
+	app.applyTagFilter("重点")
+	tt.Frame()
+	if app.page != browse || !tt.HasText("清空筛选") || !tt.HasText("匹配 1 条") {
+		t.Fatalf("expected tag filter to close reader and show active filter bar; page=%v texts=%v", app.page, tt.Texts())
+	}
+	// Filtered outline omits fold buttons and 全部收起.
+	if tt.HasText("全部收起") {
+		t.Fatal("filtered outline must not show 全部收起")
+	}
+
+	// 6. Empty pure-PDF book in 大纲流 shows actionable empty state CTA.
+	emptyBook := notebook.Book{
+		ID:        "empty-pdf",
+		Title:     "纯PDF",
+		Documents: []notebook.Document{{ID: "only-pdf", Title: "Only.pdf"}},
+	}
+	app.clearFilters()
+	app.setLibrary(notebook.Library{Books: []notebook.Book{emptyBook}}, emptyBook.ID)
+	app.mode = canvasMode
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.notifyAll()
+	tt.Frame()
+	if !tt.HasText("还没有笔记") || !tt.HasText("新建笔记") {
+		t.Fatalf("expected actionable empty state in outline mode; texts=%v", tt.Texts())
+	}
+
+	assertReactiveClean(t, tt)
 }

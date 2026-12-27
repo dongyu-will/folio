@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"regexp"
@@ -16,10 +17,6 @@ import (
 type pdfSearchHit struct {
 	Page    int    `json:"page"`
 	Snippet string `json:"snippet"`
-}
-
-func searchPDFText(docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
-	return searchPDFTextContext(context.Background(), docPath, query, maxHits)
 }
 
 func searchPDFTextContext(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
@@ -69,6 +66,14 @@ func searchPDFTextPureGoContext(ctx context.Context, docPath, query string, maxH
 	}
 	if maxHits <= 0 {
 		maxHits = 200
+	}
+	const maxPureGoPDFBytes = 64 << 20
+	info, err := os.Stat(docPath)
+	if err != nil {
+		return nil, false, err
+	}
+	if info.Size() > maxPureGoPDFBytes {
+		return nil, false, errors.New("该 PDF 文件过大（超过 64 MB），暂不支持全文检索")
 	}
 	limit := maxHits + 1
 	raw, err := os.ReadFile(docPath)

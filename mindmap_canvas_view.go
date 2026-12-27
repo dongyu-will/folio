@@ -96,7 +96,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 				c.Post(func() { a.notifyCanvas() })
 			}
 		}
-		if a.focusSelected && a.canvasReady {
+		if a.focusSelected {
 			focused := false
 			if picked >= 0 && picked < len(nodes) && nodes[picked].id == a.selected {
 				nd := nodes[picked]
@@ -111,7 +111,13 @@ func (a *workspace) graph(p palette, width, height float32) {
 			}
 			a.focusSelected = false
 			if focused {
-				a.recenter = false
+				if world.W*a.scale < width-2*mapInset {
+					a.panX = (width-world.W*a.scale)/2 - world.X*a.scale
+				}
+				if world.H*a.scale < height-2*mapInset {
+					a.panY = (height-world.H*a.scale)/2 - world.Y*a.scale
+				}
+				a.recenter, a.canvasReady = false, true
 			}
 		}
 		if a.recenter || !a.canvasReady {
@@ -508,7 +514,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 						style.Width(sec.w), style.Height(headerH),
 						style.Padding(0, 12, 0, 12), style.Gap(8), style.Align(style.Center),
 					).IgnoreInput(ignoreCardsInput).Children(func() {
-						hdrBtn := ui.ButtonBase().Key("sec-title-"+secID).Style(
+						hdrBtn := ui.ButtonBase().Key("sec-title-"+secID).Group().Style(
 							style.Grow(1), style.MinWidth(0), style.Height(style.Fill), style.Align(style.Center),
 						).Label("框架 " + secTitle).Disabled(editingMemo).FocusRingColor(p.accent).
 							OnClick(func() {
@@ -517,7 +523,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 									return
 								}
 								if secID != "" {
-									a.selectGraphNode(secID, a.tree.trail(secID))
+									a.selectGraphNodeAt(secID, a.tree.trail(secID), c.Now())
 								}
 							})
 						a.attachCardOverlayHandlers(hdrBtn, vpEl, true)
@@ -530,10 +536,11 @@ func (a *workspace) graph(p palette, width, height float32) {
 									}
 									return ct.headerInk
 								}),
+								style.GroupHover(style.TextColor(p.accent)),
 								style.SingleLine(true), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
 							)
 						})
-						if secID != "" && secID != a.tree.root {
+						if secID != "" && secID != a.activeRootID() {
 							ui.Show(showSecToggleMemo, func() {
 								secToggleHAttr := style.Height(float32(20))
 								secToggleMinWAttr := style.MinWidth(float32(34))
@@ -589,7 +596,7 @@ func (a *workspace) graph(p palette, width, height float32) {
 					a.richGraphNode(p, it.key, node, nodePath, box,
 						func() bool { return isNodeSelected.Is(trailKey) },
 						editingMemo, showFoldMemo, showPageMemo, touchScaleInvMemo, vpEl,
-						func() { a.selectGraphNode(nodeID, nodePath) },
+						func() { a.selectGraphNodeAt(nodeID, nodePath, c.Now()) },
 					)
 				})
 			})
@@ -663,24 +670,77 @@ func (a *workspace) graph(p palette, width, height float32) {
 			if dk.dockOpen || dk.isSplit {
 				a.inkDock(p, a.mode, width)
 			} else {
-				ui.Box().Key("ink-fab").Style(
+				ui.Column().Style(
 					style.Position(style.Absolute), style.Bottom(16), style.Left(16), style.ZIndex(5),
-					trFloatingBarStatic,
+					style.Align(style.Start), style.Gap(8), trFloatingBarStatic,
 				).Children(func() {
-					icons := dockIcons[0]
-					if dk.dark {
-						icons = dockIcons[1]
-					}
-					fabSize := float32(34)
-					if a.touchUI() {
-						fabSize = 44
-					}
-					designToolbarButton(p, icons[dockPen], "打开笔盒", fabSize, true, dk.editing, func() {
-						a.drawing.dockOpen, a.drawing.tool, a.drawing.penBrowseMode = true, penTool, false
-						a.notifyInk()
+					a.renderInkRetryPills(p)
+					ui.Box().Key("ink-fab").Children(func() {
+						icons := dockIcons[0]
+						if dk.dark {
+							icons = dockIcons[1]
+						}
+						fabSize := float32(34)
+						if a.touchUI() {
+							fabSize = 44
+						}
+						designToolbarButton(p, icons[dockPen], "打开笔盒", fabSize, true, dk.editing, func() {
+							nextTool := a.drawing.effectiveLastWriteTool()
+							a.drawing.dockOpen, a.drawing.tool, a.drawing.penBrowseMode = true, nextTool, false
+							a.drawing.syncBrushForTool(nextTool)
+							a.notifyInk()
+						})
 					})
 				})
 			}
+		})
+		ui.Show(func() bool {
+			a.trackUI()
+			if len(a.tree.book.Notes) == 0 {
+				return true
+			}
+			return a.scope != "" && len(a.visibleKids(a.scope)) == 0 && !hasNoteContent(a.tree.notes[a.scope])
+		}, func() {
+			ui.Dynamic(func() {
+				a.trackUI()
+				isScoped := a.scope != "" && len(a.tree.book.Notes) > 0
+				title := "还没有笔记"
+				hint := "点击下方按钮新建第一条笔记"
+				btnLabel := "新建笔记"
+				if isScoped {
+					title = fmt.Sprintf("「%s」下暂无子笔记", noteTitle(a.tree.notes[a.scope]))
+					hint = "可在当前分组下新建子笔记，或返回全部笔记"
+					btnLabel = "新建子笔记"
+				} else if len(a.tree.book.Documents) > 0 {
+					hint = "可在 PDF 中框选摘录，或直接新建笔记"
+				}
+				ui.Box().Style(
+					style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
+					style.ZIndex(3), style.Align(style.Center), style.Justify(style.Center), style.Padding(20),
+				).Children(func() {
+					ui.Column().Key("canvas-empty-state").Style(
+						style.MaxWidth(380), style.Padding(24, 28), style.Gap(10), style.Radius(14),
+						style.Align(style.Center), style.Justify(style.Center),
+						style.Background(p.surface), style.BorderWidth(1), style.BorderColor(p.rule),
+						style.Shadow(style.BoxShadow{X: 0, Y: 8, Blur: 24, Spread: -6, Color: p.shadow}),
+					).Children(func() {
+						ui.Icon(icNotePlus).Style(style.Width(28), style.Height(28), style.TextColor(p.accent))
+						ui.Text(title).Style(style.FontSize(15), style.FontWeight(700), style.TextColor(p.ink), style.TextAlign(style.Center))
+						ui.Text(hint).Style(style.FontSize(12.5), style.LineHeight(1.45), style.TextColor(p.secondary), style.TextAlign(style.Center))
+						ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+							primaryButton(p, btnLabel, icNotePlus, a.busy, func() {
+								a.startAddChild()
+								a.notify()
+							})
+							if isScoped {
+								pillButton(p, "返回全部", icArrowLeft, true, false, func() {
+									a.selectScope("")
+								})
+							}
+						})
+					})
+				})
+			})
 		})
 		a.minimap(p, width, height, func() ([]mapNode, []boardSection, ui.Rect, uint64, float32, float32, float32) {
 			return st.nodes, st.sections, st.world, st.layoutGen, st.x, st.y, st.scale
@@ -936,6 +996,10 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 		if g.dragged {
 			a.panX, a.panY = g.left+dx, g.top+dy
 			a.cancelCameraAnim()
+			if a.cardMenuOpen {
+				a.cardMenuOpen = false
+				a.notify()
+			}
 			a.notifyCanvas()
 		}
 	case ui.PointerRelease, ui.PointerCancel:
@@ -946,6 +1010,18 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 		*g = canvasPointer{}
 		if click {
 			if !a.drawing.canvasToolActive() {
+				handleHit := func(hitID string, hitPath []string) {
+					if a.scale < lodOverviewScale || (a.settings.LayoutMode() == notebook.LayoutBoard && a.scale < 0.35) {
+						a.setNoteAt(hitID, hitPath, false)
+						a.cardMenuOpen = false
+						a.scale = max(a.scale, 0.78)
+						a.focusSelected = true
+						a.notify()
+						a.notifyCanvas()
+						return
+					}
+					a.selectGraphNodeAt(hitID, hitPath, now)
+				}
 				pt := ui.Point{X: point.X, Y: point.Y}
 				useSpatial := a.layoutCache.spatial.valid &&
 					len(nodes) == len(a.layoutCache.nodes) &&
@@ -961,7 +1037,7 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 							} else {
 								path = mapNodeTrail(nodes, i)
 							}
-							a.selectGraphNode(n.id, path)
+							handleHit(n.id, path)
 							return
 						}
 					}
@@ -976,7 +1052,7 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 							headerH = boardSubHeaderH
 						}
 						if (ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: headerH}).Contains(pt) {
-							a.selectGraphNode(sec.id, a.tree.trail(sec.id))
+							handleHit(sec.id, a.tree.trail(sec.id))
 							return
 						}
 					}
@@ -989,7 +1065,7 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 							} else {
 								path = mapNodeTrail(nodes, i)
 							}
-							a.selectGraphNode(n.id, path)
+							handleHit(n.id, path)
 							return
 						}
 					}
@@ -1002,7 +1078,7 @@ func (a *workspace) canvasPointerInput(ev ui.PointerEvent, now time.Time, nodes 
 							headerH = boardSubHeaderH
 						}
 						if (ui.Rect{X: sec.x, Y: sec.y, W: sec.w, H: headerH}).Contains(pt) {
-							a.selectGraphNode(sec.id, a.tree.trail(sec.id))
+							handleHit(sec.id, a.tree.trail(sec.id))
 							return
 						}
 					}
@@ -1460,7 +1536,8 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 			style.Position(style.Absolute), style.Right(16),
 			style.Bottom(func() style.Length {
 				a.trackInk()
-				if a.drawing.dockOpen {
+				a.trackUI()
+				if a.drawing.dockOpen || a.mode == splitMode {
 					return style.Px(78)
 				}
 				return style.Px(16)
@@ -1469,7 +1546,7 @@ func (a *workspace) minimap(p palette, width, height float32, getState func() ([
 			style.Background(p.elevated), style.BorderWidth(1), style.BorderColor(p.border),
 			style.Shadow(style.BoxShadow{X: 0, Y: 3, Blur: 12, Spread: -2, Color: p.shadow}),
 			ui.Animate(&ui.Transition{Animation: animLayout, Position: true, Colors: true, Shadow: true}),
-		).Label("导航缩略图").
+		).Label("导航缩略图").Tooltip("拖动或点击缩略图快速跳转").
 			OnPointer(func(ev ui.PointerEvent) {
 				switch ev.Kind {
 				case ui.PointerPress:

@@ -10,16 +10,17 @@ import (
 
 // Unified Apple-inspired motion language for Folio.
 var (
-	animMicro         = ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut, Oklab: true}
-	animPress         = ui.Animation{Spring: ui.SpringOptions{Duration: 180 * time.Millisecond, Bounce: 0}}
-	animControl       = ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.08}}
-	animSurface       = ui.Animation{Spring: ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.05}}
-	animLayout        = ui.Animation{Spring: ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0}}
-	animCamera        = ui.Animation{Spring: ui.SpringOptions{Duration: 340 * time.Millisecond, Bounce: 0}}
-	animContent       = ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0}}
-	animFade          = ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut, NonMotion: true}
-	shapeSnapDur      = 240 * time.Millisecond
-	splitSaveDebounce = 220 * time.Millisecond
+	animMicro             = ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut, Oklab: true}
+	animPress             = ui.Animation{Spring: ui.SpringOptions{Duration: 180 * time.Millisecond, Bounce: 0}}
+	animControl           = ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.08}}
+	animSurface           = ui.Animation{Spring: ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.05}}
+	animLayout            = ui.Animation{Spring: ui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0}}
+	animCamera            = ui.Animation{Spring: ui.SpringOptions{Duration: 340 * time.Millisecond, Bounce: 0}}
+	animContent           = ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0}}
+	animFade              = ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut, NonMotion: true}
+	shapeSnapDur          = 240 * time.Millisecond
+	splitSaveDebounce     = 220 * time.Millisecond
+	cardDoubleClickWindow = 350 * time.Millisecond
 )
 
 var (
@@ -388,7 +389,7 @@ func (f *fadeTracker) start(key string, now time.Time) {
 	f.starts[key] = now
 }
 
-func (f *fadeTracker) progress(key string, now time.Time, dur time.Duration) (float32, bool) {
+func (f *fadeTracker) progress(key string, now time.Time, dur time.Duration, reduceMotion bool) (float32, bool) {
 	if len(f.starts) == 0 {
 		return 1, false
 	}
@@ -396,7 +397,7 @@ func (f *fadeTracker) progress(key string, now time.Time, dur time.Duration) (fl
 	if !ok {
 		return 1, false
 	}
-	if dur <= 0 {
+	if reduceMotion || dur <= 0 {
 		delete(f.starts, key)
 		return 1, false
 	}

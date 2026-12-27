@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
@@ -63,7 +64,13 @@ func friendlyError(err error) string {
 		return "操作超时，请稍后重试"
 	}
 	rawCheck := strings.Join(strings.Fields(strings.TrimSpace(err.Error())), " ")
+	var partialRollback *notebook.PartialRollbackError
+	if errors.As(err, &partialRollback) {
+		return "恢复备份未完成且回滚受阻，原数据已保留在目录 " + filepath.Base(partialRollback.BackupDir)
+	}
 	switch {
+	case errors.Is(err, notebook.ErrBackupArchiveInImport):
+		return "这是 Folio 整库备份文件，请通过「从备份恢复」导入"
 	case strings.Contains(rawCheck, "备份清单记录") || strings.Contains(rawCheck, "备份索引损坏") || strings.Contains(rawCheck, "备份笔记文件损坏") || strings.Contains(rawCheck, "备份文件缺少"):
 		return "备份文件不完整或已损坏，已取消恢复"
 	case errors.Is(err, notebook.ErrStoreIntegrity) || strings.Contains(rawCheck, "本地笔记库数据不完整"):
@@ -107,9 +114,11 @@ func friendlyError(err error) string {
 		return "手写批注记录读取异常，请点击重试"
 	case strings.Contains(low, "pdfkit") || strings.Contains(low, "pdfrenderer") || strings.Contains(raw, "无法渲染 PDF") || strings.Contains(raw, "PDF 渲染支持"):
 		return "这一页暂时无法显示，请点击重新加载"
-	case strings.Contains(raw, "设备存储空间不足"):
-		if strings.Contains(raw, "导入") {
-			return "设备存储空间不足，无法导入该文件"
+	case strings.Contains(raw, "设备存储空间不足") || strings.Contains(low, "enospc") || strings.Contains(low, "no space left"):
+		if idx := strings.Index(raw, "（至少需要 "); idx >= 0 {
+			if endRel := strings.Index(raw[idx:], "）"); endRel >= 0 {
+				return "设备存储空间不足" + raw[idx:idx+endRel+len("）")] + "，请清理空间后重试"
+			}
 		}
 		return "设备存储空间不足，请清理空间后重试"
 	case strings.Contains(raw, "压缩包内的单个文件体积超出安全上限"):
