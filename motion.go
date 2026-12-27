@@ -29,6 +29,12 @@ var (
 		Shadow:    true,
 		Animation: animMicro,
 	})
+	trCardFilter = ui.Animate(&ui.Transition{
+		Colors:    true,
+		Shadow:    true,
+		Opacity:   true,
+		Animation: animMicro,
+	})
 	trScrim = s.Of(
 		s.Enter(s.Opacity(0)),
 		s.Exit(s.Opacity(0)),
