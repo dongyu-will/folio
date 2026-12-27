@@ -35,7 +35,7 @@ func (a *workspace) toolbarLayout(width float32, verticalSplit bool) workspaceBa
 	if a.scope != "" {
 		room -= 96 // return to all notes
 	}
-	b.tight = room < 700
+	b.tight = room < 760
 	b.stacked = room < 440 && (b.hasDoc || a.scope != "")
 	if b.stacked {
 		b.height = 2 * (b.height - 6)
@@ -499,6 +499,7 @@ func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar)
 		hasNotes     bool
 		recite       bool
 		editing      bool
+		busy         bool
 		marginOpen   bool
 		hasExpand    bool
 		hasCollapsed bool
@@ -518,6 +519,7 @@ func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar)
 			hasNotes:     len(a.tree.order) > 0,
 			recite:       a.reciteMode,
 			editing:      a.editing(),
+			busy:         a.busy,
 			marginOpen:   a.pdf.marginOpen,
 			hasExpand:    hasExpand,
 			hasCollapsed: hasCollapsed,
@@ -580,10 +582,24 @@ func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar)
 		ui.Dynamic(func() {
 			k := backKey.Get()
 			if k.show {
-				pillButton(p, "返回全部", icArrowLeft, false, k.editing, func() { a.selectScope("") }).Style(s.Height(btnSize))
+				if bar.tight && width < 400 {
+					designToolbarButton(p, icArrowLeft, "返回全部", btnSize, false, k.editing, func() { a.selectScope("") })
+				} else {
+					pillButton(p, "返回全部", icArrowLeft, false, k.editing, func() { a.selectScope("") }).Style(s.Height(btnSize))
+				}
 			}
 		})
 		ui.Box().Style(s.Grow(1), s.MinWidth(0))
+	}
+	newNoteButton := func(k rightKey) {
+		newTip := a.tooltipFuncWithShortcutID("新建笔记", scNewNote)
+		if bar.tight {
+			designToolbarButton(p, icNotePlus, "新建笔记", btnSize, false, k.editing || k.busy, a.startAddNote).
+				Tooltip(newTip)
+		} else {
+			pillButton(p, "新建笔记", icNotePlus, false, k.editing || k.busy, a.startAddNote).
+				Style(s.Height(btnSize)).Tooltip(newTip)
+		}
 	}
 	viewControls := func() {
 		if bar.hasDoc {
@@ -611,6 +627,7 @@ func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar)
 	actions := func() {
 		ui.Dynamic(func() {
 			k := rtKey.Get()
+			newNoteButton(k)
 			if k.hasNotes {
 				if bar.tight {
 					designToolbarButton(p, icBook, "背诵", btnSize, k.recite, k.editing, a.toggleReciteMode).

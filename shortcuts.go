@@ -11,6 +11,7 @@ import (
 
 const (
 	scCommandPalette = "commandPalette"
+	scNewNote        = "newNote"
 	scSearchNotes    = "searchNotes"
 	scToggleSidebar  = "toggleSidebar"
 	scToggleRecite   = "toggleRecite"
@@ -51,6 +52,12 @@ var shortcutCatalog = []shortcutSpec{
 		Label:      "命令面板",
 		Hint:       "快速执行命令、切换笔记本或跳转笔记",
 		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyK},
+	},
+	{
+		ID:         scNewNote,
+		Label:      "新建笔记",
+		Hint:       "在当前笔记本或分组中新建一条笔记",
+		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyN},
 	},
 	{
 		ID:         scSearchNotes,

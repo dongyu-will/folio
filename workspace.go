@@ -1777,7 +1777,7 @@ func (a *workspace) confirmDiscardEdit() {
 		}
 		return
 	}
-	if closeDetail {
+	if closeDetail || a.selected == "" {
 		a.page = browse
 	}
 	a.flushImports()

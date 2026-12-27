@@ -727,10 +727,13 @@ func (a *workspace) graph(p palette, width, height float32) {
 						ui.Icon(icNotePlus).Style(style.Width(28), style.Height(28), style.TextColor(p.accent))
 						ui.Text(title).Style(style.FontSize(15), style.FontWeight(700), style.TextColor(p.ink), style.TextAlign(style.Center))
 						ui.Text(hint).Style(style.FontSize(12.5), style.LineHeight(1.45), style.TextColor(p.secondary), style.TextAlign(style.Center))
+						targetParent := ""
+						if isScoped {
+							targetParent = a.scope
+						}
 						ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
-							primaryButton(p, btnLabel, icNotePlus, a.busy, func() {
-								a.startAddChild()
-								a.notify()
+							primaryButton(p, btnLabel, icNotePlus, a.busy || a.editing(), func() {
+								a.startNewNote(targetParent)
 							})
 							if isScoped {
 								pillButton(p, "返回全部", icArrowLeft, true, false, func() {

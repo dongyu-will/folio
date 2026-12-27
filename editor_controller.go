@@ -14,8 +14,8 @@ import (
 
 func (a *workspace) editorHeading() (heading string, icon *ui.SVG, parentTitle string) {
 	if a.editMode == editNewChild {
-		if a.selected != "" && a.selected != a.tree.root {
-			if parent, ok := a.tree.notes[a.selected]; ok {
+		if a.draftParent != "" && a.draftParent != a.tree.root {
+			if parent, ok := a.tree.notes[a.draftParent]; ok {
 				parentTitle = noteTitle(parent)
 			}
 		}
@@ -48,7 +48,7 @@ func (a *workspace) isDescendantOf(rootID, candidateID string) bool {
 func (a *workspace) validParentCandidates(noteID string) []string {
 	var out []string
 	for _, id := range a.tree.order {
-		if id == "" || id == a.tree.root || a.isDescendantOf(noteID, id) {
+		if id == "" || id == a.tree.root || (noteID != "" && a.isDescendantOf(noteID, id)) {
 			continue
 		}
 		out = append(out, id)
@@ -97,7 +97,10 @@ func (a *workspace) startEditNote() {
 	a.notify()
 }
 
-func (a *workspace) startAddChild() {
+func (a *workspace) startNewNote(parentID string) {
+	if a.bookID == "" || a.busy || a.editing() {
+		return
+	}
 	a.cardMenuOpen = false
 	a.editMode, a.page = editNewChild, detail
 	a.draftTitle, a.draftBody = "", ""
@@ -106,15 +109,28 @@ func (a *workspace) startAddChild() {
 	a.origColorSet, a.origColor = false, 0
 	a.draftTags, a.origTags = "", ""
 	a.draftTagQuery = ""
-	parent := a.selected
+	parent := parentID
 	if parent == a.tree.root {
 		parent = ""
+	}
+	if parent != "" {
+		if _, ok := a.tree.notes[parent]; !ok {
+			parent = ""
+		}
 	}
 	a.draftParent, a.origParent = parent, parent
 	a.discardPrompt = false
 	a.pendingExit = exitNone
 	a.pendingCloseDetail = false
 	a.notify()
+}
+
+func (a *workspace) startAddNote() {
+	a.startNewNote(a.scope)
+}
+
+func (a *workspace) startAddChild() {
+	a.startNewNote(a.selected)
 }
 
 func (a *workspace) editorDirty() bool {
@@ -141,6 +157,9 @@ func (a *workspace) requestCancelEdit() {
 		a.discardPrompt = false
 		a.pendingExit = exitNone
 		a.pendingCloseDetail = false
+		if a.selected == "" {
+			a.page = browse
+		}
 		a.flushImports()
 		return
 	}
@@ -188,7 +207,11 @@ func (a *workspace) saveEditor() {
 	mode := a.editMode
 	id, bookID, title, body := a.selected, a.bookID, a.draftTitle, a.draftBody
 	bodyChanged := a.draftBody != a.origBody
-	isChild := id != "" && id != a.tree.root
+	targetParent := a.draftParent
+	if targetParent == a.tree.root {
+		targetParent = ""
+	}
+	isChild := targetParent != ""
 	var colorPtr *int
 	if a.draftColorSet {
 		v := a.draftColor
@@ -209,7 +232,7 @@ func (a *workspace) saveEditor() {
 	prevTrail := slices.Clone(a.currentTrail())
 	a.work(func() func() {
 		if mode == editNewChild {
-			book, newID, err := a.store.AddNoteWithMeta(bookID, id, title, body, colorPtr, tags)
+			book, newID, err := a.store.AddNoteWithMeta(bookID, targetParent, title, body, colorPtr, tags)
 			return func() {
 				if err != nil {
 					a.showError(err)
@@ -221,8 +244,15 @@ func (a *workspace) saveEditor() {
 				a.discardPrompt = false
 				a.pendingExit = exitNone
 				a.pendingCloseDetail = false
-				nextTrail := append(prevTrail, newID)
-				a.setNoteWithTrail(newID, nextTrail)
+				if targetParent != "" && targetParent == id && len(prevTrail) > 0 && prevTrail[len(prevTrail)-1] == targetParent {
+					nextTrail := append(prevTrail, newID)
+					a.setNoteWithTrail(newID, nextTrail)
+				} else {
+					a.setNote(newID)
+				}
+				if a.scope != "" && !slices.Contains(a.currentTrail(), a.scope) {
+					a.scope = ""
+				}
 				a.page = detail
 				if isChild {
 					a.showMessage("已新建子笔记", false)

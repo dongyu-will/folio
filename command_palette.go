@@ -215,6 +215,27 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 
 	var items []command.Item
 	if hasBook {
+		newNoteDetail := "在当前笔记本顶层新建一条笔记"
+		if a.scope != "" {
+			newNoteDetail = fmt.Sprintf("在当前分组「%s」下新建笔记", noteTitle(a.tree.notes[a.scope]))
+		}
+		items = append(items, command.Item{
+			ID:       "cmd:new-note",
+			Title:    "新建笔记",
+			Detail:   newNoteDetail,
+			Keywords: "new note create add 新建 创建 添加 笔记",
+			Shortcut: a.shortcutFor(scNewNote),
+			Disabled: !idle,
+		})
+		if a.selected != "" && a.selected != a.tree.root {
+			items = append(items, command.Item{
+				ID:       "cmd:new-child-note",
+				Title:    "新建子笔记",
+				Detail:   fmt.Sprintf("在「%s」下新建子笔记", noteTitle(a.tree.notes[a.selected])),
+				Keywords: "new child note subnote create add 新建 子笔记 子卡片 创建 添加",
+				Disabled: !idle,
+			})
+		}
 		items = append(items,
 			command.Item{
 				ID:       "cmd:search",
@@ -603,6 +624,14 @@ func (a *workspace) runCommandPaletteItem(id string) {
 		return
 	}
 	switch id {
+	case "cmd:new-note":
+		if a.bookID != "" && !a.busy {
+			a.startAddNote()
+		}
+	case "cmd:new-child-note":
+		if a.bookID != "" && !a.busy && a.selected != "" && a.selected != a.tree.root {
+			a.startAddChild()
+		}
 	case "cmd:search":
 		a.focusSidebarSearch(a.lastViewWide)
 	case "cmd:mode-canvas":

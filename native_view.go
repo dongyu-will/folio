@@ -278,7 +278,8 @@ func (a *workspace) view() {
 				bindShortcut(a.shortcutFor(scCommandPalette), a.openCommandPalette)
 				bindShortcut(a.shortcutFor(scOpenSettings), a.openPreferences)
 			}
-			if k.hasBook && !k.preview && !k.prefs && !k.editing && !k.paletteOpen {
+			if k.hasBook && !k.preview && !k.figraPreview && !k.prefs && !k.editing && !k.paletteOpen {
+				bindShortcut(a.shortcutFor(scNewNote), a.startAddNote)
 				bindShortcut(a.shortcutFor(scToggleSidebar), a.toggleSidebar)
 				bindShortcut(a.shortcutFor(scSearchNotes), func() {
 					if k.mode == pdfMode && a.pdf.document != "" && k.page == browse {

@@ -81,7 +81,7 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 			k := rk.Get()
 			n := a.tree.notes[k.selected]
 			ct := cardThemeFor(p, n)
-			if ct.tinted {
+			if ct.tinted && k.editMode != editNewChild {
 				ui.Box().Style(s.Width(s.Fill), s.Height(4), s.NoShrink(true), s.Background(ct.accent))
 			}
 			if a.editing() {
@@ -95,14 +95,26 @@ func (a *workspace) readerPanel(p palette, width, height float32, modal, showClo
 					barH = 52
 					padH = 18
 				}
-				heading, headingIcon, parentTitle := a.editorHeading()
+				_, headingIcon, _ := a.editorHeading()
 				ui.Row().Style(s.Height(barH), s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Padding(0, padH, 0, padH), s.Gap(8)).Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Grow(1), s.MinWidth(0)).Children(func() {
 						ui.Icon(headingIcon).Style(s.Width(16), s.Height(16), s.TextColor(p.accent), s.NoShrink(true))
-						ui.Text(heading).Style(s.FontSize(15), s.FontWeight(700), s.LetterSpacing(-0.2), s.TextColor(p.ink), s.SingleLine(true), s.NoShrink(true))
-						if parentTitle != "" {
-							ui.Text("· 上级：「"+parentTitle+"」").Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
-						}
+						ui.Text(func() string {
+							a.trackUI()
+							h, _, _ := a.editorHeading()
+							return h
+						}).Style(s.FontSize(15), s.FontWeight(700), s.LetterSpacing(-0.2), s.TextColor(p.ink), s.SingleLine(true), s.NoShrink(true))
+						ui.Show(func() bool {
+							a.trackUI()
+							_, _, pt := a.editorHeading()
+							return pt != ""
+						}, func() {
+							ui.Text(func() string {
+								a.trackUI()
+								_, _, pt := a.editorHeading()
+								return "· 上级：「" + pt + "」"
+							}).Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+						})
 					})
 					if showClose {
 						iconButton(p, icClose, "关闭笔记卡片", false, k.busy, func() {
@@ -856,7 +868,6 @@ func (a *workspace) imageView(p palette, width, height float32) {
 func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 	a.ensureReactive()
 
-	_, _, parentTitle := a.editorHeading()
 	pad := float32(24)
 	if a.touchUI() || availH < 420 {
 		pad = 16
@@ -865,8 +876,18 @@ func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 
 	ui.Column().Key("editor-pane").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), trCrossfade).Children(func() {
 		ui.ScrollView().Key("editor").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(10), s.Padding(pad, pad, 12), trCrossfade).Children(func() {
-			if !headerShown && parentTitle != "" {
-				ui.Text("上级笔记：「"+parentTitle+"」").Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true), s.Ellipsis("…"))
+			if !headerShown {
+				ui.Show(func() bool {
+					a.trackUI()
+					_, _, pt := a.editorHeading()
+					return pt != ""
+				}, func() {
+					ui.Text(func() string {
+						a.trackUI()
+						_, _, pt := a.editorHeading()
+						return "上级笔记：「" + pt + "」"
+					}).Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true), s.Ellipsis("…"))
+				})
 			}
 			ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 				ui.Text("标题").Style(s.FontSize(12), s.FontWeight(600), s.TextColor(p.secondary))
@@ -941,13 +962,17 @@ func (a *workspace) editor(p palette, width, availH float32, headerShown bool) {
 				tf.Placeholder("输入标签，回车或保存时自动添加…").Label("标签").
 					Style(s.Width(s.Fill), s.MinHeight(36), s.Radius(8), s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border))
 			})
-			if a.editMode == editNote {
+			if a.editMode == editNote || a.editMode == editNewChild {
 				type parentOption struct {
 					id    string
 					title string
 					depth int
 				}
-				cands := a.validParentCandidates(a.selected)
+				excludeID := ""
+				if a.editMode == editNote {
+					excludeID = a.selected
+				}
+				cands := a.validParentCandidates(excludeID)
 				allParents := make([]parentOption, 0, len(cands)+1)
 				allParents = append(allParents, parentOption{id: "", title: "顶层（无上级）", depth: 0})
 				titleByID := make(map[string]string, len(cands)+1)
