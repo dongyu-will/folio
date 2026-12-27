@@ -48,7 +48,9 @@ func newLinksTestWorkspace(t *testing.T) (*workspace, *notebook.Store, chan func
 			uiQueue <- fn
 		},
 	}
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
 	app.setLibrary(lib, book.ID)
+	drainLinksUIQueue(t, uiQueue, nil)
 	return app, store, uiQueue
 }
 
@@ -423,11 +425,13 @@ func TestLinkPickerLazyLoadingAtScale(t *testing.T) {
 			uiQueue <- fn
 		},
 	}
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
 	candidateCalls := 0
 	app.onLinkCandidates = func(string) {
 		candidateCalls++
 	}
 	app.setLibrary(lib, book.ID)
+	drainLinksUIQueue(t, uiQueue, nil)
 	app.openNote("n-0000")
 	app.notify()
 

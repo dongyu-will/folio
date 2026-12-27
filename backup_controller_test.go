@@ -24,6 +24,7 @@ func newBackupTestWorkspace(t *testing.T, dir string) (*workspace, func(label st
 			uiQueue <- fn
 		},
 	}
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
 	drainUntilIdle := func(label string) {
 		t.Helper()
 		deadline := time.After(5 * time.Second)

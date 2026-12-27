@@ -606,12 +606,15 @@ func (a *workspace) confirmDeleteBook() {
 
 func (a *workspace) deleteBook(bookID string) (notebook.Library, error) {
 	a.drawingWrites.suspendFlush()
+	a.pdfPageWrites.suspendFlush()
 	deletedOK := false
 	defer func() {
 		if deletedOK {
 			a.drawingWrites.forget(bookID)
+			a.pdfPageWrites.forget(bookID)
 		}
 		a.drawingWrites.resumeFlush(false)
+		a.pdfPageWrites.resumeFlush(false)
 	}()
 	closePDFRendererCache()
 	library, err := a.store.DeleteBook(bookID)

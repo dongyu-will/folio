@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"maps"
 	"runtime"
 	"slices"
@@ -13,24 +14,12 @@ import (
 	"github.com/egoist/mygo/ui/mobile"
 )
 
-func (a *workspace) saveSettings(next notebook.Settings) bool {
-	if a.settingsLoadFailed {
-		a.showMessage("因启动时未能读取原设置，已暂停保存设置以保护原文件", true)
-		a.notify()
-		return false
-	}
-	if a.store != nil {
-		if err := a.store.SaveSettings(next); err != nil {
-			a.showError(err)
-			a.notify()
-			return false
-		}
-	}
+func (a *workspace) applySettingsState(next notebook.Settings) bool {
 	appearanceChanged := a.settings.Appearance != next.Appearance
 	shortcutsChanged := a.settings.WheelPanMod != next.WheelPanMod ||
 		a.settings.WheelZoomMod != next.WheelZoomMod ||
 		!maps.Equal(a.settings.Shortcuts, next.Shortcuts)
-	a.settings = next
+	a.settings = cloneSettings(next)
 	a.settingsLoadFailed = false
 	if shortcutsChanged {
 		a.shortcutRev++
@@ -40,6 +29,99 @@ func (a *workspace) saveSettings(next notebook.Settings) bool {
 		if win := a.window(); win != nil {
 			_ = win.SetBackgroundColor(windowBackgroundForAppearance(next.Appearance))
 		}
+	}
+	return appearanceChanged
+}
+
+func (a *workspace) ensurePersistedSettingsBaseline() {
+	if !a.hasPersistedSettings {
+		a.persistedSettings = cloneSettings(a.settings)
+		a.hasPersistedSettings = true
+	}
+}
+
+func (a *workspace) persistSettingsQuiet(next notebook.Settings, logCtx string) {
+	a.ensurePersistedSettingsBaseline()
+	next = cloneSettings(next)
+	a.settingsRev++
+	rev := a.settingsRev
+	a.settings = next
+	if a.store == nil || a.settingsLoadFailed || a.restoreInFlight.Load() {
+		return
+	}
+	if a.hasUI() {
+		epoch := a.settingsWrites.currentEpoch()
+		a.settingsWrites.enqueue(a.store, settingsSave{
+			rev:      rev,
+			epoch:    epoch,
+			settings: next,
+			report: func(err error) {
+				log.Printf("folio warning: %s: %v", logCtx, err)
+			},
+		})
+		return
+	}
+	if err := a.store.SaveSettings(next); err != nil {
+		log.Printf("folio warning: %s: %v", logCtx, err)
+	} else {
+		a.persistedSettings = cloneSettings(next)
+		a.hasPersistedSettings = true
+		a.settingsWrites.recordSaved(rev, next)
+	}
+}
+
+func (a *workspace) saveSettings(next notebook.Settings) bool {
+	if a.settingsLoadFailed {
+		a.showMessage("因启动时未能读取原设置，已暂停保存设置以保护原文件", true)
+		a.notify()
+		return false
+	}
+	a.ensurePersistedSettingsBaseline()
+	next = cloneSettings(next)
+	if !a.hasUI() {
+		if a.store != nil {
+			if err := a.store.SaveSettings(next); err != nil {
+				a.showError(err)
+				a.notify()
+				return false
+			}
+		}
+		a.settingsRev++
+		a.persistedSettings = cloneSettings(next)
+		a.hasPersistedSettings = true
+		a.settingsWrites.recordSaved(a.settingsRev, next)
+		if a.applySettingsState(next) {
+			a.notifyAll()
+			return true
+		}
+		a.notify()
+		return true
+	}
+	a.settingsRev++
+	rev := a.settingsRev
+	appearanceChanged := a.applySettingsState(next)
+	if a.store != nil && !a.restoreInFlight.Load() {
+		epoch := a.settingsWrites.currentEpoch()
+		a.settingsWrites.enqueue(a.store, settingsSave{
+			rev:      rev,
+			epoch:    epoch,
+			settings: next,
+			report: func(err error) {
+				a.updateUI(func() {
+					if a.settingsRev != rev {
+						return
+					}
+					rollback, ok := a.settingsWrites.takeRollback(rev, epoch, a.persistedSettings)
+					if !ok {
+						return
+					}
+					a.applySettingsState(rollback)
+					a.showError(err)
+				})
+			},
+		})
+	}
+	if appearanceChanged {
 		a.notifyAll()
 		return true
 	}

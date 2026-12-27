@@ -428,6 +428,13 @@ func TestBatch2InlineBookRename(t *testing.T) {
 		t.Fatalf("seed book via import: %v", err)
 	}
 	app.setLibrary(res.Library, res.BookID)
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
+	select {
+	case fn := <-uiCh:
+		fn()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial async loadDrawing")
+	}
 	app.settings.SidebarCollapsed = true
 
 	origTitle := app.tree.book.Title
@@ -1706,11 +1713,7 @@ func TestLifecycleFlushAndDesktopExitGuards(t *testing.T) {
 
 	// 1. marshalSessionState flushes pendingPDFSave, pendingSplitSave, and failed drawingWrites.
 	app.pdfPageSaveMu.Lock()
-	app.pendingPDFSave = struct {
-		bookID string
-		docID  string
-		page   int
-	}{bookID: book.ID, docID: "doc-1", page: 5}
+	app.pendingPDFSave = pdfPageSave{bookID: book.ID, docID: "doc-1", page: 5}
 	app.pdfPageSaveMu.Unlock()
 	app.splitSaveMu.Lock()
 	app.pendingSplitSave = struct {

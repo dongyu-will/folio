@@ -51,6 +51,7 @@ func TestBookSettingsInlineRenameAndValidation(t *testing.T) {
 	app := &workspace{store: store}
 	uiCh := make(chan func(), 8)
 	app.postUI = func(fn func()) { uiCh <- fn }
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
 
 	tester := ui.NewTester(app.view, 1280, 800)
 	defer tester.Close()
@@ -67,6 +68,7 @@ func TestBookSettingsInlineRenameAndValidation(t *testing.T) {
 	_, book1ID := seedRenameTestBook(t, store, "线性代数.pdf")
 	lib, book2ID := seedRenameTestBook(t, store, "概率论.pdf")
 	app.setLibrary(lib, book1ID)
+	drainSingleUITask(t, uiCh, "initial loadDrawing")
 	app.openPreferencesAtBook()
 	tester.Frame()
 
@@ -139,6 +141,7 @@ func TestBookSettingsInlineRenameAndValidation(t *testing.T) {
 
 	// Switching books via setLibrary resyncs the input signal to the newly selected book.
 	app.setLibrary(loaded, book2ID)
+	drainSingleUITask(t, uiCh, "switch book loadDrawing")
 	app.notify()
 	tester.Frame()
 	if !tester.HasText("概率论") {

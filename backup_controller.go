@@ -17,8 +17,10 @@ func (a *workspace) exportBackup() {
 	if a.busy || a.store == nil || !a.hasUI() {
 		return
 	}
-	a.flushPendingSplitSave()
-	a.flushPendingPDFPageSave()
+	a.enqueuePendingPDFPageSave()
+	if !a.flushPendingSplitSave() {
+		return
+	}
 	fileName := "folio-backup-" + time.Now().Format("20060102-1504") + ".zip"
 	saveCopyFn := a.saveBackupDialogFn
 	if saveCopyFn == nil {
@@ -161,50 +163,60 @@ func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *
 		a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 		a.showProgress("正在恢复整库备份…")
 	})
+	// Serialize the restore boundary with the timer's handoff to the writer.
+	// Keep both debounced values until the replacement has actually committed.
+	a.pdfPageSaveMu.Lock()
 	a.restoreInFlight.Store(true)
+	if a.pdfPageSaveTimer != nil {
+		a.pdfPageSaveTimer.Stop()
+		a.pdfPageSaveTimer = nil
+	}
+	a.pdfPageSaveMu.Unlock()
 	a.drawingWrites.suspendFlush()
-	restoredOK := false
-	defer func() {
-		if restoredOK {
-			a.clearPendingSaves()
-			a.drawingWrites.resumeFlush(true)
-		} else {
-			a.drawingWrites.resumeFlush(false)
-		}
-		a.restoreInFlight.Store(false)
-	}()
+	a.settingsWrites.suspendFlush()
+	a.pdfPageWrites.suspendFlush()
 	closePDFRendererCache()
 	lib, restoredSettings, err := a.store.RestoreBackupZIP(chosen)
-	if err == nil {
-		restoredOK = true
-	} else {
-		var partialRollback *notebook.PartialRollbackError
-		if errors.As(err, &partialRollback) {
-			_, _ = messageFn(mygo.MessageOptions{
-				Parent:  win,
-				Type:    mygo.MessageError,
-				Title:   "恢复备份未完成",
-				Message: "回滚原数据时遇到异常，请手动保留以下目录以恢复数据：",
-				Detail:  partialRollback.BackupDir,
-				Buttons: []string{"知道了"},
-			})
-		}
+	var partialRollback *notebook.PartialRollbackError
+	if errors.As(err, &partialRollback) {
+		_, _ = messageFn(mygo.MessageOptions{
+			Parent:  win,
+			Type:    mygo.MessageError,
+			Title:   "恢复备份未完成",
+			Message: "回滚原数据时遇到异常，请手动保留以下目录以恢复数据：",
+			Detail:  partialRollback.BackupDir,
+			Buttons: []string{"知道了"},
+		})
 	}
 	return func() {
-		if err != nil {
-			a.showError(err)
-			return
+		// Do not reopen writers between the directory swap and the UI callback.
+		// A queued update check could otherwise save the old settings to the new store.
+		if err == nil {
+			a.applyRestoredLibrary(lib, restoredSettings)
 		}
-		a.applyRestoredLibrary(lib, restoredSettings)
+		a.drawingWrites.resumeFlush(false)
+		a.settingsWrites.resumeFlush(false)
+		a.pdfPageWrites.resumeFlush(false)
+		a.restoreInFlight.Store(false)
+		if err != nil {
+			if partialRollback == nil {
+				a.enqueuePendingPDFPageSave()
+				a.flushPendingSplitSave()
+			}
+			a.showError(err)
+		}
 	}
 }
 
 func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings notebook.Settings) {
-	// Discard queued/failed pre-restore ink jobs so neither latest() nor OnQuit flush() replays stale strokes.
-	a.drawingWrites.reset()
+	// Discard queued/failed pre-restore jobs so neither latest() nor OnQuit flush() replays stale writes.
+	a.clearPendingSaves()
+	a.settingsRev++
 	a.releaseMemoryCaches()
 	a.resetMediaDims()
-	a.settings = restoredSettings
+	a.settings = cloneSettings(restoredSettings)
+	a.persistedSettings = cloneSettings(restoredSettings)
+	a.hasPersistedSettings = true
 	a.settingsLoadFailed = false
 	a.shortcutRev++
 	syncAppTheme(restoredSettings.Appearance)
