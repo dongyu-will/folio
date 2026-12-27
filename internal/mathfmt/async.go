@@ -262,7 +262,6 @@ const (
 	opZoom
 	opPan
 	opOrbit
-	opDragPoint
 	opPointerDown
 	opPointerMove
 	opPointerUp
@@ -403,10 +402,6 @@ func (w *SessionWorker) run() {
 			if sess != nil {
 				w.emit(sess.Orbit(op.dx, op.dy), false)
 			}
-		case opDragPoint:
-			if sess != nil {
-				w.emit(sess.DragPoint(op.id, op.x, op.y), false)
-			}
 		case opPointerDown:
 			dragMode = 0
 			dragPtID = ""
@@ -482,7 +477,7 @@ func (w *SessionWorker) enqueue(op sessionOp) {
 		for len(w.ops) > 0 {
 			tail := w.ops[len(w.ops)-1].kind
 			switch tail {
-			case opPan, opOrbit, opZoom, opDragPoint, opPointerMove, opSetParam, opSetStep:
+			case opPan, opOrbit, opZoom, opPointerMove, opSetParam, opSetStep:
 				w.ops[len(w.ops)-1] = sessionOp{}
 				w.ops = w.ops[:len(w.ops)-1]
 			default:
@@ -510,12 +505,6 @@ func (w *SessionWorker) enqueue(op sessionOp) {
 		if n > 0 && w.ops[n-1].kind == opOrbit {
 			w.ops[n-1].dx += op.dx
 			w.ops[n-1].dy += op.dy
-			return
-		}
-	case opDragPoint:
-		if n > 0 && w.ops[n-1].kind == opDragPoint && w.ops[n-1].id == op.id {
-			w.ops[n-1].x = op.x
-			w.ops[n-1].y = op.y
 			return
 		}
 	case opPointerMove:
@@ -571,10 +560,6 @@ func (w *SessionWorker) Pan(dx, dy float64) {
 
 func (w *SessionWorker) Orbit(dx, dy float64) {
 	w.enqueue(sessionOp{kind: opOrbit, dx: dx, dy: dy})
-}
-
-func (w *SessionWorker) DragPoint(id string, x, y float64) {
-	w.enqueue(sessionOp{kind: opDragPoint, id: id, x: x, y: y})
 }
 
 func (w *SessionWorker) PointerDown(has3D, hasInteractivePoints bool, figX, figY, radiusPx float64) {
