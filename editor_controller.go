@@ -400,6 +400,7 @@ func (a *workspace) confirmDeleteBook() {
 		if res.Button != 1 {
 			return func() {}
 		}
+		a.drawingWrites.forget(bookID)
 		a.drawingWrites.wait()
 		closePDFRendererCache()
 		library, err := a.store.DeleteBook(bookID)
@@ -408,7 +409,6 @@ func (a *workspace) confirmDeleteBook() {
 				a.showError(err)
 				return
 			}
-			a.drawingWrites.forget(bookID)
 			a.preferencesOpen = false
 			a.setLibrary(library, "")
 			a.showMessage("已删除笔记本「"+title+"」", false)
