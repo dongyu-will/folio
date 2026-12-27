@@ -21,12 +21,14 @@ var (
 func closePDFRendererCachePlatform() {
 	windowsPDFExecCache.reset()
 	windowsPDFMetaCache.reset()
+	windowsWinRTDisabled.Store(false)
 }
 
 func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, output string, background bool) (pdfRenderResult, error) {
 	return renderWindowsPDFWithFallback(ctx, windowsPDFRenderBackends{
-		helperPath: windowsPDFHelperPath,
-		lookPath:   windowsPDFExecCache.lookPath,
+		helperPath:    windowsPDFHelperPath,
+		lookPath:      windowsPDFExecCache.lookPath,
+		winrtDisabled: &windowsWinRTDisabled,
 		runHelper: func(ctx context.Context, helper string) (pdfRenderResult, error) {
 			return pdfDaemonSlotFor(background).render(ctx, helper, path, page, maxSide, output)
 		},
@@ -76,7 +78,10 @@ func renderWithMutool(ctx context.Context, mutool, path string, page, maxSide in
 	}
 	out, err := hiddenWindowsCmd(ctx, mutool, "draw", "-o", output, "-r", strconv.Itoa(dpi), path, strconv.Itoa(page+1)).CombinedOutput()
 	if err != nil {
-		return pdfRenderResult{}, errors.New(strings.TrimSpace(string(out)))
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return pdfRenderResult{}, errors.New(msg)
+		}
+		return pdfRenderResult{}, err
 	}
 	if count == 0 {
 		count = page + 1
@@ -110,7 +115,10 @@ func renderWithPdftoppm(ctx context.Context, pdftoppm, path string, page, maxSid
 		path, prefix,
 	).CombinedOutput()
 	if err != nil {
-		return pdfRenderResult{}, errors.New(strings.TrimSpace(string(out)))
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return pdfRenderResult{}, errors.New(msg)
+		}
+		return pdfRenderResult{}, err
 	}
 	generated := prefix + ".png"
 	if generated != output {
@@ -124,10 +132,16 @@ func renderWithPdftoppm(ctx context.Context, pdftoppm, path string, page, maxSid
 
 const winrtPowerShellDaemonScript = `
 $ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8NoBom
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
 $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
+$null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime]
+$null = [System.IO.WindowsRuntimeStreamExtensions]
 
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
   $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation` + "`1" + `'
@@ -135,6 +149,9 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
 $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
   $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
 })[0]
+if ($null -eq $asTaskGeneric -or $null -eq $asTaskAction) {
+  throw "WinRT AsTask unavailable"
+}
 
 function Await-Async($op, [type]$resType) {
   $m = $asTaskGeneric.MakeGenericMethod($resType)

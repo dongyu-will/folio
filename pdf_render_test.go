@@ -1043,6 +1043,216 @@ func TestWindowsPDFFallbackOrderAndCancellation(t *testing.T) {
 		}
 	})
 
+	t.Run("returns real backend error instead of errNoWindowsPDFRenderer when backends exist", func(t *testing.T) {
+		// 1. Single WinRT backend returning res.Error (e.g. page out of range) must not be masked.
+		_, err := renderWindowsPDFWithFallback(context.Background(), windowsPDFRenderBackends{
+			helperPath: func() string { return "" },
+			lookPath: func(name string) (string, error) {
+				if name == "powershell" {
+					return "/bin/powershell", nil
+				}
+				return "", exec.ErrNotFound
+			},
+			runWinRT: func(context.Context, string) (pdfRenderResult, error) {
+				return pdfRenderResult{Error: "页码超出范围"}, nil
+			},
+			runMutool: func(context.Context, string) (pdfRenderResult, error) {
+				return pdfRenderResult{}, errors.New("should not run")
+			},
+		})
+		if err == nil || errors.Is(err, errNoWindowsPDFRenderer) || !strings.Contains(err.Error(), "页码超出范围") {
+			t.Fatalf("expected WinRT res.Error to be preserved, got %v", err)
+		}
+
+		// 2. Multiple attempted backends return the last real backend error.
+		mutoolCorruptErr := errors.New("mutool: corrupt pdf xref")
+		_, err = renderWindowsPDFWithFallback(context.Background(), windowsPDFRenderBackends{
+			helperPath: func() string { return "mgnote-pdf.exe" },
+			lookPath: func(name string) (string, error) {
+				if name == "powershell" || name == "mutool" {
+					return "/bin/" + name, nil
+				}
+				return "", exec.ErrNotFound
+			},
+			runHelper: func(context.Context, string) (pdfRenderResult, error) {
+				return pdfRenderResult{Error: "helper: invalid header"}, nil
+			},
+			runWinRT: func(context.Context, string) (pdfRenderResult, error) {
+				return pdfRenderResult{Error: "winrt: file is corrupted"}, nil
+			},
+			runMutool: func(context.Context, string) (pdfRenderResult, error) {
+				return pdfRenderResult{}, mutoolCorruptErr
+			},
+		})
+		if !errors.Is(err, mutoolCorruptErr) || errors.Is(err, errNoWindowsPDFRenderer) {
+			t.Fatalf("expected last backend error %v, got %v", mutoolCorruptErr, err)
+		}
+
+		// 3. Context cancellation still takes priority over earlier recorded backend errors.
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err = renderWindowsPDFWithFallback(ctx, windowsPDFRenderBackends{
+			helperPath: func() string { return "" },
+			lookPath: func(name string) (string, error) {
+				return "/bin/" + name, nil
+			},
+			runWinRT: func(context.Context, string) (pdfRenderResult, error) {
+				return pdfRenderResult{Error: "winrt: corrupt pdf"}, nil
+			},
+			runMutool: func(context.Context, string) (pdfRenderResult, error) {
+				cancel()
+				return pdfRenderResult{}, errors.New("mutool interrupted")
+			},
+			runPdftoppm: func(context.Context, string) (pdfRenderResult, error) {
+				return pdfRenderResult{Count: 1}, nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled to take priority, got %v", err)
+		}
+	})
+
+	t.Run("winrt unavailability circuit breaker skips PowerShell until closePDFRendererCachePlatform resets it", func(t *testing.T) {
+		closePDFRendererCachePlatform()
+		defer closePDFRendererCachePlatform()
+
+		var winrtCalls, mutoolCalls int
+		var winrtFailInit bool
+		var winrtDocErr string
+		var calls []string
+
+		render := func(ctx context.Context) (pdfRenderResult, error) {
+			calls = nil
+			return renderWindowsPDFWithFallback(ctx, windowsPDFRenderBackends{
+				helperPath:    func() string { return "" },
+				winrtDisabled: &windowsWinRTDisabled,
+				lookPath: func(name string) (string, error) {
+					calls = append(calls, "look:"+name)
+					if name == "powershell" || name == "mutool" {
+						return "/bin/" + name, nil
+					}
+					return "", exec.ErrNotFound
+				},
+				runWinRT: func(ctx context.Context, _ string) (pdfRenderResult, error) {
+					calls = append(calls, "winrt")
+					winrtCalls++
+					if err := ctx.Err(); err != nil {
+						return pdfRenderResult{}, err
+					}
+					if winrtFailInit {
+						return pdfRenderResult{}, errors.New("PDF 渲染进程无响应")
+					}
+					if winrtDocErr != "" {
+						return pdfRenderResult{Error: winrtDocErr}, nil
+					}
+					return pdfRenderResult{Count: 15, Width: 595, Height: 842}, nil
+				},
+				runMutool: func(_ context.Context, _ string) (pdfRenderResult, error) {
+					calls = append(calls, "mutool")
+					mutoolCalls++
+					return pdfRenderResult{Count: 9, Width: 595, Height: 842}, nil
+				},
+			})
+		}
+
+		// 1. Per-document JSON error (res.Error) must NOT trip the circuit breaker.
+		winrtDocErr = "页码超出范围"
+		res, err := render(context.Background())
+		if err != nil || res.Count != 9 {
+			t.Fatalf("expected mutool fallback on doc error, res=%+v err=%v", res, err)
+		}
+		if windowsWinRTDisabled.Load() {
+			t.Fatal("per-document WinRT res.Error must not trip unavailability circuit breaker")
+		}
+		winrtDocErr = ""
+		res, err = render(context.Background())
+		if err != nil || res.Count != 15 || winrtCalls != 2 {
+			t.Fatalf("expected WinRT to remain enabled after doc error, res=%+v err=%v winrtCalls=%d", res, err, winrtCalls)
+		}
+
+		// 2. Context cancellation during WinRT must NOT trip the circuit breaker.
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		_, err = renderWindowsPDFWithFallback(cancelCtx, windowsPDFRenderBackends{
+			helperPath:    func() string { return "" },
+			winrtDisabled: &windowsWinRTDisabled,
+			lookPath: func(name string) (string, error) {
+				return "/bin/" + name, nil
+			},
+			runWinRT: func(context.Context, string) (pdfRenderResult, error) {
+				cancel()
+				return pdfRenderResult{}, context.Canceled
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if windowsWinRTDisabled.Load() {
+			t.Fatal("context cancellation must not trip WinRT unavailability circuit breaker")
+		}
+
+		// 3. Environment/init failure (non-nil err with live ctx) trips circuit breaker.
+		winrtFailInit = true
+		res, err = render(context.Background())
+		if err != nil || res.Count != 9 {
+			t.Fatalf("expected fallback to mutool on WinRT init failure, res=%+v err=%v", res, err)
+		}
+		if !windowsWinRTDisabled.Load() {
+			t.Fatal("expected WinRT init failure to trip unavailability circuit breaker")
+		}
+		if !slices.Equal(calls, []string{"look:powershell", "winrt", "look:mutool", "mutool"}) {
+			t.Fatalf("unexpected calls on initial WinRT failure: %v", calls)
+		}
+
+		// 4. Subsequent renders skip PowerShell lookup and execution, going straight to CLI.
+		callsBefore := winrtCalls
+		for range 3 {
+			res, err = render(context.Background())
+			if err != nil || res.Count != 9 {
+				t.Fatalf("expected direct CLI fallback while tripped, res=%+v err=%v", res, err)
+			}
+			if !slices.Equal(calls, []string{"look:mutool", "mutool"}) {
+				t.Fatalf("expected PowerShell to be skipped while circuit breaker tripped, got %v", calls)
+			}
+		}
+		if winrtCalls != callsBefore {
+			t.Fatalf("expected zero additional WinRT calls while tripped, got %d -> %d", callsBefore, winrtCalls)
+		}
+
+		// 5. closePDFRendererCachePlatform() resets the circuit breaker and restores WinRT probing.
+		winrtFailInit = false
+		closePDFRendererCachePlatform()
+		if windowsWinRTDisabled.Load() {
+			t.Fatal("expected closePDFRendererCachePlatform to reset WinRT circuit breaker")
+		}
+		res, err = render(context.Background())
+		if err != nil || res.Count != 15 {
+			t.Fatalf("expected WinRT probing to resume after cache reset, res=%+v err=%v", res, err)
+		}
+		if !slices.Equal(calls, []string{"look:powershell", "winrt"}) {
+			t.Fatalf("unexpected calls after reset: %v", calls)
+		}
+		if mutoolCalls != 5 {
+			t.Fatalf("expected 5 total mutool calls (1 doc-err + 1 trip + 3 bypassed), got %d", mutoolCalls)
+		}
+	})
+
+	t.Run("winrt PowerShell daemon script configures UTF-8 without BOM", func(t *testing.T) {
+		src, err := os.ReadFile("pdf_render_windows.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(src)
+		for _, want := range []string{
+			"System.Text.UTF8Encoding($false)",
+			"[Console]::InputEncoding = $utf8NoBom",
+			"[Console]::OutputEncoding = $utf8NoBom",
+			"$OutputEncoding = $utf8NoBom",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("expected winrtPowerShellDaemonScript to contain %q", want)
+			}
+		}
+	})
+
 	t.Run("short-circuits immediately on context cancellation before each branch", func(t *testing.T) {
 		// 1. Pre-canceled context never invokes helper or LookPath.
 		canceledCtx, cancel := context.WithCancel(context.Background())

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -461,40 +462,66 @@ var (
 	mutoolBoxRe       = regexp.MustCompile(`\[\s*([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s*\]`)
 
 	errNoWindowsPDFRenderer = errors.New("找不到可用 PDF 渲染器（请确认系统支持 Windows WinRT PDF 或安装 MuPDF/Poppler）")
+	windowsWinRTDisabled    atomic.Bool
 )
 
 const pdfCLIMetaCacheMaxEntries = 64
 
 type windowsPDFRenderBackends struct {
-	helperPath  func() string
-	lookPath    func(name string) (string, error)
-	runHelper   func(ctx context.Context, helper string) (pdfRenderResult, error)
-	runWinRT    func(ctx context.Context, powershell string) (pdfRenderResult, error)
-	runMutool   func(ctx context.Context, mutool string) (pdfRenderResult, error)
-	runPdftoppm func(ctx context.Context, pdftoppm string) (pdfRenderResult, error)
+	helperPath    func() string
+	lookPath      func(name string) (string, error)
+	winrtDisabled *atomic.Bool
+	runHelper     func(ctx context.Context, helper string) (pdfRenderResult, error)
+	runWinRT      func(ctx context.Context, powershell string) (pdfRenderResult, error)
+	runMutool     func(ctx context.Context, mutool string) (pdfRenderResult, error)
+	runPdftoppm   func(ctx context.Context, pdftoppm string) (pdfRenderResult, error)
 }
 
 func renderWindowsPDFWithFallback(ctx context.Context, b windowsPDFRenderBackends) (pdfRenderResult, error) {
 	if err := ctx.Err(); err != nil {
 		return pdfRenderResult{}, err
 	}
+	var lastErr error
+	recordErr := func(res pdfRenderResult, err error) {
+		if err != nil {
+			lastErr = err
+		} else if res.Error != "" {
+			lastErr = errors.New(res.Error)
+		}
+	}
 	// 1. Prefer bundled WinRT C# helper daemon when packaged alongside the app.
 	if b.helperPath != nil && b.runHelper != nil {
 		if helper := b.helperPath(); helper != "" {
-			if res, err := b.runHelper(ctx, helper); err == nil && res.Error == "" {
+			res, err := b.runHelper(ctx, helper)
+			if err == nil && res.Error == "" {
 				return res, nil
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pdfRenderResult{}, ctxErr
+			}
+			recordErr(res, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return pdfRenderResult{}, err
 	}
-	// 2. Prefer built-in zero-dependency Windows 10/11 WinRT PdfDocument PowerShell daemon.
-	if b.lookPath != nil && b.runWinRT != nil {
+	// 2. Prefer built-in zero-dependency Windows 10/11 WinRT PdfDocument PowerShell daemon,
+	// unless WinRT was previously tripped as unavailable in this session.
+	if b.lookPath != nil && b.runWinRT != nil && (b.winrtDisabled == nil || !b.winrtDisabled.Load()) {
 		if ps, err := b.lookPath("powershell"); err == nil && ps != "" {
-			if res, err := b.runWinRT(ctx, ps); err == nil && res.Error == "" {
+			res, err := b.runWinRT(ctx, ps)
+			if err == nil && res.Error == "" {
 				return res, nil
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pdfRenderResult{}, ctxErr
+			}
+			// Trip the session circuit breaker only on environment/init/transport failures
+			// (non-nil error), not on per-document JSON errors (res.Error != "").
+			if err != nil && b.winrtDisabled != nil {
+				b.winrtDisabled.Store(true)
+			}
+			recordErr(res, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -503,9 +530,14 @@ func renderWindowsPDFWithFallback(ctx context.Context, b windowsPDFRenderBackend
 	// 3. Fallback to installed CLI PDF tools if present on PATH.
 	if b.lookPath != nil && b.runMutool != nil {
 		if mutool, err := b.lookPath("mutool"); err == nil && mutool != "" {
-			if res, err := b.runMutool(ctx, mutool); err == nil && res.Error == "" {
+			res, err := b.runMutool(ctx, mutool)
+			if err == nil && res.Error == "" {
 				return res, nil
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pdfRenderResult{}, ctxErr
+			}
+			recordErr(res, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -513,13 +545,21 @@ func renderWindowsPDFWithFallback(ctx context.Context, b windowsPDFRenderBackend
 	}
 	if b.lookPath != nil && b.runPdftoppm != nil {
 		if pdftoppm, err := b.lookPath("pdftoppm"); err == nil && pdftoppm != "" {
-			if res, err := b.runPdftoppm(ctx, pdftoppm); err == nil && res.Error == "" {
+			res, err := b.runPdftoppm(ctx, pdftoppm)
+			if err == nil && res.Error == "" {
 				return res, nil
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pdfRenderResult{}, ctxErr
+			}
+			recordErr(res, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return pdfRenderResult{}, err
+	}
+	if lastErr != nil {
+		return pdfRenderResult{}, lastErr
 	}
 	return pdfRenderResult{}, errNoWindowsPDFRenderer
 }
