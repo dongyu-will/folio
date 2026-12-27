@@ -545,11 +545,15 @@ func (a *workspace) recordDocumentPage(bookID, docID string, pageNo int) {
 	a.pdfPageSaveMu.Unlock()
 }
 
-func (a *workspace) takePendingPDFPageSave(expectedEpoch uint64) pdfPageSave {
+func (a *workspace) enqueuePendingPDFPageSave() {
+	a.enqueuePendingPDFPageSaveForEpoch(0)
+}
+
+func (a *workspace) enqueuePendingPDFPageSaveForEpoch(expectedEpoch uint64) {
 	a.pdfPageSaveMu.Lock()
-	if expectedEpoch != 0 && a.pendingPDFSave.epoch != expectedEpoch {
-		a.pdfPageSaveMu.Unlock()
-		return pdfPageSave{}
+	defer a.pdfPageSaveMu.Unlock()
+	if a.restoreInFlight.Load() || (expectedEpoch != 0 && a.pendingPDFSave.epoch != expectedEpoch) {
+		return
 	}
 	if a.pdfPageSaveTimer != nil {
 		a.pdfPageSaveTimer.Stop()
@@ -557,19 +561,6 @@ func (a *workspace) takePendingPDFPageSave(expectedEpoch uint64) pdfPageSave {
 	}
 	pending := a.pendingPDFSave
 	a.pendingPDFSave = pdfPageSave{}
-	a.pdfPageSaveMu.Unlock()
-	return pending
-}
-
-func (a *workspace) enqueuePendingPDFPageSave() {
-	a.enqueuePendingPDFPageSaveForEpoch(0)
-}
-
-func (a *workspace) enqueuePendingPDFPageSaveForEpoch(expectedEpoch uint64) {
-	if a.restoreInFlight.Load() {
-		return
-	}
-	pending := a.takePendingPDFPageSave(expectedEpoch)
 	if a.store == nil || pending.bookID == "" || pending.docID == "" || pending.page < 1 {
 		return
 	}
@@ -577,9 +568,6 @@ func (a *workspace) enqueuePendingPDFPageSaveForEpoch(expectedEpoch uint64) {
 		return
 	}
 	if !a.hasUI() {
-		if a.restoreInFlight.Load() {
-			return
-		}
 		if err := a.store.SaveDocumentPage(pending.bookID, pending.docID, pending.page); err != nil {
 			log.Printf("folio warning: save document page %s/%s (%d): %v", pending.bookID, pending.docID, pending.page, err)
 		}

@@ -154,9 +154,9 @@ func main() {
 			startupErr = err
 		}
 	}
-	app.settings = settings
 	app.persistedSettings = cloneSettings(settings)
 	app.hasPersistedSettings = true
+	app.settings = settings
 	library, err := store.Read()
 	if err != nil && startupErr == nil {
 		startupErr = err

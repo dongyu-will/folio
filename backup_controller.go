@@ -163,48 +163,48 @@ func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *
 		a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 		a.showProgress("正在恢复整库备份…")
 	})
+	// Serialize the restore boundary with the timer's handoff to the writer.
+	// Keep both debounced values until the replacement has actually committed.
+	a.pdfPageSaveMu.Lock()
 	a.restoreInFlight.Store(true)
-	a.clearPendingTimers()
+	if a.pdfPageSaveTimer != nil {
+		a.pdfPageSaveTimer.Stop()
+		a.pdfPageSaveTimer = nil
+	}
+	a.pdfPageSaveMu.Unlock()
 	a.drawingWrites.suspendFlush()
 	a.settingsWrites.suspendFlush()
 	a.pdfPageWrites.suspendFlush()
-	restoredOK := false
-	defer func() {
-		if restoredOK {
-			a.clearPendingSaves()
-			a.drawingWrites.resumeFlush(true)
-			a.settingsWrites.resumeFlush(true)
-			a.pdfPageWrites.resumeFlush(true)
-		} else {
-			a.drawingWrites.resumeFlush(false)
-			a.settingsWrites.resumeFlush(false)
-			a.pdfPageWrites.resumeFlush(false)
-		}
-		a.restoreInFlight.Store(false)
-	}()
 	closePDFRendererCache()
 	lib, restoredSettings, err := a.store.RestoreBackupZIP(chosen)
-	if err == nil {
-		restoredOK = true
-	} else {
-		var partialRollback *notebook.PartialRollbackError
-		if errors.As(err, &partialRollback) {
-			_, _ = messageFn(mygo.MessageOptions{
-				Parent:  win,
-				Type:    mygo.MessageError,
-				Title:   "恢复备份未完成",
-				Message: "回滚原数据时遇到异常，请手动保留以下目录以恢复数据：",
-				Detail:  partialRollback.BackupDir,
-				Buttons: []string{"知道了"},
-			})
-		}
+	var partialRollback *notebook.PartialRollbackError
+	if errors.As(err, &partialRollback) {
+		_, _ = messageFn(mygo.MessageOptions{
+			Parent:  win,
+			Type:    mygo.MessageError,
+			Title:   "恢复备份未完成",
+			Message: "回滚原数据时遇到异常，请手动保留以下目录以恢复数据：",
+			Detail:  partialRollback.BackupDir,
+			Buttons: []string{"知道了"},
+		})
 	}
 	return func() {
-		if err != nil {
-			a.showError(err)
-			return
+		// Do not reopen writers between the directory swap and the UI callback.
+		// A queued update check could otherwise save the old settings to the new store.
+		if err == nil {
+			a.applyRestoredLibrary(lib, restoredSettings)
 		}
-		a.applyRestoredLibrary(lib, restoredSettings)
+		a.drawingWrites.resumeFlush(false)
+		a.settingsWrites.resumeFlush(false)
+		a.pdfPageWrites.resumeFlush(false)
+		a.restoreInFlight.Store(false)
+		if err != nil {
+			if partialRollback == nil {
+				a.enqueuePendingPDFPageSave()
+				a.flushPendingSplitSave()
+			}
+			a.showError(err)
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"errors"
 	"io"
 	"os"
@@ -693,8 +694,12 @@ func TestRestoreBackupRejectsStaleTimerAndPausedEnqueue(t *testing.T) {
 		t.Fatal("expected stale-epoch settingsWriter.enqueue rejected after restore")
 	}
 
-	// Wait past the original 600ms debounce window to ensure the stopped timer cannot fire.
-	time.Sleep(700 * time.Millisecond)
+	app.pdfPageSaveMu.Lock()
+	timer, pending := app.pdfPageSaveTimer, app.pendingPDFSave
+	app.pdfPageSaveMu.Unlock()
+	if timer != nil || pending.bookID != "" {
+		t.Fatal("pre-restore timer or pending page survived the swap")
+	}
 	if err := app.flushPendingWrites(); err != nil {
 		t.Fatalf("flushPendingWrites: %v", err)
 	}
@@ -921,5 +926,145 @@ func TestAsyncSettingsConsecutiveFailuresRollbackToPersistedState(t *testing.T) 
 	drainPendingUI(uiCh)
 	if app.settings.Appearance != "dark" || app.settings.SidebarCollapsed || app.settings.PDFNight {
 		t.Fatalf("expected rollback to last persisted state S1 (Appearance=dark), got %+v", app.settings)
+	}
+}
+
+func TestSettingsWriterRollbackWhileFlushRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		retryErr error
+	}{
+		{"successful retry", nil},
+		{"failed retry", errors.New("retry failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := notebook.NewStore(t.TempDir())
+			q := make(chan func(), 8)
+			app := &workspace{store: store, postUI: func(f func()) { q <- f }}
+			started, release := make(chan struct{}), make(chan struct{})
+			attempts := 0
+			app.settingsWrites.saveFn = func(s *notebook.Store, next notebook.Settings) error {
+				attempts++
+				if attempts == 1 {
+					return errors.New("first attempt failed")
+				}
+				close(started)
+				<-release
+				if tc.retryErr != nil {
+					return tc.retryErr
+				}
+				return s.SaveSettings(next)
+			}
+			app.saveSettings(notebook.Settings{PenTapToSelect: true})
+			app.settingsWrites.wait()
+			result := make(chan error, 1)
+			go func() { result <- app.flushBackgroundWrites() }()
+			<-started
+			waitUIEvent(t, q, "first failure during retry")
+			if !app.settings.PenTapToSelect || app.messageError {
+				t.Error("rolled back before retry completed")
+			}
+			close(release)
+			if err := <-result; !errors.Is(err, tc.retryErr) {
+				t.Fatalf("flush error: %v", err)
+			}
+			app.settingsWrites.wait()
+			drainPendingUI(q)
+			saved, err := store.ReadSettings()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if app.settings.PenTapToSelect != (tc.retryErr == nil) || saved.PenTapToSelect != app.settings.PenTapToSelect || app.messageError != (tc.retryErr != nil) {
+				t.Fatalf("retry result UI=%v disk=%v error=%v", app.settings.PenTapToSelect, saved.PenTapToSelect, app.messageError)
+			}
+		})
+	}
+}
+
+func TestRestoreBackupHoldsWritesUntilUIAdoptsSettings(t *testing.T) {
+	src := notebook.NewStore(t.TempDir())
+	if err := src.SaveSettings(notebook.Settings{Appearance: "light"}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "backup.zip")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(src.ExportBackupZIP(f), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := notebook.NewStore(t.TempDir())
+	q := make(chan func(), 8)
+	app := &workspace{
+		store: dst, busy: true, settings: notebook.Settings{Appearance: "dark"},
+		postUI:                func(f func()) { q <- f },
+		messageBackupDialogFn: func(mygo.MessageOptions) (mygo.MessageResult, error) { return mygo.MessageResult{Button: 1}, nil },
+	}
+	app.recordUpdateCheckUnix(999)
+	finish := app.confirmAndRestoreBackup(path, 0, nil)
+	if !app.restoreInFlight.Load() {
+		t.Fatal("writers resumed before the UI callback")
+	}
+	drainPendingUI(q)
+	app.busy = false
+	finish()
+	if app.restoreInFlight.Load() || app.messageError {
+		t.Fatalf("restore did not complete: %s", app.message)
+	}
+	if err := app.flushPendingWrites(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := dst.ReadSettings()
+	if err != nil || saved.Appearance != "light" || app.settings.Appearance != saved.Appearance {
+		t.Fatalf("restored settings overwritten: disk=%v UI=%v err=%v", saved.Appearance, app.settings.Appearance, err)
+	}
+}
+
+func TestRestoreBackupFailureKeepsPendingPageAndSplit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "incomplete.zip")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	idx, err := zw.Create("index.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(idx, `{"version":1,"books":[{"id":"b","file":"missing.json"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(zw.Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	app, drain := newBackupTestWorkspace(t, t.TempDir())
+	book := seedPDFBook(t, app.store, "original")
+	confirmed := false
+	app.messageBackupDialogFn = func(mygo.MessageOptions) (mygo.MessageResult, error) {
+		confirmed = true
+		return mygo.MessageResult{Button: 1}, nil
+	}
+	app.pendingPDFSave = pdfPageSave{bookID: book.ID, docID: book.Documents[0].ID, page: 23, epoch: app.pdfPageWrites.currentEpoch()}
+	app.pdfPageSaveTimer = time.AfterFunc(time.Hour, app.enqueuePendingPDFPageSave)
+	app.pendingSplitSave.valid = true
+	app.pendingSplitSave.ratio = 0.72
+	app.restoreBackupFromPath(path)
+	drain("failed restore")
+	if !confirmed || !app.messageError || app.restoreInFlight.Load() {
+		t.Fatalf("expected failure after confirmation: %s", app.message)
+	}
+	if err := app.flushPendingWrites(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := app.store.Book(book.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := app.store.ReadSettings()
+	if err != nil || after.Documents[0].LastPage != 23 || settings.SplitRatioH != 0.72 {
+		t.Fatalf("original page=%d split=%v err=%v", after.Documents[0].LastPage, settings.SplitRatioH, err)
 	}
 }

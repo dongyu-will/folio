@@ -108,13 +108,12 @@ func (a *workspace) saveSettings(next notebook.Settings) bool {
 			settings: next,
 			report: func(err error) {
 				a.updateUI(func() {
-					if a.settingsRev != rev || a.settingsWrites.isSaved(rev) || a.settingsWrites.isStaleEpoch(epoch) {
+					if a.settingsRev != rev {
 						return
 					}
-					a.settingsWrites.discardFailed(rev)
-					rollback := a.persistedSettings
-					if saved, ok := a.settingsWrites.lastSaved(); ok {
-						rollback = saved
+					rollback, ok := a.settingsWrites.takeRollback(rev, epoch, a.persistedSettings)
+					if !ok {
+						return
 					}
 					a.applySettingsState(rollback)
 					a.showError(err)

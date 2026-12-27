@@ -1771,6 +1771,11 @@ func TestBatch4SettingsModeDismissAndUpdateUX(t *testing.T) {
 		Notes: []notebook.Note{{ID: "n2", Title: "笔记"}},
 	}
 	app := &workspace{store: store, forceTouchUI: true}
+	t.Cleanup(func() {
+		if err := app.flushPendingWrites(); err != nil {
+			t.Error(err)
+		}
+	})
 	app.setLibrary(notebook.Library{Books: []notebook.Book{bookWithPDF, bookNoPDF}}, bookWithPDF.ID)
 
 	// 1. WorkspaceMode persisted and restored on PDF-backed books, falls back on doc-less books.

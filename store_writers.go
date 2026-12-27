@@ -64,15 +64,6 @@ func (w *settingsWriter) currentEpoch() uint64 {
 	return w.epoch + 1
 }
 
-func (w *settingsWriter) isStaleEpoch(epoch uint64) bool {
-	if epoch == 0 {
-		return false
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return epoch != w.epoch+1
-}
-
 func (w *settingsWriter) recordSaved(rev uint64, s notebook.Settings) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -83,11 +74,17 @@ func (w *settingsWriter) recordSaved(rev uint64, s notebook.Settings) {
 	}
 }
 
-func (w *settingsWriter) lastSaved() (notebook.Settings, bool) {
+// Rollback and flush compete for the same failed job. Once a retry has
+// claimed it, only a new failure can make that revision eligible again.
+func (w *settingsWriter) takeRollback(rev, epoch uint64, baseline notebook.Settings) (notebook.Settings, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.hasLastSaved {
+	if epoch != w.epoch+1 || w.failed == nil || w.failed.rev != rev || w.lastSavedRev >= rev {
 		return notebook.Settings{}, false
+	}
+	w.failed = nil
+	if !w.hasLastSaved {
+		return baseline, true
 	}
 	return cloneSettings(w.lastSavedSettings), true
 }
@@ -149,6 +146,7 @@ func (w *settingsWriter) run(defaultStore *notebook.Store) {
 					rev:      job.rev,
 					epoch:    job.epoch,
 					settings: job.settings,
+					report:   job.report,
 				}
 				w.failed = &failedCopy
 			}
@@ -179,14 +177,6 @@ func (w *settingsWriter) wait() {
 	w.mu.Unlock()
 	if idle != nil {
 		<-idle
-	}
-}
-
-func (w *settingsWriter) discardFailed(rev uint64) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.failed != nil && w.failed.rev == rev {
-		w.failed = nil
 	}
 }
 
@@ -275,7 +265,6 @@ func (w *settingsWriter) flush(store *notebook.Store) error {
 		} else {
 			job := *w.failed
 			job.store = store
-			job.report = nil
 			job.batches = []*writerFlushBatch{batch}
 			w.waiting = &job
 		}
