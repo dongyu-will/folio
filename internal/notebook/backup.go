@@ -151,8 +151,9 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 		docFiles      []backupBlobEntry
 	)
 
-	// Short locked snapshot phase: capture validated metadata, sanitized settings,
-	// normalized drawings, and pin immutable media/PDF blobs before releasing locks.
+	// Short locked snapshot phase: capture validated metadata (including reading_state.json
+	// sidecar positions via readIndexAndLibraryLocked), sanitized settings, normalized
+	// drawings, and pin immutable media/PDF blobs before releasing locks.
 	if err := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -657,14 +658,18 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	defer s.settingsMu.Unlock()
 	s.drawingMu.Lock()
 	defer s.drawingMu.Unlock()
+	s.readingMu.Lock()
+	defer s.readingMu.Unlock()
 
 	backupOldDir, err := os.MkdirTemp(s.dir, ".mgnote-old-*")
 	if err != nil {
 		return Library{}, Settings{}, mapDiskSpaceError(err)
 	}
 
-	swapTargets := []string{"index.json", "settings.json", "books", "drawings", "media", "documents"}
+	swapTargets := []string{"index.json", "settings.json", readingStateFileName, "books", "drawings", "media", "documents"}
 	prevJournals := s.drawingJournals
+	prevReadingState := s.readingState
+	prevShardCache := s.shardCache
 	var movedToOld []string
 	var promoted []string
 	rollback := func() error {
@@ -684,6 +689,8 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		}
 		if len(errs) == 0 {
 			s.drawingJournals = prevJournals
+			s.readingState = prevReadingState
+			s.shardCache = prevShardCache
 		}
 		return errors.Join(errs...)
 	}
@@ -721,13 +728,16 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		}
 	}
 	s.drawingJournals = nil
+	s.readingState = readingStateCache{}
+	s.shardCache = nil
+	s.readingEpoch.Add(1)
 
 	if backupPostSwapHook != nil {
 		if err := backupPostSwapHook(); err != nil {
 			return failWithRollback(err)
 		}
 	}
-	lib, err := s.read()
+	_, lib, err := s.readIndexAndLibraryWithReadingLocked()
 	if err != nil {
 		return failWithRollback(err)
 	}

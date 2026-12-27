@@ -62,7 +62,9 @@ jobs:
 
   test:
     needs: prepare
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v7
 
@@ -174,14 +176,14 @@ jobs:
 
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
 
       - uses: actions/cache@v6
         with:
           path: |
             ~\AppData\Local\mygo
             ~\.nuget\packages
-          key: windows-mygo-${{ hashFiles('go.sum', 'scripts/render-pdf-win.cs') }}
+          key: windows-mygo-${{ hashFiles('go.sum', 'scripts/build-windows-pdf.ps1', 'scripts/render-pdf-win.cs') }}
           restore-keys: windows-mygo-
 
       - name: Sync mygo.json version
@@ -193,9 +195,8 @@ jobs:
           $cfg.version = $env:VERSION
           $cfg | ConvertTo-Json -Depth 10 | Set-Content mygo.json -Encoding UTF8
 
-      - name: Build bundled WinRT PDF helper (optional fallback exists)
+      - name: Build bundled WinRT PDF helper
         shell: pwsh
-        continue-on-error: true
         run: |
           pwsh -File scripts/build-windows-pdf.ps1
 
