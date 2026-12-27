@@ -69,7 +69,11 @@ type validatedShardBinding struct {
 }
 
 type Store struct {
-	dir               string
+	dir string
+	// Lock acquisition order: layoutMu -> mu -> settingsMu -> drawingMu -> readingMu -> inFlightMedia/inFlightDocuments.
+	// layoutMu coordinates unlocked export streaming (RLock) with RestoreBackupZIP
+	// directory swaps (Lock).
+	layoutMu          sync.RWMutex
 	mu                sync.Mutex
 	rev               uint64
 	shardCache        map[string]validatedShardBinding
