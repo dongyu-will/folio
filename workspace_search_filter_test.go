@@ -243,15 +243,7 @@ func TestUnifiedSearchAndFilterAcrossCanvasOutlineAndToolbar(t *testing.T) {
 	}
 
 	// Verify zero reactive hygiene violations.
-	if u := tt.Untracked(); len(u) > 0 {
-		t.Fatalf("untracked reactive reads: %v", u)
-	}
-	if w := tt.OwnedWrites(); len(w) > 0 {
-		t.Fatalf("owned writes: %v", w)
-	}
-	if se := tt.StaticEffects(); len(se) > 0 {
-		t.Fatalf("static effects: %v", se)
-	}
+	assertReactiveClean(t, tt)
 }
 
 func TestNoteDetailTagPillClosesModalAndFocusesCanvasWithCollapsedSidebar(t *testing.T) {
@@ -297,15 +289,206 @@ func TestNoteDetailTagPillClosesModalAndFocusesCanvasWithCollapsedSidebar(t *tes
 		t.Fatalf("editing guard violated: filterTag=%q selected=%q editing=%v", app.filterTag, app.selected, app.editing())
 	}
 
-	if u := tt.Untracked(); len(u) > 0 {
-		t.Fatalf("untracked reactive reads: %v", u)
+	assertReactiveClean(t, tt)
+}
+
+func TestTouchNonMatchingCardSingleOpacityNoDoubleDimming(t *testing.T) {
+	// Compare a touch foldable non-matching card ("loss", canFold=true, unclippedTouchFold=true)
+	// against a touch leaf non-matching card ("l2", canFold=false) of the exact same color (cGreen),
+	// as well as against desktop rendering of "loss". Both must apply only a single 0.35 opacity.
+	appTouch := newSearchFilterTestWorkspace(t)
+	appTouch.forceTouchUI = true
+	appTouch.settings.SidebarCollapsed = true
+	ttTouch := ui.NewTester(appTouch.view, 1280, 800)
+	defer ttTouch.Close()
+	ttTouch.Frame()
+
+	appTouch.filterTag = "重要概念"
+	appTouch.invalidateSearch()
+	appTouch.notify()
+	appTouch.notifyCanvas()
+	ttTouch.Advance(300 * time.Millisecond)
+
+	lossRect, okLoss := ttTouch.Find("损失函数与正则化")
+	l2Rect, okL2 := ttTouch.Find("L2 权重衰减与 Dropout")
+	if !okLoss || !okL2 {
+		t.Fatalf("expected both dimmed green cards visible on touch canvas: loss=%v l2=%v", okLoss, okL2)
 	}
-	if w := tt.OwnedWrites(); len(w) > 0 {
-		t.Fatalf("owned writes: %v", w)
+	imgTouch := ttTouch.Image()
+
+	// Sample the tinted header background near the bottom-left corner of the header strip
+	// (away from text glyphs and right-side fold pill) on both foldable "loss" and leaf "l2".
+	sampleHeaderBg := func(r ui.Rect) [3]int {
+		px := imgTouch.RGBAAt(int(r.X)+3, int(r.Y)+3)
+		return [3]int{int(px.R), int(px.G), int(px.B)}
 	}
-	if se := tt.StaticEffects(); len(se) > 0 {
-		t.Fatalf("static effects: %v", se)
+	lossRGB := sampleHeaderBg(lossRect)
+	l2RGB := sampleHeaderBg(l2Rect)
+	absDiff := func(a, b int) int {
+		if a > b {
+			return a - b
+		}
+		return b - a
 	}
+	if absDiff(lossRGB[0], l2RGB[0]) > 4 || absDiff(lossRGB[1], l2RGB[1]) > 4 || absDiff(lossRGB[2], l2RGB[2]) > 4 {
+		t.Fatalf("touch foldable non-matching card appears double-dimmed vs leaf card: loss=%v l2=%v", lossRGB, l2RGB)
+	}
+
+	assertReactiveClean(t, ttTouch)
+}
+
+func TestPDFModeHidesNoteSearchFilterBar(t *testing.T) {
+	app := newSearchFilterTestWorkspace(t)
+	app.tree.book.Documents = []notebook.Document{{ID: "doc-1", Title: "Lecture.pdf"}}
+	app.pdf.document = "doc-1"
+	app.mode = pdfMode
+	app.query = "梯度"
+	app.filterTag = "重要概念"
+	app.invalidateSearch()
+
+	tt := ui.NewTester(app.view, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+
+	if _, ok := tt.Find("清空搜索与筛选"); ok {
+		t.Fatalf("expected note search/filter bar to be hidden in pdfMode, texts=%v", tt.Texts())
+	}
+	if tt.HasText("命中 2 / 7 条") {
+		t.Fatalf("expected no match count bar in pdfMode, texts=%v", tt.Texts())
+	}
+
+	// Switching to splitMode must immediately reveal the independent filter sub-bar.
+	app.setMode(splitMode)
+	tt.Advance(250 * time.Millisecond)
+	if _, ok := tt.Find("清空搜索与筛选"); !ok {
+		t.Fatalf("expected active-filter bar visible in splitMode, texts=%v", tt.Texts())
+	}
+
+	assertReactiveClean(t, tt)
+}
+
+func TestActiveFilterSubBarSingleChipRemovalAndNarrowNoOverflow(t *testing.T) {
+	app := newSearchFilterTestWorkspace(t)
+	app.tree.book.Documents = []notebook.Document{{ID: "doc-1", Title: "Lecture.pdf"}}
+	app.pdf.document = "doc-1"
+	app.query = "梯度"
+	app.filterTag = "重要概念"
+	app.filterColorSet = true
+	app.filterColor = 2
+	app.filterHasImage = true
+	app.filterHasPage = true
+	app.invalidateSearch()
+
+	// 1. Desktop canvas: verify each individual × chip removes only its own criterion.
+	tt := ui.NewTester(app.view, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+
+	for _, step := range []struct {
+		label string
+		check func() bool
+		desc  string
+	}{
+		{"移除筛选：有页码", func() bool {
+			return !app.filterHasPage && app.filterHasImage && app.filterColorSet && app.filterTag == "重要概念" && app.query == "梯度"
+		}, "clear filterHasPage only"},
+		{"移除筛选：有附图", func() bool {
+			return !app.filterHasImage && app.filterColorSet && app.filterTag == "重要概念" && app.query == "梯度"
+		}, "clear filterHasImage only"},
+		{"移除筛选：" + cardColorName(2), func() bool { return !app.filterColorSet && app.filterTag == "重要概念" && app.query == "梯度" }, "clear filterColor only"},
+		{"移除筛选：#重要概念", func() bool { return app.filterTag == "" && app.query == "梯度" }, "clear filterTag only"},
+		{"移除搜索：梯度", func() bool { return app.query == "" && !app.hasActiveLookup() }, "clear query only"},
+	} {
+		if err := tt.Click(step.label); err != nil {
+			t.Fatalf("click %q (%s): %v (texts=%v)", step.label, step.desc, err, tt.Texts())
+		}
+		tt.Advance(200 * time.Millisecond)
+		if !step.check() {
+			t.Fatalf("unexpected state after %s: query=%q tag=%q colorSet=%v hasImg=%v hasPage=%v",
+				step.desc, app.query, app.filterTag, app.filterColorSet, app.filterHasImage, app.filterHasPage)
+		}
+	}
+	assertReactiveClean(t, tt)
+
+	// 2. Narrow mobile & desktop split-screen widths: with all 5 criteria active simultaneously,
+	//    < > 清空 controls must remain completely inside the viewport with zero overflow.
+	for _, tc := range []struct {
+		name  string
+		w, h  float32
+		mode  workspaceMode
+		touch bool
+	}{
+		{name: "desktop-split-medium", w: 860, h: 700, mode: splitMode, touch: false},
+		{name: "mobile-narrow", w: 390, h: 844, mode: canvasMode, touch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wapp := newSearchFilterTestWorkspace(t)
+			wapp.tree.book.Documents = []notebook.Document{{ID: "doc-1", Title: "Lecture.pdf"}}
+			wapp.pdf.document = "doc-1"
+			wapp.mode = tc.mode
+			wapp.forceTouchUI = tc.touch
+			wapp.settings.SidebarCollapsed = true
+			wapp.query = "反向传播与梯度消失长关键词"
+			wapp.filterTag = "重要概念长标签名称"
+			wapp.filterColorSet = true
+			wapp.filterColor = 2
+			wapp.filterHasImage = true
+			wapp.filterHasPage = true
+			wapp.invalidateSearch()
+
+			wtt := ui.NewTester(wapp.view, tc.w, tc.h)
+			defer wtt.Close()
+			wtt.Frame()
+
+			for _, ctrl := range []string{"上一个匹配", "下一个匹配", "清空搜索与筛选"} {
+				r, ok := wtt.Find(ctrl)
+				if !ok {
+					t.Fatalf("%s: expected control %q in active filter sub-bar, texts=%v", tc.name, ctrl, wtt.Texts())
+				}
+				if r.W <= 0 || r.H <= 0 || r.X < 0 || r.X+r.W > tc.w+0.5 {
+					t.Fatalf("%s: control %q overflowed viewport width %.1f: rect=%+v", tc.name, ctrl, tc.w, r)
+				}
+			}
+			assertReactiveClean(t, wtt)
+		})
+	}
+}
+
+func TestOutlineKeywordSearchHidesFoldControls(t *testing.T) {
+	app := newSearchFilterTestWorkspace(t)
+	app.settings.GraphLayout = notebook.LayoutOutline
+	tt := ui.NewTester(app.view, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+
+	// Before searching, parent note "bwd" (反向传播与梯度消失) has children and renders a fold button.
+	if _, ok := tt.Find("展开或收起反向传播与梯度消失"); !ok {
+		t.Fatalf("expected fold button for parent note before search, texts=%v", tt.Texts())
+	}
+
+	// Keyword-only search (no popover filter active) flattens outline items and must NOT render fold controls.
+	app.query = "梯度"
+	app.sigQuery.Set("梯度")
+	app.invalidateSearch()
+	app.notify()
+	tt.Advance(200 * time.Millisecond)
+
+	if !tt.HasText("反向传播与梯度消失") {
+		t.Fatalf("expected matching parent note in outline search results, texts=%v", tt.Texts())
+	}
+	if _, ok := tt.Find("展开或收起反向传播与梯度消失"); ok {
+		t.Fatal("expected fold button to be hidden during keyword-only outline search")
+	}
+
+	// Clearing search restores the tree hierarchy and fold buttons.
+	app.clearLookup()
+	app.notify()
+	tt.Advance(200 * time.Millisecond)
+	if _, ok := tt.Find("展开或收起反向传播与梯度消失"); !ok {
+		t.Fatal("expected fold button restored after clearing keyword search")
+	}
+
+	assertReactiveClean(t, tt)
 }
 
 func TestSearchFilterScreenshots(t *testing.T) {

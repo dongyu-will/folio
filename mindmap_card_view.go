@@ -298,13 +298,6 @@ func (a *workspace) richGraphNode(
 	cardStyle := style.Of(
 		style.Radius(radius), style.Overflow(style.Clip),
 		style.BorderWidth(borderW),
-		style.Opacity(func() float32 {
-			a.trackUI()
-			if !a.hasActiveFilter() || node.id == "" || a.noteMatchesFilter(n) {
-				return 1
-			}
-			return 0.28
-		}),
 		style.Dynamic(func() style.Attr {
 			ls := lookupStateMemo.Get()
 			if isSelected() {

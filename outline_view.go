@@ -92,6 +92,7 @@ type outlineRowItem struct {
 	id        string
 	depth     int
 	expanded  bool
+	filtered  bool
 	editing   bool
 	recite    bool
 	kidCount  int
@@ -155,6 +156,7 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	raw := a.outlineItems()
 	expNil = a.expanded == nil
 	expRev = a.expandedRev
+	filtered := a.hasActiveLookup()
 	animate := len(raw) <= animateThreshold
 	out := make([]outlineRowItem, 0, len(raw))
 	for _, it := range raw {
@@ -182,6 +184,7 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 			id:        it.id,
 			depth:     it.depth,
 			expanded:  a.expanded != nil && a.expanded[it.id],
+			filtered:  filtered,
 			editing:   editing,
 			recite:    a.reciteMode,
 			kidCount:  len(a.visibleKids(it.id)),
@@ -352,7 +355,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 	imgs := noteCardImages(n)
 	ct := cardThemeFor(p, n)
 	kids := a.visibleKids(item.id)
-	filtered := a.hasActiveFilter()
+	filtered := a.hasActiveLookup()
 	hasKids := len(kids) > 0 && !filtered
 	selectedFn := func() bool { return isSelected.Is(item.id) }
 	indent := float32(min(item.depth, 4)) * 22
@@ -410,7 +413,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 			}),
 			trColorMicro,
 		).PopoverMenu(func(m *ui.Menu) {
-			canFold := len(a.visibleKids(item.id)) > 0
+			canFold := len(a.visibleKids(item.id)) > 0 && !a.hasActiveLookup()
 			curExpanded := a.expanded != nil && a.expanded[item.id]
 			a.buildNoteContextMenu(m, p, item.id, nil, canFold, curExpanded, noteMenuOutline)
 		}).Children(func() {
