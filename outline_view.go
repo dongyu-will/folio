@@ -94,7 +94,6 @@ type outlineRowItem struct {
 	expanded  bool
 	editing   bool
 	recite    bool
-	revealed  bool
 	kidCount  int
 	title     string
 	body      string
@@ -119,18 +118,10 @@ type outlineRowCache struct {
 	filterSig   string
 	editing     bool
 	recite      bool
-	revSig      uint64
 	hasDocs     bool
 	emptySelID  string
 	threshold   int
 	items       []outlineRowItem
-}
-
-func (a *workspace) revealedSignature() uint64 {
-	if !a.reciteMode {
-		return 0
-	}
-	return boolMapSignature(a.revealedNotes)
 }
 
 func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
@@ -139,7 +130,6 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	filterSig := a.filterSignature()
 	editing := a.editing()
 	hasDocs := len(a.tree.book.Documents) > 0
-	revSig := a.revealedSignature()
 	emptySelID := ""
 	if a.selected != "" {
 		if n, ok := a.tree.notes[a.selected]; ok && n.Title == "" && !hasNoteContent(n) && len(a.tree.kids[a.selected]) == 0 {
@@ -156,7 +146,6 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 		oc.filterSig == filterSig &&
 		oc.editing == editing &&
 		oc.recite == a.reciteMode &&
-		oc.revSig == revSig &&
 		oc.hasDocs == hasDocs &&
 		oc.emptySelID == emptySelID &&
 		oc.threshold == animateThreshold {
@@ -195,7 +184,6 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 			expanded:  a.expanded != nil && a.expanded[it.id],
 			editing:   editing,
 			recite:    a.reciteMode,
-			revealed:  a.revealedNotes[it.id],
 			kidCount:  len(a.visibleKids(it.id)),
 			title:     noteTitle(n),
 			body:      n.Body,
@@ -220,7 +208,6 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 		filterSig:   filterSig,
 		editing:     editing,
 		recite:      a.reciteMode,
-		revSig:      revSig,
 		hasDocs:     hasDocs,
 		emptySelID:  emptySelID,
 		threshold:   animateThreshold,
@@ -376,7 +363,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 	hasBody := bodyText != "" || len(imgs) > 0 || len(n.Tags) > 0
 
 	var rowAnim s.Attr
-	if animateRow {
+	if animateRow && !a.reciteMode {
 		rowAnim = trPanelSlideV
 	}
 	ui.Row().Key("orow-"+item.id).Style(
@@ -461,27 +448,41 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 					ui.Box().Style(s.Width(7), s.Height(7), s.Radius(99), s.Background(ct.accent), s.Margin(0, 2, 0, 4), s.NoShrink(true))
 				}
 
-				displayTitle := title
-				if a.reciteMode && !a.revealedNotes[item.id] && canMask && rawTitle == "" {
-					displayTitle = a.untitledReciteCue(item.id, nil, n)
-				} else if rawTitle == "" && bodyText == "" && len(imgs) > 0 {
-					displayTitle = "手写 / 附图笔记"
+				baseTitle := title
+				if rawTitle == "" && bodyText == "" && len(imgs) > 0 {
+					baseTitle = "手写 / 附图笔记"
 				}
-				ui.ButtonBase().Key("open-"+item.id).Group().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Label(displayTitle).
+				titleColor := func() s.Color {
+					if selectedFn() {
+						return p.accent
+					}
+					return ct.headerInk
+				}
+				titleStyle := s.Of(s.FontSize(14.5), s.FontWeight(650), s.LetterSpacing(-0.15), s.TextColor(titleColor), s.GroupHover(s.TextColor(p.accent)), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+				titleBtn := ui.ButtonBase().Key("open-"+item.id).Group().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).
 					HighlightText(a.newSearchHighlight(p)).
 					Disabled(a.editing()).FocusRingColor(p.accent).
 					OnClick(func() {
 						a.openNote(item.id)
 						a.notify()
-					}).Children(func() {
-					titleColor := func() s.Color {
-						if selectedFn() {
-							return p.accent
+					})
+				if a.reciteMode && canMask && rawTitle == "" {
+					untitledCue := a.untitledReciteCue(item.id, nil, n)
+					displayTitleFn := func() string {
+						a.trackUI()
+						if a.reciteMode && !a.revealedNotes[item.id] {
+							return untitledCue
 						}
-						return ct.headerInk
+						return baseTitle
 					}
-					ui.Text(displayTitle).Style(s.FontSize(14.5), s.FontWeight(650), s.LetterSpacing(-0.15), s.TextColor(titleColor), s.GroupHover(s.TextColor(p.accent)), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
-				})
+					titleBtn.Label(displayTitleFn).Children(func() {
+						ui.Text(displayTitleFn).Style(titleStyle)
+					})
+				} else {
+					titleBtn.Label(baseTitle).Children(func() {
+						ui.Text(baseTitle).Style(titleStyle)
+					})
+				}
 				if n.Page != nil && *n.Page > 0 {
 					pageLabel := fmt.Sprintf("第 %d 页", *n.Page)
 					if len(a.tree.book.Documents) > 0 {
@@ -525,7 +526,121 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 
 			if hasBody {
 				ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(ct.border.Alpha(.45)))
-				if canMask && a.reciteMode && !a.revealedNotes[item.id] {
+				renderBody := func() {
+					ui.Column().Key("obody-"+item.id).Style(s.Width(s.Fill), s.Gap(10), s.Padding(12, 16, 14), trCrossfade).HighlightText(a.newSearchHighlight(p)).Children(func() {
+						renderOutlineImg := func(ref string) bool {
+							if ref == "" {
+								return false
+							}
+							render := func() {
+								iw, ih, settled := a.imageDimsState(ref)
+								if !settled {
+									a.loadingMediaPlaceholder(p, ref, "oimg-load-", ui.Untrack(imgMaxWMemo.Get))
+									return
+								}
+								if iw <= 0 || ih <= 0 {
+									a.brokenMediaPlaceholder(p, ref, "oimg-err-")
+									return
+								}
+								type imgDims struct{ w, h float32 }
+								dispDims := ui.NewMemo(func() imgDims {
+									dispW := min(imgMaxWMemo.Get(), float32(iw))
+									dispH := max(16, dispW*float32(ih)/float32(max(1, iw)))
+									if dispH > 340 {
+										dispH = 340
+										dispW = max(16, dispH*float32(iw)/float32(max(1, ih)))
+									}
+									return imgDims{w: dispW, h: dispH}
+								})
+								ui.ButtonBase().Key("oimg-"+ref).Style(
+									s.AlignSelf(s.Start), s.Radius(8), s.Padding(8),
+									s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(ct.border.Alpha(.5)),
+									s.Hover(s.BorderColor(p.accent.Alpha(.65))),
+									s.Pressed(s.BorderColor(p.accent)),
+									pressPoseAttr(false),
+								).Label("放大" + title + "的附图").OnClick(func() {
+									a.setNoteAt(item.id, nil, false)
+									a.previewDir = 0
+									a.preview = ref
+									a.notify()
+								}).Children(func() {
+									ui.Box().Style(
+										s.Width(func() s.Length { return s.Px(dispDims.Get().w) }),
+										s.Height(func() s.Length { return s.Px(dispDims.Get().h) }),
+									).Draw(func(pr *ui.Painter, rect ui.Rect) {
+										a.paintMediaThumbnail(pr, rect, ref, p)
+									})
+								})
+							}
+							if mediaRev != nil {
+								ui.DynamicOn(mediaRev.Get, func(_ uint64) {
+									render()
+								})
+							} else {
+								render()
+							}
+							return true
+						}
+
+						if n.Clip != "" {
+							renderOutlineImg(n.Clip)
+						}
+						useBlocks := n.BlocksCoverBody(bodyText)
+						opts := richRenderOpts{maxWidth: ui.Untrack(imgMaxWMemo.Get), onOpenFigra: a.openFigraPreview, onCopy: a.copyText}
+						if !useBlocks && bodyText != "" {
+							renderNoteRichText(p, bodyText, 13.5, 1.62, true, opts)
+						}
+						renderedBlocks := 0
+						addBlockDivider := func(bi int) {
+							if renderedBlocks > 0 && useBlocks && len(n.Blocks) > 1 {
+								ui.Box().Key(fmt.Sprintf("odiv-%d", bi)).Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(ct.border.Alpha(.38)))
+							}
+						}
+						for bi, blk := range n.Blocks {
+							if blk.Image != "" {
+								addBlockDivider(bi)
+								if renderOutlineImg(blk.Image) {
+									renderedBlocks++
+								}
+							} else if useBlocks && blockPlainText(blk) != "" {
+								addBlockDivider(bi)
+								renderNoteRichBlock(p, blk, blk.Text, 13.5, 1.62, true, opts)
+								renderedBlocks++
+							}
+						}
+						if len(n.Tags) > 0 {
+							a.tagPillsRow(p, n.Tags, func(tag string) {
+								a.applyTagFilter(tag)
+							})
+						}
+						if a.reciteMode && canMask {
+							ui.Show(func() bool {
+								a.trackUI()
+								return a.reciteMode && a.revealedNotes[item.id]
+							}, func() {
+								btnH := float32(26)
+								if a.touchUI() {
+									btnH = 34
+								}
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+									pillButton(p, "重新遮盖", icBook, false, false, func() {
+										a.setNoteRevealed(item.id, false)
+										hapticLight()
+										a.notify()
+									}).Key("orehide-"+item.id).Style(s.Height(btnH), s.MinHeight(btnH), touchHitSlop(a.touchUI(), 44, btnH))
+								})
+							})
+						}
+					})
+				}
+				if !canMask || !a.reciteMode {
+					renderBody()
+					return
+				}
+				ui.Show(func() bool {
+					a.trackUI()
+					return a.reciteMode && !a.revealedNotes[item.id]
+				}, func() {
 					ui.ButtonBase().Key("orec-"+item.id).Style(
 						s.Width(s.Fill), s.Padding(14), s.Align(s.Center), s.Justify(s.Center),
 						s.Background(p.tint.Alpha(.7)),
@@ -539,108 +654,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn f
 					}).Children(func() {
 						ui.Text("点击揭晓内容").Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(p.accent))
 					})
-					return
-				}
-				ui.Column().Key("obody-"+item.id).Style(s.Width(s.Fill), s.Gap(10), s.Padding(12, 16, 14), trCrossfade).HighlightText(a.newSearchHighlight(p)).Children(func() {
-					renderOutlineImg := func(ref string) bool {
-						if ref == "" {
-							return false
-						}
-						render := func() {
-							iw, ih, settled := a.imageDimsState(ref)
-							if !settled {
-								a.loadingMediaPlaceholder(p, ref, "oimg-load-", ui.Untrack(imgMaxWMemo.Get))
-								return
-							}
-							if iw <= 0 || ih <= 0 {
-								a.brokenMediaPlaceholder(p, ref, "oimg-err-")
-								return
-							}
-							type imgDims struct{ w, h float32 }
-							dispDims := ui.NewMemo(func() imgDims {
-								dispW := min(imgMaxWMemo.Get(), float32(iw))
-								dispH := max(16, dispW*float32(ih)/float32(max(1, iw)))
-								if dispH > 340 {
-									dispH = 340
-									dispW = max(16, dispH*float32(iw)/float32(max(1, ih)))
-								}
-								return imgDims{w: dispW, h: dispH}
-							})
-							ui.ButtonBase().Key("oimg-"+ref).Style(
-								s.AlignSelf(s.Start), s.Radius(8), s.Padding(8),
-								s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(ct.border.Alpha(.5)),
-								s.Hover(s.BorderColor(p.accent.Alpha(.65))),
-								s.Pressed(s.BorderColor(p.accent)),
-								pressPoseAttr(false),
-							).Label("放大" + title + "的附图").OnClick(func() {
-								a.setNoteAt(item.id, nil, false)
-								a.previewDir = 0
-								a.preview = ref
-								a.notify()
-							}).Children(func() {
-								ui.Box().Style(
-									s.Width(func() s.Length { return s.Px(dispDims.Get().w) }),
-									s.Height(func() s.Length { return s.Px(dispDims.Get().h) }),
-								).Draw(func(pr *ui.Painter, rect ui.Rect) {
-									a.paintMediaThumbnail(pr, rect, ref, p)
-								})
-							})
-						}
-						if mediaRev != nil {
-							ui.DynamicOn(mediaRev.Get, func(_ uint64) {
-								render()
-							})
-						} else {
-							render()
-						}
-						return true
-					}
-
-					if n.Clip != "" {
-						renderOutlineImg(n.Clip)
-					}
-					useBlocks := n.BlocksCoverBody(bodyText)
-					opts := richRenderOpts{maxWidth: ui.Untrack(imgMaxWMemo.Get), onOpenFigra: a.openFigraPreview, onCopy: a.copyText}
-					if !useBlocks && bodyText != "" {
-						renderNoteRichText(p, bodyText, 13.5, 1.62, true, opts)
-					}
-					renderedBlocks := 0
-					addBlockDivider := func(bi int) {
-						if renderedBlocks > 0 && useBlocks && len(n.Blocks) > 1 {
-							ui.Box().Key(fmt.Sprintf("odiv-%d", bi)).Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(ct.border.Alpha(.38)))
-						}
-					}
-					for bi, blk := range n.Blocks {
-						if blk.Image != "" {
-							addBlockDivider(bi)
-							if renderOutlineImg(blk.Image) {
-								renderedBlocks++
-							}
-						} else if useBlocks && blockPlainText(blk) != "" {
-							addBlockDivider(bi)
-							renderNoteRichBlock(p, blk, blk.Text, 13.5, 1.62, true, opts)
-							renderedBlocks++
-						}
-					}
-					if len(n.Tags) > 0 {
-						a.tagPillsRow(p, n.Tags, func(tag string) {
-							a.applyTagFilter(tag)
-						})
-					}
-					if a.reciteMode && canMask && a.revealedNotes[item.id] {
-						btnH := float32(26)
-						if a.touchUI() {
-							btnH = 34
-						}
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-							pillButton(p, "重新遮盖", icBook, false, false, func() {
-								a.setNoteRevealed(item.id, false)
-								hapticLight()
-								a.notify()
-							}).Key("orehide-"+item.id).Style(s.Height(btnH), s.MinHeight(btnH), touchHitSlop(a.touchUI(), 44, btnH))
-						})
-					}
-				})
+				}, renderBody)
 			}
 		})
 	})

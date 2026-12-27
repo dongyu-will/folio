@@ -135,6 +135,7 @@ func (a *workspace) noteDepths() map[string]int {
 func (a *workspace) startEditNote() {
 	n := a.tree.notes[a.selected]
 	a.cardMenuOpen = false
+	a.editReturnPage = detail
 	a.editMode, a.page = editNote, detail
 	body := n.Body
 	if body == "" && n.Clip == "" {
@@ -162,10 +163,11 @@ func (a *workspace) startEditNote() {
 }
 
 func (a *workspace) startNewNote(parentID string) {
-	if a.bookID == "" || a.busy || a.editing() {
+	if a.bookID == "" || a.busy || a.editing() || a.preview != "" || a.figraPreview != "" || a.preferencesOpen {
 		return
 	}
 	a.cardMenuOpen = false
+	a.editReturnPage = a.page
 	a.editMode, a.page = editNewChild, detail
 	a.draftTitle, a.draftBody = "", ""
 	a.origTitle, a.origBody = "", ""
@@ -216,13 +218,18 @@ func (a *workspace) requestCancelEdit() {
 		return
 	}
 	if !a.editorDirty() {
+		wasNew := a.editMode == editNewChild
+		returnPage := a.editReturnPage
 		a.editMode = editNone
+		a.editReturnPage = browse
 		a.draftTagQuery = ""
 		a.discardPrompt = false
 		a.pendingExit = exitNone
 		a.pendingCloseDetail = false
 		if a.selected == "" {
 			a.page = browse
+		} else if wasNew && returnPage != detail {
+			a.page = returnPage
 		}
 		a.flushImports()
 		return
@@ -238,6 +245,7 @@ func (a *workspace) requestCloseNoteCard() {
 	}
 	if !a.editorDirty() {
 		a.editMode = editNone
+		a.editReturnPage = browse
 		a.draftTagQuery = ""
 		a.discardPrompt = false
 		a.pendingExit = exitNone
@@ -276,6 +284,10 @@ func (a *workspace) saveEditor() {
 		targetParent = ""
 	}
 	isChild := targetParent != ""
+	storeParent := targetParent
+	if storeParent == "" && a.tree.root != "" {
+		storeParent = a.tree.root
+	}
 	var colorPtr *int
 	if a.draftColorSet {
 		v := a.draftColor
@@ -296,7 +308,7 @@ func (a *workspace) saveEditor() {
 	prevTrail := slices.Clone(a.currentTrail())
 	a.work(func() func() {
 		if mode == editNewChild {
-			book, newID, err := a.store.AddNoteWithMeta(bookID, targetParent, title, body, colorPtr, tags)
+			book, newID, err := a.store.AddNoteWithMeta(bookID, storeParent, title, body, colorPtr, tags)
 			return func() {
 				if err != nil {
 					a.showError(err)
@@ -304,6 +316,7 @@ func (a *workspace) saveEditor() {
 				}
 				a.replaceBook(book)
 				a.editMode = editNone
+				a.editReturnPage = browse
 				a.draftTagQuery = ""
 				a.discardPrompt = false
 				a.pendingExit = exitNone
@@ -340,6 +353,7 @@ func (a *workspace) saveEditor() {
 			}
 			a.replaceBook(book)
 			a.editMode = editNone
+			a.editReturnPage = browse
 			a.draftTagQuery = ""
 			a.discardPrompt = false
 			a.pendingExit = exitNone

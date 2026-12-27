@@ -422,3 +422,214 @@ func TestNoteCreationGuardsAndResponsiveToolbar(t *testing.T) {
 		})
 	}
 }
+
+func TestSingleRootLiftedMarginNoteTopLevelCreationPreservesRoot(t *testing.T) {
+	book := notebook.Book{
+		ID:    "mn-single-root",
+		Title: "操作系统原理",
+		Roots: []string{"root-card"},
+		Notes: []notebook.Note{
+			{ID: "root-card", Title: "操作系统原理", Children: []string{"b1", "b2"}},
+			{ID: "b1", Title: "进程调度", ParentID: "root-card", Children: []string{"b1-1"}},
+			{ID: "b1-1", Title: "时间片轮转", ParentID: "b1"},
+			{ID: "b2", Title: "虚拟内存", ParentID: "root-card"},
+		},
+	}
+	store := seedTestStoreWithBook(t, book)
+
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.mode = canvasMode
+	app.settings.GraphLayout = notebook.LayoutCards
+
+	if app.tree.root != "root-card" {
+		t.Fatalf("precondition: expected single-root lifting with tree.root=root-card, got %q", app.tree.root)
+	}
+	origTopBranches := slices.Clone(app.tree.kids[app.tree.root])
+	if !slices.Equal(origTopBranches, []string{"b1", "b2"}) {
+		t.Fatalf("precondition: expected top branches [b1 b2], got %v", origTopBranches)
+	}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	tester.Frame()
+
+	// Create a new top-level note (draftParent == "").
+	app.startAddNote()
+	tester.Frame()
+	if app.editMode != editNewChild || app.draftParent != "" {
+		t.Fatalf("expected top-level creation mode with empty draftParent; editMode=%v draftParent=%q", app.editMode, app.draftParent)
+	}
+	app.draftTitle = "文件系统"
+	app.draftBody = "新的一级分支"
+	app.syncSignals()
+	runSaveEditorAndWait(t, app, tester)
+
+	newID := app.selected
+	if newID == "" {
+		t.Fatal("expected newly created note to be selected")
+	}
+	if app.message != "已新建笔记" {
+		t.Fatalf("expected toast 已新建笔记 for top-level creation, got %q", app.message)
+	}
+
+	// Single-root lifting must remain intact, and original top-level branches must not collapse.
+	if app.tree.root != "root-card" {
+		t.Fatalf("expected tree.root to remain root-card, got %q", app.tree.root)
+	}
+	wantTopBranches := []string{"b1", "b2", newID}
+	if !slices.Equal(app.tree.kids[app.tree.root], wantTopBranches) {
+		t.Fatalf("expected top-level branches %v, got %v", wantTopBranches, app.tree.kids[app.tree.root])
+	}
+	if got := app.tree.parent[newID]; got != "root-card" {
+		t.Fatalf("expected new note parent=root-card in tree, got %q", got)
+	}
+	if !slices.Equal(app.currentTrail(), []string{"root-card", newID}) {
+		t.Fatalf("expected trail [root-card %s], got %v", newID, app.currentTrail())
+	}
+
+	// Verify store persistence keeps single root in book.Roots.
+	lib, err := store.Read()
+	if err != nil {
+		t.Fatalf("read store: %v", err)
+	}
+	if !slices.Equal(lib.Books[0].Roots, []string{"root-card"}) {
+		t.Fatalf("expected book.Roots to remain [root-card], got %v", lib.Books[0].Roots)
+	}
+	var saved *notebook.Note
+	for i := range lib.Books[0].Notes {
+		if lib.Books[0].Notes[i].ID == newID {
+			saved = &lib.Books[0].Notes[i]
+			break
+		}
+	}
+	if saved == nil || saved.ParentID != "root-card" {
+		t.Fatalf("expected persisted note with ParentID=root-card, got %+v", saved)
+	}
+
+	assertReactiveClean(t, tester)
+}
+
+func TestNoteCreationBlockedByPreviewFigraAndPreferences(t *testing.T) {
+	book := notebook.Book{
+		ID:    "guard-book",
+		Title: "守卫测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "笔记一"}},
+	}
+	app := &workspace{store: seedTestStoreWithBook(t, book)}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	menu := app.buildMacAppMenu()
+
+	cases := []struct {
+		name  string
+		enter func()
+		leave func()
+	}{
+		{
+			name:  "image-preview",
+			enter: func() { app.preview = "img.png"; app.notify() },
+			leave: func() { app.preview = ""; app.notify() },
+		},
+		{
+			name:  "figra-preview",
+			enter: func() { app.figraPreview = "plot(sin(x))"; app.notify() },
+			leave: func() { app.figraPreview = ""; app.notify() },
+		},
+		{
+			name:  "preferences-open",
+			enter: func() { app.preferencesOpen = true; app.notify() },
+			leave: func() { app.preferencesOpen = false; app.notify() },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.enter()
+			defer tc.leave()
+
+			if !menu.newNote.Disabled {
+				t.Fatalf("expected appMenu.newNote disabled during %s", tc.name)
+			}
+
+			app.startNewNote("")
+			if app.editing() || app.page == detail {
+				t.Fatalf("expected startNewNote to no-op during %s; editMode=%v page=%v", tc.name, app.editMode, app.page)
+			}
+			app.startAddNote()
+			if app.editing() || app.page == detail {
+				t.Fatalf("expected startAddNote to no-op during %s; editMode=%v page=%v", tc.name, app.editMode, app.page)
+			}
+			app.startAddChild()
+			if app.editing() || app.page == detail {
+				t.Fatalf("expected startAddChild to no-op during %s; editMode=%v page=%v", tc.name, app.editMode, app.page)
+			}
+			menu.newNote.Click(menu.newNote, nil)
+			if app.editing() || app.page == detail {
+				t.Fatalf("expected appMenu.newNote Click to no-op during %s; editMode=%v page=%v", tc.name, app.editMode, app.page)
+			}
+		})
+	}
+
+	// After leaving all overlays, menu item re-enables and startAddNote works.
+	if menu.newNote.Disabled {
+		t.Fatal("expected appMenu.newNote re-enabled after overlays close")
+	}
+	app.startAddNote()
+	if !app.editing() {
+		t.Fatal("expected startAddNote to open editor after overlays close")
+	}
+}
+
+func TestCancelNewNoteRestoresOriginPage(t *testing.T) {
+	book := notebook.Book{
+		ID:    "cancel-return-book",
+		Title: "取消返回测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "已有笔记"}},
+	}
+	app := &workspace{store: seedTestStoreWithBook(t, book)}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.setNote("n1")
+	app.page = browse
+
+	// 1. Clean cancel from browse with an existing selection must return to browse (not pop up n1 detail).
+	app.startAddNote()
+	if app.editMode != editNewChild || app.page != detail {
+		t.Fatalf("expected editor open; editMode=%v page=%v", app.editMode, app.page)
+	}
+	app.requestCancelEdit()
+	if app.editing() || app.page != browse {
+		t.Fatalf("expected clean cancel from browse to return to browse; editing=%v page=%v", app.editing(), app.page)
+	}
+
+	// 2. Dirty discard from browse with an existing selection must also return to browse.
+	app.startAddNote()
+	app.draftTitle = "未保存的草稿"
+	app.requestCancelEdit()
+	if !app.discardPrompt || !app.editing() {
+		t.Fatalf("expected discard prompt for dirty draft; discardPrompt=%v editing=%v", app.discardPrompt, app.editing())
+	}
+	app.confirmDiscardEdit()
+	if app.editing() || app.page != browse {
+		t.Fatalf("expected dirty discard from browse to return to browse; editing=%v page=%v", app.editing(), app.page)
+	}
+
+	// 3. Starting child creation from detail and canceling returns to detail.
+	app.page = detail
+	app.startAddChild()
+	if app.editMode != editNewChild || app.page != detail {
+		t.Fatalf("expected child creation open from detail; editMode=%v page=%v", app.editMode, app.page)
+	}
+	app.requestCancelEdit()
+	if app.editing() || app.page != detail {
+		t.Fatalf("expected clean cancel from detail to stay on detail; editing=%v page=%v", app.editing(), app.page)
+	}
+
+	app.startAddChild()
+	app.draftBody = "未保存的子笔记"
+	app.requestCancelEdit()
+	app.confirmDiscardEdit()
+	if app.editing() || app.page != detail {
+		t.Fatalf("expected dirty discard from detail to stay on detail; editing=%v page=%v", app.editing(), app.page)
+	}
+}

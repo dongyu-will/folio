@@ -2399,7 +2399,7 @@ func TestRecitationStudyBarRehideAndUntitledCues(t *testing.T) {
 			progRect, resetRect, revealRect, exitRect)
 	}
 
-	// Verify reciteProgress cache hits when key is unchanged and refreshes when revealRev changes.
+	// Verify reciteProgress static scope cache stays stable across single-card reveals while incrementing revealed in O(1).
 	r1, t1 := bigApp.reciteProgress()
 	if r1 != 120 || t1 != 340 || !bigApp.reciteCache.ready {
 		t.Fatalf("expected reciteProgress 120/340 cached, got %d/%d ready=%v", r1, t1, bigApp.reciteCache.ready)
@@ -2411,8 +2411,8 @@ func TestRecitationStudyBarRehideAndUntitledCues(t *testing.T) {
 	}
 	bigApp.setNoteRevealed("bn-120", true)
 	r3, t3 := bigApp.reciteProgress()
-	if r3 != 121 || t3 != 340 || bigApp.reciteCache.key == cachedKey {
-		t.Fatalf("expected cache refresh after revealRev increment, got %d/%d", r3, t3)
+	if r3 != 121 || t3 != 340 || !bigApp.reciteCache.ready || bigApp.reciteCache.key != cachedKey {
+		t.Fatalf("expected static scope key stable with revealed 120->121, got %d/%d ready=%v key=%+v", r3, t3, bigApp.reciteCache.ready, bigApp.reciteCache.key)
 	}
 
 	for name, tt := range map[string]*ui.Tester{"desktop": tester, "narrow": narrowTester} {
@@ -2425,6 +2425,231 @@ func TestRecitationStudyBarRehideAndUntitledCues(t *testing.T) {
 		if se := tt.StaticEffects(); len(se) > 0 {
 			t.Fatalf("%s static effects: %v", name, se)
 		}
+	}
+}
+
+func TestReciteStaticScopeCacheIncrementalUpdates(t *testing.T) {
+	page1 := int64(1)
+	page2 := int64(2)
+	book := notebook.Book{
+		ID:        "recite-cache-book",
+		Title:     "静态背诵缓存测试",
+		Documents: []notebook.Document{{ID: "docA", Title: "A.pdf"}, {ID: "docB", Title: "B.pdf"}},
+		Roots:     []string{"branchA", "branchB"},
+		Notes: []notebook.Note{
+			{ID: "branchA", Title: "分支 A", Children: []string{"n1", "n2", "emptyNote"}},
+			{
+				ID:        "n1",
+				Title:     "卡片 1",
+				Body:      "第一行正文\n第二行正文",
+				Page:      &page1,
+				BookMD5:   "docA",
+				MaskRects: []notebook.HighlightRect{{Page: 1, X: 0.1, Y: 0.1, W: 0.2, H: 0.1}},
+			},
+			{
+				ID:        "n2",
+				Title:     "卡片 2",
+				Body:      "卡片 2 正文",
+				Page:      &page2,
+				BookMD5:   "docB",
+				MaskRects: []notebook.HighlightRect{{Page: 2, X: 0.2, Y: 0.2, W: 0.2, H: 0.1}},
+			},
+			{ID: "emptyNote", Title: "仅标题不可遮罩"},
+			{ID: "branchB", Title: "分支 B", Body: "分支 B 正文"},
+		},
+	}
+	book2 := notebook.Book{
+		ID:    "recite-cache-book-2",
+		Title: "另一本笔记本",
+		Roots: []string{"other"},
+		Notes: []notebook.Note{{ID: "other", Title: "其他", Body: "其他内容"}},
+	}
+
+	app := &workspace{store: notebook.NewStore(t.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book, book2}}, book.ID)
+	app.toggleReciteMode()
+	app.mode = splitMode
+	app.pdf.document = "docA"
+	app.selectScope("branchA")
+
+	// Scope branchA in splitMode with docA: maskable notes n1, n2 + docA mask n1:1:0 = total 3.
+	rev, tot := app.reciteProgress()
+	if rev != 0 || tot != 3 || !app.reciteCache.ready {
+		t.Fatalf("expected 0/3 cached, got %d/%d ready=%v", rev, tot, app.reciteCache.ready)
+	}
+	cachedKey := app.reciteCache.key
+	cachedNotes := app.reciteCache.notes
+	cachedMasks := app.reciteCache.masks
+	// Mutate backing note body in-place to prove subsequent reveals do not rescan note bodies.
+	app.tree.book.Notes[1].Body = ""
+
+	// Reveal in-scope note, out-of-scope note, and un-maskable note.
+	app.setNoteRevealed("n1", true)
+	app.setNoteRevealed("branchB", true)   // out of scope
+	app.setNoteRevealed("emptyNote", true) // not maskable
+	if rev, tot := app.reciteProgress(); rev != 1 || tot != 3 {
+		t.Fatalf("expected 1/3 after revealing n1 + out-of-scope/unmaskable, got %d/%d", rev, tot)
+	}
+	if !app.reciteCache.ready || app.reciteCache.key != cachedKey || fmt.Sprintf("%p", app.reciteCache.notes) != fmt.Sprintf("%p", cachedNotes) {
+		t.Fatal("expected static scope cache to remain valid without rebuild on setNoteRevealed")
+	}
+
+	// Reveal in-scope mask and out-of-doc mask.
+	app.setMaskRevealed("n1:1:0", true)
+	app.setMaskRevealed("n2:2:0", true) // docB mask, not in docA scope
+	if rev, tot := app.reciteProgress(); rev != 2 || tot != 3 {
+		t.Fatalf("expected 2/3 after revealing in-scope docA mask, got %d/%d", rev, tot)
+	}
+	if !app.reciteCache.ready || app.reciteCache.key != cachedKey || fmt.Sprintf("%p", app.reciteCache.masks) != fmt.Sprintf("%p", cachedMasks) {
+		t.Fatal("expected static scope cache to remain valid without rebuild on setMaskRevealed")
+	}
+
+	// Rehide note and mask in O(1).
+	app.setNoteRevealed("n1", false)
+	app.setMaskRevealed("n1:1:0", false)
+	if rev, tot := app.reciteProgress(); rev != 0 || tot != 3 {
+		t.Fatalf("expected 0/3 after rehiding, got %d/%d", rev, tot)
+	}
+
+	// revealAllRecite and resetReciteProgress reuse cached scope sets without rescanning bodies.
+	app.revealAllRecite()
+	if rev, tot := app.reciteProgress(); rev != 3 || tot != 3 || !app.reciteCache.ready || app.reciteCache.key != cachedKey {
+		t.Fatalf("expected 3/3 cached after revealAllRecite, got %d/%d ready=%v", rev, tot, app.reciteCache.ready)
+	}
+	if !app.revealedNotes["n1"] || !app.revealedNotes["n2"] || !app.revealedMasks["n1:1:0"] {
+		t.Fatalf("expected in-scope items revealed, got notes=%v masks=%v", app.revealedNotes, app.revealedMasks)
+	}
+	app.resetReciteProgress()
+	if rev, tot := app.reciteProgress(); rev != 0 || tot != 3 || !app.reciteCache.ready || app.reciteCache.key != cachedKey {
+		t.Fatalf("expected 0/3 cached after resetReciteProgress, got %d/%d ready=%v", rev, tot, app.reciteCache.ready)
+	}
+	if !app.revealedNotes["branchB"] || !app.revealedMasks["n2:2:0"] {
+		t.Fatalf("expected out-of-scope reveals preserved by scoped reset, got notes=%v masks=%v", app.revealedNotes, app.revealedMasks)
+	}
+
+	// replaceBook, toggleReciteMode, and setLibrary invalidate the static scope cache.
+	updatedBook := book
+	updatedBook.Notes = append([]notebook.Note(nil), book.Notes...)
+	updatedBook.Notes[1].Body = "第一行正文\n第二行正文"
+	app.replaceBook(updatedBook)
+	if app.reciteCache.ready {
+		t.Fatal("expected replaceBook to invalidate reciteCache")
+	}
+	if rev, tot := app.reciteProgress(); rev != 0 || tot != 3 {
+		t.Fatalf("expected 0/3 after replaceBook rebuild, got %d/%d", rev, tot)
+	}
+	app.toggleReciteMode() // disables reciteMode and clears reveal maps
+	if app.reciteCache.ready {
+		t.Fatal("expected disabling reciteMode to invalidate reciteCache")
+	}
+	app.toggleReciteMode()
+	_, _ = app.reciteProgress()
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book, book2}}, book2.ID)
+	if app.reciteCache.ready {
+		t.Fatal("expected setLibrary book switch to invalidate reciteCache")
+	}
+	if rev, tot := app.reciteProgress(); rev != 0 || tot != 1 {
+		t.Fatalf("expected 0/1 for switched book2, got %d/%d", rev, tot)
+	}
+}
+
+func TestOutlineReciteRevealCachesRowsAndUpdatesOnlyToggledRow(t *testing.T) {
+	notes := make([]notebook.Note, 0, 24)
+	roots := make([]string, 0, 24)
+	for i := range 24 {
+		id := fmt.Sprintf("row-%02d", i)
+		roots = append(roots, id)
+		title := fmt.Sprintf("大纲卡片 %02d", i)
+		if i == 1 {
+			title = "" // untitled card to verify reactive cue title swap on reveal/rehide
+		}
+		notes = append(notes, notebook.Note{
+			ID:    id,
+			Title: title,
+			Body:  fmt.Sprintf("背诵正文 %02d", i),
+		})
+	}
+	store := notebook.NewStore(t.TempDir())
+	_ = store.SaveSettings(notebook.Settings{GraphLayout: notebook.LayoutOutline, SidebarCollapsed: true})
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{{
+		ID:    "outline-recite-cache",
+		Title: "大纲背诵缓存测试",
+		Roots: roots,
+		Notes: notes,
+	}}}, "outline-recite-cache")
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.settings.SidebarCollapsed = true
+	app.toggleReciteMode()
+
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+
+	before := app.outlineRowItems(60)
+	if len(before) != 24 {
+		t.Fatalf("expected 24 outline rows, got %d", len(before))
+	}
+	if tt.HasText("背诵正文 00") || tt.HasText("背诵正文 01") {
+		t.Fatalf("expected masked rows to hide body text before reveal; texts=%v", tt.Texts())
+	}
+
+	// Reveal row-00: outlineRowItems must return the exact same cached backing slice, and only the toggled row updates.
+	madeBefore := tt.Stats().Made
+	app.setNoteRevealed("row-00", true)
+	app.notify()
+	tt.Frame()
+	after := app.outlineRowItems(60)
+	if &before[0] != &after[0] {
+		t.Fatal("expected outlineRowItems to return the same cached backing slice after setNoteRevealed")
+	}
+	madeDelta := tt.Stats().Made - madeBefore
+	if madeDelta <= 0 || madeDelta > 25 {
+		t.Fatalf("expected only the toggled row subtree to rebuild (small Made delta), got delta=%d", madeDelta)
+	}
+	if !tt.HasText("背诵正文 00") || !tt.HasText("重新遮盖") {
+		t.Fatalf("expected row-00 body and 重新遮盖 button visible after reveal; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("重新遮盖"); err != nil {
+		t.Fatalf("click 重新遮盖 in outline: %v", err)
+	}
+	tt.Frame()
+	if app.revealedNotes["row-00"] {
+		t.Fatal("expected row-00 re-hidden after clicking 重新遮盖")
+	}
+	app.setNoteRevealed("row-00", true)
+	app.notify()
+	tt.Frame()
+	if tt.HasText("背诵正文 01") {
+		t.Fatalf("expected unrevealed row-01 to remain masked; texts=%v", tt.Texts())
+	}
+
+	// Reveal untitled row-01: its header title must reactively switch from cue to body first-line without rebuilding outlineRowItems.
+	app.setNoteRevealed("row-01", true)
+	app.notify()
+	tt.Frame()
+	afterUntitled := app.outlineRowItems(60)
+	if &before[0] != &afterUntitled[0] {
+		t.Fatal("expected outlineRowItems slice to stay cached when revealing untitled row")
+	}
+	if !tt.HasText("背诵正文 01") {
+		t.Fatalf("expected untitled row-01 body and title visible after reveal; texts=%v", tt.Texts())
+	}
+
+	// Rehide row-01 and verify body hides again while cache remains intact.
+	app.setNoteRevealed("row-01", false)
+	app.notify()
+	tt.Frame()
+	if tt.HasText("背诵正文 01") {
+		t.Fatalf("expected untitled row-01 body and title re-masked after rehide; texts=%v", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %v", se)
 	}
 }
 
@@ -2595,6 +2820,98 @@ func TestBatch1EditorSafetyTagsClipHTMLAndMoreMenu(t *testing.T) {
 	}
 	if retried != 1 {
 		t.Fatalf("expected error toast action invoked once, got %d", retried)
+	}
+
+	assertReactiveClean(t, tester)
+}
+
+func TestFigraModalBlocksGlobalShortcuts(t *testing.T) {
+	const dsl = "size 540 360\nrange x -4..4 y -4..4\nf(x) = x^2\npoint P = (1, 1)\nstep 1 \"曲线\" focus=f\nstep 2 \"点\" focus=P"
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "figra-shortcuts-book",
+		Title: "快捷键拦截测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "图", Body: "```figra\n" + dsl + "\n```"}},
+		Documents: []notebook.Document{
+			{ID: "doc1", Title: "讲义"},
+		},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.setPDFDocument("doc1")
+	app.mode = splitMode
+	pageImg := image.NewRGBA(image.Rect(0, 0, 400, 600))
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {light: bmp, night: bmp, count: 5},
+		{"doc1", 1}: {light: bmp, night: bmp, count: 5},
+	}
+	app.pdf.counts = map[string]int{"doc1": 5}
+	app.selected = "n1"
+	app.page = browse
+	app.openFigraPreview(dsl)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	defer tester.Close()
+	tester.Frame()
+	waitTester(t, tester, "Figra preview ready for shortcut test", func() bool {
+		return accessEnabled(tester, "放大图表")
+	})
+
+	initSidebar := app.settings.SidebarCollapsed
+	initScale := app.scale
+	initPDFPage := app.pdf.page
+
+	fire := func(id string) {
+		ks := app.shortcutFor(id)
+		if ks.Key != 0 {
+			tester.Key(ks.Mods, ks.Key)
+			tester.Frame()
+		}
+	}
+
+	fire(scCommandPalette)
+	if app.commandPaletteOpen {
+		t.Fatal("command palette shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scOpenSettings)
+	if app.preferencesOpen {
+		t.Fatal("settings shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scToggleSidebar)
+	if app.settings.SidebarCollapsed != initSidebar {
+		t.Fatal("sidebar toggle shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scSearchNotes)
+	if app.pdf.searchOpen {
+		t.Fatal("search shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scToggleRecite)
+	if app.reciteMode {
+		t.Fatal("recite mode shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scZoomIn)
+	fire(scZoomOut)
+	if app.scale != initScale {
+		t.Fatalf("canvas zoom shortcut must stay blocked while Figra modal is open: got %g want %g", app.scale, initScale)
+	}
+	fire(scNextPage)
+	if app.pdf.page != initPDFPage {
+		t.Fatalf("PDF next page shortcut must stay blocked while Figra modal is open: got %d want %d", app.pdf.page, initPDFPage)
+	}
+
+	// Modal step shortcut (KeyRight) still works while open.
+	tester.Key(0, ui.KeyRight)
+	waitTester(t, tester, "Figra step 1 via KeyRight", func() bool {
+		return tester.HasText("步骤 1 / 2 · 曲线")
+	})
+
+	// Escape still closes Figra modal.
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if app.figraPreview != "" {
+		t.Fatalf("expected Escape to close Figra modal, got %q", app.figraPreview)
 	}
 
 	assertReactiveClean(t, tester)
