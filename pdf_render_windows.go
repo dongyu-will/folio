@@ -16,11 +16,17 @@ import (
 func closePDFRendererCachePlatform() {}
 
 func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, output string, background bool) (pdfRenderResult, error) {
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
+	}
 	// 1. Prefer bundled WinRT C# helper daemon when packaged alongside the app.
 	if helper := windowsPDFHelperPath(); helper != "" {
 		res, err := pdfDaemonSlotFor(background).render(ctx, helper, path, page, maxSide, output)
 		if err == nil && res.Error == "" {
 			return res, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return pdfRenderResult{}, err
 		}
 	}
 
@@ -29,14 +35,23 @@ func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, outp
 		if res, err := renderWithMutool(ctx, mutool, path, page, maxSide, output); err == nil {
 			return res, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return pdfRenderResult{}, err
+		}
 	}
 	if pdftoppm, err := exec.LookPath("pdftoppm"); err == nil {
 		if res, err := renderWithPdftoppm(ctx, pdftoppm, path, page, maxSide, output); err == nil {
 			return res, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return pdfRenderResult{}, err
+		}
 	}
 
 	// 3. Built-in zero-dependency Windows 10/11 WinRT PdfDocument PowerShell daemon.
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
+	}
 	ps, err := exec.LookPath("powershell")
 	if err != nil {
 		return pdfRenderResult{}, errors.New("找不到可用 PDF 渲染器（请确认系统支持 Windows WinRT PDF 或安装 MuPDF/Poppler）")

@@ -48,9 +48,8 @@ type Store struct {
 	drawingMu         sync.Mutex
 	drawingJournals   map[string]drawingJournal
 	inkRenderer       string
-	inFlightMu        sync.Mutex
-	inFlightMedia     map[string]int
-	inFlightDocuments map[string]int
+	inFlightMedia     inFlightRefs
+	inFlightDocuments inFlightRefs
 }
 
 type ImportResult struct {
@@ -285,25 +284,35 @@ func (s *Store) writeBook(book Book) error {
 }
 
 func (s *Store) writeAllShards(library Library, dirty map[string]bool) error {
+	_, err := s.writeAllShardsTracked(library, dirty)
+	return err
+}
+
+func (s *Store) writeAllShardsTracked(library Library, dirty map[string]bool) ([]Book, error) {
 	// Ensure a brand-new store has a valid empty index before writing the first
 	// shard so an interrupted initial import remains readable and retryable.
 	if _, err := os.Stat(s.indexPath()); errors.Is(err, os.ErrNotExist) {
 		if err := s.writeIndex(makeIndex(nil)); err != nil {
-			return err
+			return nil, err
 		}
 	} else if err != nil {
-		return err
+		return nil, err
 	}
+	var written []Book
 	for i := range library.Books {
 		book := &library.Books[i]
 		if dirty != nil && !dirty[book.ID] {
 			continue
 		}
 		if err := s.writeBook(*book); err != nil {
-			return err
+			return written, err
 		}
+		written = append(written, *book)
 	}
-	return s.writeIndex(makeIndex(library.Books))
+	if err := s.writeIndex(makeIndex(library.Books)); err != nil {
+		return written, err
+	}
+	return written, nil
 }
 
 func (s *Store) Import(path string) (ImportResult, error) {
@@ -522,9 +531,16 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 				return ImportResult{}, err
 			}
 		}
-		if err := s.writeAllShards(library, dirty); err != nil {
+		if writtenBooks, err := s.writeAllShardsTracked(library, dirty); err != nil {
+			liveBooks := persistedBooks
+			if onDisk, readErr := s.read(); readErr == nil {
+				liveBooks = onDisk.Books
+			} else if len(writtenBooks) > 0 {
+				liveBooks = append(slices.Clone(persistedBooks), writtenBooks...)
+			}
+			sink.finalize(referencedMedia(liveBooks))
 			releaseDocs()
-			s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
+			s.cleanupCreatedDocuments(createdDocIDs, liveBooks)
 			return ImportResult{}, err
 		}
 		releaseDocs()
@@ -536,7 +552,16 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			s.gcMedia(library.Books)
 		}
 	} else {
-		sink.finalize(nil)
+		referenced := referencedMedia(library.Books)
+		if sink.hasCreatedReferenced(referenced) {
+			if err := syncDirFn(s.mediaDir()); err != nil {
+				sink.finalize(referenced)
+				releaseDocs()
+				s.cleanupCreatedDocuments(createdDocIDs, library.Books)
+				return ImportResult{}, err
+			}
+		}
+		sink.finalize(referenced)
 		releaseDocs()
 		s.cleanupCreatedDocuments(createdDocIDs, library.Books)
 	}
@@ -1530,52 +1555,77 @@ func referencedMedia(books []Book) map[string]bool {
 	return referenced
 }
 
-func (s *Store) addInFlightMedia(name string) {
-	s.inFlightMu.Lock()
-	if s.inFlightMedia == nil {
-		s.inFlightMedia = make(map[string]int)
-	}
-	s.inFlightMedia[name]++
-	s.inFlightMu.Unlock()
+type inFlightRefs struct {
+	mu     sync.Mutex
+	counts map[string]int
 }
 
-func (s *Store) releaseInFlightMedia(name string) int {
-	s.inFlightMu.Lock()
-	defer s.inFlightMu.Unlock()
-	if s.inFlightMedia == nil {
+func (r *inFlightRefs) add(key string) {
+	if key == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.counts == nil {
+		r.counts = make(map[string]int)
+	}
+	r.counts[key]++
+	r.mu.Unlock()
+}
+
+func (r *inFlightRefs) release(key string) int {
+	return r.releaseWithCleanup(key, nil)
+}
+
+func (r *inFlightRefs) releaseWithCleanup(key string, onZero func()) int {
+	if key == "" {
 		return 0
 	}
-	n := s.inFlightMedia[name] - 1
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, ok := r.counts[key]
+	if !ok {
+		return 0
+	}
+	n := cur - 1
 	if n <= 0 {
-		delete(s.inFlightMedia, name)
+		delete(r.counts, key)
+		if onZero != nil {
+			onZero()
+		}
 		return 0
 	}
-	s.inFlightMedia[name] = n
+	r.counts[key] = n
 	return n
 }
 
-func (s *Store) releaseInFlightMediaAndRemove(name, path string) {
-	s.inFlightMu.Lock()
-	defer s.inFlightMu.Unlock()
-	if s.inFlightMedia == nil {
-		return
+func (r *inFlightRefs) has(key string) bool {
+	if key == "" {
+		return false
 	}
-	n := s.inFlightMedia[name] - 1
-	if n <= 0 {
-		delete(s.inFlightMedia, name)
+	r.mu.Lock()
+	n := r.counts[key]
+	r.mu.Unlock()
+	return n > 0
+}
+
+func (s *Store) addInFlightMedia(name string) {
+	s.inFlightMedia.add(name)
+}
+
+func (s *Store) releaseInFlightMedia(name string) int {
+	return s.inFlightMedia.release(name)
+}
+
+func (s *Store) releaseInFlightMediaAndRemove(name, path string) {
+	s.inFlightMedia.releaseWithCleanup(name, func() {
 		if path != "" {
 			_ = os.Remove(path)
 		}
-		return
-	}
-	s.inFlightMedia[name] = n
+	})
 }
 
 func (s *Store) isInFlightMedia(name string) bool {
-	s.inFlightMu.Lock()
-	n := s.inFlightMedia[name]
-	s.inFlightMu.Unlock()
-	return n > 0
+	return s.inFlightMedia.has(name)
 }
 
 type storeMediaSink struct {
@@ -1653,6 +1703,20 @@ func (w *storeMediaSink) hasCreated() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return len(w.created) > 0
+}
+
+func (w *storeMediaSink) hasCreatedReferenced(referenced map[string]bool) bool {
+	if len(referenced) == 0 {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for name := range w.created {
+		if referenced[name] {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *storeMediaSink) finalize(referenced map[string]bool) {

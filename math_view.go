@@ -181,14 +181,53 @@ func emitStyledInlineTextRuns(p palette, text string, sp notebook.TextSpan, sz f
 	ui.Text(txt).Style(buildAttr(false))
 }
 
-type asyncMathState struct {
-	ready  bool
-	layout mathfmt.MathLayout
+type asyncRenderState[T any] struct {
+	ready bool
+	val   T
 }
 
-type asyncFigraState struct {
-	ready bool
-	fig   mathfmt.FigraRender
+func renderAsyncCached[T any](
+	peek func() (T, bool),
+	start func(onDone func(T)) (T, bool, func()),
+	renderResolved func(T),
+	renderPlaceholder func(),
+) {
+	if cached, ok := peek(); ok {
+		renderResolved(cached)
+		return
+	}
+	c := ui.Current()
+	resSig := ui.NewSignalFunc(asyncRenderState[T]{}, nil)
+	var canceled atomic.Bool
+	cached, hit, cancelTask := start(func(out T) {
+		if canceled.Load() || c == nil {
+			return
+		}
+		c.Post(func() {
+			if canceled.Load() {
+				return
+			}
+			resSig.Set(asyncRenderState[T]{ready: true, val: out})
+		})
+	})
+	if hit {
+		renderResolved(cached)
+		return
+	}
+	ui.OnCleanup(func() {
+		canceled.Store(true)
+		if cancelTask != nil {
+			cancelTask()
+		}
+	})
+	ui.Dynamic(func() {
+		st := resSig.Get()
+		if st.ready {
+			renderResolved(st.val)
+			return
+		}
+		renderPlaceholder()
+	})
 }
 
 func emitInlineMathCopyNode(latex string) {
@@ -231,59 +270,37 @@ func emitResolvedInlineMath(key, latex string, layout mathfmt.MathLayout, ink, e
 }
 
 func emitInlineMathBox(key string, latex string, fontSize float32, ink, errInk s.Color, opts richRenderOpts) {
-	if cached, ok := mathfmt.PeekMathCache(latex, false, fontSize); ok {
-		emitResolvedInlineMath(key, latex, cached, ink, errInk, opts)
-		return
-	}
-	c := ui.Current()
-	resSig := ui.NewSignalFunc(asyncMathState{}, nil)
-	var canceled atomic.Bool
-	cached, hit, cancelTask := mathfmt.RenderMathAsync(latex, false, fontSize, func(out mathfmt.MathLayout) {
-		if canceled.Load() || c == nil {
-			return
-		}
-		c.Post(func() {
-			if canceled.Load() {
-				return
+	renderAsyncCached(
+		func() (mathfmt.MathLayout, bool) {
+			return mathfmt.PeekMathCache(latex, false, fontSize)
+		},
+		func(onDone func(mathfmt.MathLayout)) (mathfmt.MathLayout, bool, func()) {
+			return mathfmt.RenderMathAsync(latex, false, fontSize, onDone)
+		},
+		func(layout mathfmt.MathLayout) {
+			emitResolvedInlineMath(key, latex, layout, ink, errInk, opts)
+		},
+		func() {
+			ew, eh := mathfmt.EstimateMathSize(latex, false, fontSize)
+			if opts.maxWidth > 24 && ew > opts.maxWidth-4 {
+				sc := (opts.maxWidth - 4) / ew
+				ew *= sc
+				eh *= sc
 			}
-			resSig.Set(asyncMathState{ready: true, layout: out})
-		})
-	})
-	if hit {
-		emitResolvedInlineMath(key, latex, cached, ink, errInk, opts)
-		return
-	}
-	ui.OnCleanup(func() {
-		canceled.Store(true)
-		if cancelTask != nil {
-			cancelTask()
-		}
-	})
-	ui.Dynamic(func() {
-		st := resSig.Get()
-		if st.ready {
-			emitResolvedInlineMath(key, latex, st.layout, ink, errInk, opts)
-			return
-		}
-		ew, eh := mathfmt.EstimateMathSize(latex, false, fontSize)
-		if opts.maxWidth > 24 && ew > opts.maxWidth-4 {
-			sc := (opts.maxWidth - 4) / ew
-			ew *= sc
-			eh *= sc
-		}
-		w := max(ew, 8)
-		h := max(eh, fontSize*1.1)
-		ui.Box().Key(key+"-ph").Style(
-			s.Width(w),
-			s.Height(h),
-			s.BaselineShift(-h*0.2),
-			s.Margin(0, 1),
-			s.Radius(4),
-			s.Background(ink.Alpha(.08)),
-		).Label(latex).Children(func() {
-			emitInlineMathCopyNode(latex)
-		})
-	})
+			w := max(ew, 8)
+			h := max(eh, fontSize*1.1)
+			ui.Box().Key(key+"-ph").Style(
+				s.Width(w),
+				s.Height(h),
+				s.BaselineShift(-h*0.2),
+				s.Margin(0, 1),
+				s.Radius(4),
+				s.Background(ink.Alpha(.08)),
+			).Label(latex).Children(func() {
+				emitInlineMathCopyNode(latex)
+			})
+		},
+	)
 }
 
 func paragraphHasSpecialRuns(runs []mathfmt.InlineRun) bool {
@@ -293,6 +310,27 @@ func paragraphHasSpecialRuns(runs []mathfmt.InlineRun) bool {
 		}
 	}
 	return false
+}
+
+func emitInlineCodeBadge(p palette, text string) {
+	ui.Text(text).Style(
+		s.Background(p.inputBg),
+		s.Radius(4),
+		s.Padding(0, 4),
+	)
+}
+
+func renderRichTextParagraph(p palette, fontSize, lineHeight float32, selectable bool, body func()) {
+	el := ui.RichText(body).Style(
+		s.Width(s.Fill),
+		s.NoShrink(true),
+		s.FontSize(fontSize),
+		s.LineHeight(lineHeight),
+		s.TextColor(p.ink),
+	)
+	if selectable {
+		el.Selectable()
+	}
 }
 
 func renderRichParagraph(p palette, runs []mathfmt.InlineRun, fontSize, lineHeight float32, selectable bool, opts richRenderOpts) {
@@ -308,7 +346,7 @@ func renderRichParagraph(p palette, runs []mathfmt.InlineRun, fontSize, lineHeig
 		return
 	}
 
-	el := ui.RichText(func() {
+	renderRichTextParagraph(p, fontSize, lineHeight, selectable, func() {
 		for i, run := range runs {
 			switch run.Kind {
 			case mathfmt.InlineText:
@@ -316,25 +354,12 @@ func renderRichParagraph(p palette, runs []mathfmt.InlineRun, fontSize, lineHeig
 					ui.Text(normalizeEmojiText(run.Text))
 				}
 			case mathfmt.InlineCode:
-				ui.Text(run.Text).Style(
-					s.Background(p.inputBg),
-					s.Radius(4),
-					s.Padding(0, 4),
-				)
+				emitInlineCodeBadge(p, run.Text)
 			case mathfmt.InlineMath:
 				emitInlineMathBox(fmt.Sprintf("imath-%d", i), run.Latex, fontSize, p.ink, p.danger, opts)
 			}
 		}
-	}).Style(
-		s.Width(s.Fill),
-		s.NoShrink(true),
-		s.FontSize(fontSize),
-		s.LineHeight(lineHeight),
-		s.TextColor(p.ink),
-	)
-	if selectable {
-		el.Selectable()
-	}
+	})
 }
 
 func renderStyledRichParagraph(
@@ -360,7 +385,7 @@ func renderStyledRichParagraph(
 		}
 	}
 
-	el := ui.RichText(func() {
+	renderRichTextParagraph(p, fontSize, lineHeight, selectable, func() {
 		for i, run := range mb.Inlines {
 			absStart := mb.Start + run.Start
 			absEnd := mb.Start + run.End
@@ -383,11 +408,7 @@ func renderStyledRichParagraph(
 					ui.Text(normalizeEmojiText(run.Text))
 				}
 			case mathfmt.InlineCode:
-				ui.Text(run.Text).Style(
-					s.Background(p.inputBg),
-					s.Radius(4),
-					s.Padding(0, 4),
-				)
+				emitInlineCodeBadge(p, run.Text)
 			case mathfmt.InlineMath:
 				fg := p.ink
 				sz := fontSize
@@ -398,16 +419,7 @@ func renderStyledRichParagraph(
 				emitInlineMathBox(fmt.Sprintf("simath-%d", i), run.Latex, sz, fg, p.danger, opts)
 			}
 		}
-	}).Style(
-		s.Width(s.Fill),
-		s.NoShrink(true),
-		s.FontSize(fontSize),
-		s.LineHeight(lineHeight),
-		s.TextColor(p.ink),
-	)
-	if selectable {
-		el.Selectable()
-	}
+	})
 }
 
 func renderDisplayCopyButton(p palette, latex string, onCopy func(string)) {
@@ -425,32 +437,12 @@ func renderDisplayCopyButton(p palette, latex string, onCopy func(string)) {
 	})
 }
 
-func renderResolvedDisplayMathBlock(p palette, latex string, layout mathfmt.MathLayout, selectable bool, opts richRenderOpts) {
-	if !layout.OK || layout.Width <= 0 {
-		ui.Column().Style(
-			s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 10), s.Radius(8),
-			s.Background(p.dangerWash), s.BorderWidth(1), s.BorderColor(p.danger.Alpha(.35)),
-			s.Gap(3),
-		).Children(func() {
-			ui.Text("公式解析失败").Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(p.danger))
-			ui.Text(latex).Style(s.FontSize(12), s.TextColor(p.secondary))
-		})
-		return
-	}
+func renderDisplayMathRow(p palette, latex string, selectable bool, opts richRenderOpts, renderCenter func(availW float32)) {
 	showCopy := selectable && !opts.compact && opts.onCopy != nil
 	availW := opts.maxWidth
 	if showCopy && availW > 120 {
 		availW -= 76
 	}
-	sc := float32(1)
-	if availW > 24 && float32(layout.Width) > availW-16 {
-		sc = (availW - 16) / float32(layout.Width)
-	}
-	w := max(float32(layout.Width)*sc, 2)
-	asc := max(float32(layout.Ascent)*sc, 1)
-	desc := max(float32(layout.Descent)*sc, 0)
-	h := max(asc+desc, 4)
-
 	padV := float32(4)
 	if opts.compact {
 		padV = 2
@@ -463,9 +455,7 @@ func renderResolvedDisplayMathBlock(p palette, latex string, layout mathfmt.Math
 		s.Padding(padV, 0),
 	).Children(func() {
 		ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
-			ui.Box().Style(s.Width(w), s.Height(h)).Label(latex).Draw(func(pr *ui.Painter, rect ui.Rect) {
-				paintMathLayout(pr, rect.X, rect.Y+asc, layout, p.ink, sc)
-			})
+			renderCenter(availW)
 		})
 		if showCopy {
 			renderDisplayCopyButton(p, latex, opts.onCopy)
@@ -473,65 +463,53 @@ func renderResolvedDisplayMathBlock(p palette, latex string, layout mathfmt.Math
 	})
 }
 
-func renderDisplayMathBlock(p palette, latex string, fontSize float32, selectable bool, opts richRenderOpts) {
-	mathFS := fontSize * 1.12
-	if cached, ok := mathfmt.PeekMathCache(latex, true, mathFS); ok {
-		renderResolvedDisplayMathBlock(p, latex, cached, selectable, opts)
+func renderResolvedDisplayMathBlock(p palette, latex string, layout mathfmt.MathLayout, selectable bool, opts richRenderOpts) {
+	if !layout.OK || layout.Width <= 0 {
+		ui.Column().Style(
+			s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 10), s.Radius(8),
+			s.Background(p.dangerWash), s.BorderWidth(1), s.BorderColor(p.danger.Alpha(.35)),
+			s.Gap(3),
+		).Children(func() {
+			ui.Text("公式解析失败").Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(p.danger))
+			ui.Text(latex).Style(s.FontSize(12), s.TextColor(p.secondary))
+		})
 		return
 	}
-	c := ui.Current()
-	resSig := ui.NewSignalFunc(asyncMathState{}, nil)
-	var canceled atomic.Bool
-	cached, hit, cancelTask := mathfmt.RenderMathAsync(latex, true, mathFS, func(out mathfmt.MathLayout) {
-		if canceled.Load() || c == nil {
-			return
+	renderDisplayMathRow(p, latex, selectable, opts, func(availW float32) {
+		sc := float32(1)
+		if availW > 24 && float32(layout.Width) > availW-16 {
+			sc = (availW - 16) / float32(layout.Width)
 		}
-		c.Post(func() {
-			if canceled.Load() {
-				return
-			}
-			resSig.Set(asyncMathState{ready: true, layout: out})
+		w := max(float32(layout.Width)*sc, 2)
+		asc := max(float32(layout.Ascent)*sc, 1)
+		desc := max(float32(layout.Descent)*sc, 0)
+		h := max(asc+desc, 4)
+		ui.Box().Style(s.Width(w), s.Height(h)).Label(latex).Draw(func(pr *ui.Painter, rect ui.Rect) {
+			paintMathLayout(pr, rect.X, rect.Y+asc, layout, p.ink, sc)
 		})
 	})
-	if hit {
-		renderResolvedDisplayMathBlock(p, latex, cached, selectable, opts)
-		return
-	}
-	ui.OnCleanup(func() {
-		canceled.Store(true)
-		if cancelTask != nil {
-			cancelTask()
-		}
-	})
-	ui.Dynamic(func() {
-		st := resSig.Get()
-		if st.ready {
-			renderResolvedDisplayMathBlock(p, latex, st.layout, selectable, opts)
-			return
-		}
-		showCopy := selectable && !opts.compact && opts.onCopy != nil
-		ew, eh := mathfmt.EstimateMathSize(latex, true, fontSize)
-		availW := opts.maxWidth
-		if showCopy && availW > 120 {
-			availW -= 76
-		}
-		if availW > 24 && ew > availW-16 {
-			sc := (availW - 16) / ew
-			ew *= sc
-			eh *= sc
-		}
-		padV := float32(4)
-		if opts.compact {
-			padV = 2
-		}
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.NoShrink(true),
-			s.Align(s.Center),
-			s.Gap(8),
-			s.Padding(padV, 0),
-		).Children(func() {
-			ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
+}
+
+func renderDisplayMathBlock(p palette, latex string, fontSize float32, selectable bool, opts richRenderOpts) {
+	mathFS := fontSize * 1.12
+	renderAsyncCached(
+		func() (mathfmt.MathLayout, bool) {
+			return mathfmt.PeekMathCache(latex, true, mathFS)
+		},
+		func(onDone func(mathfmt.MathLayout)) (mathfmt.MathLayout, bool, func()) {
+			return mathfmt.RenderMathAsync(latex, true, mathFS, onDone)
+		},
+		func(layout mathfmt.MathLayout) {
+			renderResolvedDisplayMathBlock(p, latex, layout, selectable, opts)
+		},
+		func() {
+			renderDisplayMathRow(p, latex, selectable, opts, func(availW float32) {
+				ew, eh := mathfmt.EstimateMathSize(latex, true, fontSize)
+				if availW > 24 && ew > availW-16 {
+					sc := (availW - 16) / ew
+					ew *= sc
+					eh *= sc
+				}
 				ui.Box().Style(
 					s.Width(max(ew, 32)),
 					s.Height(max(eh, fontSize*1.6)),
@@ -539,11 +517,8 @@ func renderDisplayMathBlock(p palette, latex string, fontSize float32, selectabl
 					s.Background(p.ink.Alpha(.06)),
 				).Label(latex)
 			})
-			if showCopy {
-				renderDisplayCopyButton(p, latex, opts.onCopy)
-			}
-		})
-	})
+		},
+	)
 }
 
 func figraInlineHint(meta mathfmt.FigraMeta) string {
@@ -585,6 +560,43 @@ func figraInlineDims(figW, figH float64, opts richRenderOpts) (drawW, drawH floa
 	return drawW, drawH
 }
 
+func renderFigraCardFrame(p palette, dsl string, opts richRenderOpts, withHover bool, content func()) {
+	if opts.compact {
+		availW := opts.maxWidth
+		if availW <= 0 {
+			availW = 220
+		}
+		ui.Box().Style(
+			s.Width(availW), s.NoShrink(true), s.Padding(5), s.Radius(6),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(p.rule),
+		).Children(content)
+		return
+	}
+
+	attrs := make([]s.Attr, 0, 10)
+	attrs = append(attrs,
+		s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.mediaPaper),
+		s.BorderWidth(1), s.BorderColor(p.rule), s.Padding(10),
+		s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft}),
+	)
+	if withHover {
+		attrs = append(attrs, s.Hover(
+			s.BorderColor(p.accent.Alpha(.5)),
+			s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: -2, Color: p.shadow}),
+		))
+	}
+	attrs = append(attrs, pressPoseAttr(opts.onOpenFigra == nil))
+	frame := ui.ButtonBase().Label("放大 Figra 图表").Style(attrs...).Disabled(opts.onOpenFigra == nil)
+	if opts.onOpenFigra != nil {
+		source := dsl
+		frame.OnClick(func() {
+			opts.onOpenFigra(source)
+		})
+	}
+	frame.Children(content)
+}
+
 func renderResolvedFigraBlock(p palette, dsl string, fig mathfmt.FigraRender, opts richRenderOpts) {
 	if !fig.OK {
 		isRuntime := fig.RuntimeErr != ""
@@ -618,41 +630,14 @@ func renderResolvedFigraBlock(p palette, dsl string, fig mathfmt.FigraRender, op
 	}
 
 	drawW, drawH := figraInlineDims(fig.Width, fig.Height, opts)
-	if opts.compact {
-		availW := opts.maxWidth
-		if availW <= 0 {
-			availW = 220
-		}
-		ui.Box().Style(
-			s.Width(availW), s.NoShrink(true), s.Padding(5), s.Radius(6),
-			s.Align(s.Center), s.Justify(s.Center),
-			s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(p.rule),
-		).Children(func() {
+	renderFigraCardFrame(p, dsl, opts, true, func() {
+		if opts.compact {
 			ui.Box().Style(s.Width(drawW), s.Height(drawH)).Draw(func(pr *ui.Painter, rect ui.Rect) {
 				paintFigraDiagram(pr, rect, fig, p.ink)
 			})
-		})
-		return
-	}
-
-	hint := figraInlineHint(fig.Meta)
-	frame := ui.ButtonBase().Label("放大 Figra 图表").Style(
-		s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.mediaPaper),
-		s.BorderWidth(1), s.BorderColor(p.rule), s.Padding(10),
-		s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft}),
-		s.Hover(
-			s.BorderColor(p.accent.Alpha(.5)),
-			s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: -2, Color: p.shadow}),
-		),
-		pressPoseAttr(opts.onOpenFigra == nil),
-	).Disabled(opts.onOpenFigra == nil)
-	if opts.onOpenFigra != nil {
-		source := dsl
-		frame.OnClick(func() {
-			opts.onOpenFigra(source)
-		})
-	}
-	frame.Children(func() {
+			return
+		}
+		hint := figraInlineHint(fig.Meta)
 		ui.Column().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 			ui.Box().Style(s.Width(drawW), s.Height(drawH)).Draw(func(pr *ui.Painter, rect ui.Rect) {
 				paintFigraDiagram(pr, rect, fig, p.ink)
@@ -666,79 +651,35 @@ func renderResolvedFigraBlock(p palette, dsl string, fig mathfmt.FigraRender, op
 
 func renderFigraBlock(p palette, dsl string, opts richRenderOpts) {
 	pal := figraPalette(p)
-	if cached, ok := mathfmt.PeekFigraCache(dsl, p.dark, pal); ok {
-		renderResolvedFigraBlock(p, dsl, cached, opts)
-		return
-	}
-	c := ui.Current()
-	resSig := ui.NewSignalFunc(asyncFigraState{}, nil)
-	var canceled atomic.Bool
-	cached, hit, cancelTask := mathfmt.RenderFigraAsync(dsl, p.dark, pal, func(out mathfmt.FigraRender) {
-		if canceled.Load() || c == nil {
-			return
-		}
-		c.Post(func() {
-			if canceled.Load() {
-				return
-			}
-			resSig.Set(asyncFigraState{ready: true, fig: out})
-		})
-	})
-	if hit {
-		renderResolvedFigraBlock(p, dsl, cached, opts)
-		return
-	}
-	ui.OnCleanup(func() {
-		canceled.Store(true)
-		if cancelTask != nil {
-			cancelTask()
-		}
-	})
-	ui.Dynamic(func() {
-		st := resSig.Get()
-		if st.ready {
-			renderResolvedFigraBlock(p, dsl, st.fig, opts)
-			return
-		}
-		estW, estH := mathfmt.EstimateFigraSize(dsl)
-		drawW, drawH := figraInlineDims(estW, estH, opts)
-		if opts.compact {
-			availW := opts.maxWidth
-			if availW <= 0 {
-				availW = 220
-			}
-			ui.Box().Style(
-				s.Width(availW), s.NoShrink(true), s.Padding(5), s.Radius(6),
-				s.Align(s.Center), s.Justify(s.Center),
-				s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(p.rule),
-			).Children(func() {
-				ui.Box().Style(s.Width(drawW), s.Height(drawH), s.Radius(4), s.Background(p.ink.Alpha(.04)))
+	renderAsyncCached(
+		func() (mathfmt.FigraRender, bool) {
+			return mathfmt.PeekFigraCache(dsl, p.dark, pal)
+		},
+		func(onDone func(mathfmt.FigraRender)) (mathfmt.FigraRender, bool, func()) {
+			return mathfmt.RenderFigraAsync(dsl, p.dark, pal, onDone)
+		},
+		func(fig mathfmt.FigraRender) {
+			renderResolvedFigraBlock(p, dsl, fig, opts)
+		},
+		func() {
+			estW, estH := mathfmt.EstimateFigraSize(dsl)
+			drawW, drawH := figraInlineDims(estW, estH, opts)
+			renderFigraCardFrame(p, dsl, opts, false, func() {
+				if opts.compact {
+					ui.Box().Style(s.Width(drawW), s.Height(drawH), s.Radius(4), s.Background(p.ink.Alpha(.04)))
+					return
+				}
+				ui.Row().Style(
+					s.Width(drawW), s.Height(drawH), s.Radius(6), s.Gap(6),
+					s.Align(s.Center), s.Justify(s.Center),
+					s.Background(p.ink.Alpha(.03)),
+				).Children(func() {
+					ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(p.quiet), s.NoShrink(true))
+					ui.Text("图表加载中…").Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true))
+				})
 			})
-			return
-		}
-		frame := ui.ButtonBase().Label("放大 Figra 图表").Style(
-			s.AlignSelf(s.Start), s.NoShrink(true), s.Radius(10), s.Background(p.mediaPaper),
-			s.BorderWidth(1), s.BorderColor(p.rule), s.Padding(10),
-			s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: p.shadowSoft}),
-			pressPoseAttr(opts.onOpenFigra == nil),
-		).Disabled(opts.onOpenFigra == nil)
-		if opts.onOpenFigra != nil {
-			source := dsl
-			frame.OnClick(func() {
-				opts.onOpenFigra(source)
-			})
-		}
-		frame.Children(func() {
-			ui.Row().Style(
-				s.Width(drawW), s.Height(drawH), s.Radius(6), s.Gap(6),
-				s.Align(s.Center), s.Justify(s.Center),
-				s.Background(p.ink.Alpha(.03)),
-			).Children(func() {
-				ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(p.quiet), s.NoShrink(true))
-				ui.Text("图表加载中…").Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true))
-			})
-		})
-	})
+		},
+	)
 }
 
 func figraRenderFromSessionResp(resp mathfmt.SessionResp) mathfmt.FigraRender {
@@ -750,13 +691,6 @@ func figraRenderFromSessionResp(resp mathfmt.SessionResp) mathfmt.FigraRender {
 		RuntimeErr: resp.RuntimeErr,
 		Errors:     resp.Errors,
 	}
-}
-
-func figraStateFromSessionResp(resp mathfmt.SessionResp) mathfmt.SessionState {
-	if resp.State != nil {
-		return *resp.State
-	}
-	return mathfmt.SessionState{}
 }
 
 func formatParamValue(v float64) string {
