@@ -187,6 +187,7 @@ type workspace struct {
 	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
 	writeClipboardFn    func(string)
 	onSearchSubtitle    func(id string)
+	onParentCandidates  func(noteID string)
 	renderPDFFn         func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
 	searchPDFFn         func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
 

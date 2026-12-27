@@ -1179,6 +1179,31 @@ func cloneColorPtr(c *int) *int {
 	return &v
 }
 
+// Descendants returns the set containing rootID and all IDs reachable from
+// rootID via childrenOf using a single iterative DFS pass.
+func Descendants(rootID string, childrenOf func(string) []string) map[string]bool {
+	if rootID == "" {
+		return nil
+	}
+	seen := map[string]bool{rootID: true}
+	if childrenOf == nil {
+		return seen
+	}
+	stack := []string{rootID}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, cid := range childrenOf(cur) {
+			if cid == "" || seen[cid] {
+				continue
+			}
+			seen[cid] = true
+			stack = append(stack, cid)
+		}
+	}
+	return seen
+}
+
 // IsDescendant reports whether candidateID is rootID or reachable from rootID
 // via childrenOf using iterative DFS.
 func IsDescendant(rootID, candidateID string, childrenOf func(string) []string) bool {
