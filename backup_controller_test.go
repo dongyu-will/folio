@@ -11,6 +11,7 @@ import (
 
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 func newBackupTestWorkspace(t *testing.T, dir string) (*workspace, func(label string)) {
@@ -115,7 +116,7 @@ func TestExportBackupRetriesFailedInkWriteBeforeArchiving(t *testing.T) {
 	app.drawingWrites.enqueue(app.store, drawingSave{bookID: bookID, after: wantDrawing}, func(error) {})
 	app.drawingWrites.wait()
 
-	// Unblock drawings directory before exportBackup so flushPendingWrites can retry and persist it.
+	// Unblock drawings directory before exportBackup so flushBackgroundWrites can retry and persist it.
 	if err := os.Remove(drawingsDir); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +167,7 @@ func TestExportBackupAbortsOnPersistentInkFlushFailure(t *testing.T) {
 	lib, bookID, _ := seedStoreWithBook(t, app.store, "手写失败")
 	app.setLibrary(lib, bookID)
 
-	// Keep drawings path blocked so flushPendingWrites fails on retry.
+	// Keep drawings path blocked so flushBackgroundWrites fails on retry.
 	drawingsDir := filepath.Join(dir, "drawings")
 	if err := os.WriteFile(drawingsDir, []byte("blocked"), 0600); err != nil {
 		t.Fatal(err)
@@ -187,7 +188,7 @@ func TestExportBackupAbortsOnPersistentInkFlushFailure(t *testing.T) {
 	drainUntilIdle("exportBackup with persistent ink failure")
 
 	if saveCalled {
-		t.Fatal("expected exportBackup to abort before SaveCopy when flushPendingWrites fails")
+		t.Fatal("expected exportBackup to abort before SaveCopy when flushBackgroundWrites fails")
 	}
 	if !app.messageError || app.message == "" {
 		t.Fatalf("expected error message displayed to user, got err=%v msg=%q", app.messageError, app.message)
@@ -257,6 +258,195 @@ func TestExportBackupFlushesDebouncedPDFPageSave(t *testing.T) {
 	}
 	if got := restoredLib.Books[0].Documents[0].LastPage; got != targetPage {
 		t.Fatalf("restored LastPage = %d, want %d", got, targetPage)
+	}
+}
+
+func TestExportBackupFlushesUIOnMainThreadAndBackgroundWithoutNotify(t *testing.T) {
+	dir := t.TempDir()
+	app, drainUntilIdle := newBackupTestWorkspace(t, dir)
+	app.rev = ui.NewSignal(uint64(0))
+	lib, bookID, docID := seedStoreWithBook(t, app.store, "主线程刷盘验证")
+	app.setLibrary(lib, bookID)
+
+	// 1. Stage a pending split-ratio save (UI-side settings write + notify).
+	const wantSplitRatio float32 = 0.62
+	app.splitSaveMu.Lock()
+	app.pendingSplitSave.valid = true
+	app.pendingSplitSave.vertical = false
+	app.pendingSplitSave.ratio = wantSplitRatio
+	app.splitSaveMu.Unlock()
+
+	// 2. Stage a debounced PDF page save with a long timer.
+	const wantPage = 7
+	app.pdfPageSaveMu.Lock()
+	app.pendingPDFSave.bookID = bookID
+	app.pendingPDFSave.docID = docID
+	app.pendingPDFSave.page = wantPage
+	app.pdfPageSaveTimer = time.AfterFunc(time.Hour, app.flushPendingPDFPageSave)
+	app.pdfPageSaveMu.Unlock()
+	t.Cleanup(func() {
+		app.pdfPageSaveMu.Lock()
+		if app.pdfPageSaveTimer != nil {
+			app.pdfPageSaveTimer.Stop()
+		}
+		app.pdfPageSaveMu.Unlock()
+	})
+
+	// 3. Stage a failed ink write so flushBackgroundWrites must retry it in the background goroutine.
+	drawingsDir := filepath.Join(dir, "drawings")
+	if err := os.WriteFile(drawingsDir, []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wantDrawing := notebook.Drawing{
+		Ink: []inkStroke{{Points: []inkPoint{{X: 21, Y: 43}, {X: 65, Y: 87}}}},
+	}
+	app.drawingWrites.enqueue(app.store, drawingSave{bookID: bookID, after: wantDrawing}, func(error) {})
+	app.drawingWrites.wait()
+	if err := os.Remove(drawingsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	reachedSave := make(chan struct{})
+	allowSave := make(chan struct{})
+	exportedZip := filepath.Join(t.TempDir(), "all-flushed-backup.zip")
+	app.saveBackupDialogFn = func(srcPath, suggestedName string) (string, error) {
+		close(reachedSave)
+		<-allowSave
+		copyFileTo(t, srcPath, exportedZip)
+		return exportedZip, nil
+	}
+
+	app.exportBackup()
+
+	// UI-side flushes must have completed synchronously on the main thread before draining uiQueue.
+	app.splitSaveMu.Lock()
+	splitStillPending := app.pendingSplitSave.valid
+	app.splitSaveMu.Unlock()
+	if splitStillPending {
+		t.Fatal("expected pendingSplitSave to be flushed on the UI thread before background work")
+	}
+	if app.settings.SplitRatioH != wantSplitRatio {
+		t.Fatalf("settings.SplitRatioH = %v, want %v", app.settings.SplitRatioH, wantSplitRatio)
+	}
+	app.pdfPageSaveMu.Lock()
+	pdfStillPending := app.pendingPDFSave.bookID != ""
+	app.pdfPageSaveMu.Unlock()
+	if pdfStillPending {
+		t.Fatal("expected pendingPDFSave to be flushed on the UI thread before background work")
+	}
+	revAfterStart := app.rev.Peek()
+
+	// Wait until background flushBackgroundWrites + ExportBackupZIP have finished.
+	select {
+	case <-reachedSave:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for exportBackup background phase to reach SaveCopy")
+	}
+
+	// Background goroutine must not have called notify() or mutated UI state off-thread.
+	if gotRev := app.rev.Peek(); gotRev != revAfterStart {
+		t.Fatalf("rev changed off main thread during exportBackup background phase: got %d, want %d", gotRev, revAfterStart)
+	}
+	if app.settings.SplitRatioH != wantSplitRatio {
+		t.Fatalf("unexpected settings mutation during background phase: got %v, want %v", app.settings.SplitRatioH, wantSplitRatio)
+	}
+
+	close(allowSave)
+	drainUntilIdle("exportBackup all pending writes flushed")
+
+	if app.messageError {
+		t.Fatalf("expected successful export, got error: %q", app.message)
+	}
+
+	verifyStore := notebook.NewStore(t.TempDir())
+	restoredLib, restoredSettings, err := verifyStore.RestoreBackupZIP(exportedZip)
+	if err != nil {
+		t.Fatalf("RestoreBackupZIP failed: %v", err)
+	}
+	if restoredSettings.SplitRatioH != wantSplitRatio {
+		t.Fatalf("restored SplitRatioH = %v, want %v", restoredSettings.SplitRatioH, wantSplitRatio)
+	}
+	if len(restoredLib.Books) != 1 || len(restoredLib.Books[0].Documents) != 1 {
+		t.Fatalf("unexpected restored books: %+v", restoredLib.Books)
+	}
+	if got := restoredLib.Books[0].Documents[0].LastPage; got != wantPage {
+		t.Fatalf("restored LastPage = %d, want %d", got, wantPage)
+	}
+	gotDrawing, err := verifyStore.ReadDrawing(bookID)
+	if err != nil {
+		t.Fatalf("ReadDrawing failed: %v", err)
+	}
+	if len(gotDrawing.Ink) != 1 || len(gotDrawing.Ink[0].Points) != 2 || gotDrawing.Ink[0].Points[0].X != 21 {
+		t.Fatalf("expected exported backup to contain retried ink stroke, got %+v", gotDrawing)
+	}
+}
+
+func TestFlushBackgroundWritesDoesNotTouchUIOrNotify(t *testing.T) {
+	dir := t.TempDir()
+	app, _ := newBackupTestWorkspace(t, dir)
+	app.rev = ui.NewSignal(uint64(0))
+	lib, bookID, docID := seedStoreWithBook(t, app.store, "后台刷盘隔离")
+	app.setLibrary(lib, bookID)
+	revBefore := app.rev.Peek()
+
+	// Stage pending UI writes and verify flushBackgroundWrites does not touch them or notify().
+	app.splitSaveMu.Lock()
+	app.pendingSplitSave.valid = true
+	app.pendingSplitSave.vertical = false
+	app.pendingSplitSave.ratio = 0.71
+	app.splitSaveMu.Unlock()
+
+	app.pdfPageSaveMu.Lock()
+	app.pendingPDFSave.bookID = bookID
+	app.pendingPDFSave.docID = docID
+	app.pendingPDFSave.page = 9
+	app.pdfPageSaveMu.Unlock()
+
+	drawingsDir := filepath.Join(dir, "drawings")
+	if err := os.WriteFile(drawingsDir, []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wantDrawing := notebook.Drawing{
+		Ink: []inkStroke{{Points: []inkPoint{{X: 3, Y: 4}, {X: 5, Y: 6}}}},
+	}
+	app.drawingWrites.enqueue(app.store, drawingSave{bookID: bookID, after: wantDrawing}, func(error) {})
+	app.drawingWrites.wait()
+	if err := os.Remove(drawingsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- app.flushBackgroundWrites()
+	}()
+	// Concurrently read UI-owned fields on the main goroutine so -race catches any off-thread UI access.
+	_ = app.settings.SplitRatioH
+	_ = app.rev.Peek()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("flushBackgroundWrites failed: %v", err)
+	}
+	if gotRev := app.rev.Peek(); gotRev != revBefore {
+		t.Fatalf("flushBackgroundWrites must not call notify(): rev=%d want %d", gotRev, revBefore)
+	}
+	app.splitSaveMu.Lock()
+	splitStillPending := app.pendingSplitSave.valid
+	app.splitSaveMu.Unlock()
+	if !splitStillPending || app.settings.SplitRatioH == 0.71 {
+		t.Fatalf("flushBackgroundWrites must not flush pendingSplitSave or mutate settings (pending=%v ratio=%v)", splitStillPending, app.settings.SplitRatioH)
+	}
+	app.pdfPageSaveMu.Lock()
+	pdfPage := app.pendingPDFSave.page
+	app.pdfPageSaveMu.Unlock()
+	if pdfPage != 9 {
+		t.Fatalf("flushBackgroundWrites must not flush pendingPDFSave (page=%d)", pdfPage)
+	}
+	gotDrawing, err := app.store.ReadDrawing(bookID)
+	if err != nil {
+		t.Fatalf("ReadDrawing failed: %v", err)
+	}
+	if len(gotDrawing.Ink) != 1 || len(gotDrawing.Ink[0].Points) != 2 || gotDrawing.Ink[0].Points[0].X != 3 {
+		t.Fatalf("expected flushBackgroundWrites to persist ink stroke, got %+v", gotDrawing)
 	}
 }
 

@@ -18,6 +18,7 @@ func (a *workspace) exportBackup() {
 		return
 	}
 	a.flushPendingSplitSave()
+	a.flushPendingPDFPageSave()
 	fileName := "folio-backup-" + time.Now().Format("20060102-1504") + ".zip"
 	saveCopyFn := a.saveBackupDialogFn
 	if saveCopyFn == nil {
@@ -26,7 +27,7 @@ func (a *workspace) exportBackup() {
 	a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.showProgress("正在打包整库备份…")
 	a.work(func() func() {
-		if err := a.flushPendingWrites(); err != nil {
+		if err := a.flushBackgroundWrites(); err != nil {
 			return func() { a.showError(err) }
 		}
 		if err := notebook.CheckAvailableSpace(os.TempDir(), a.store.StorageBytes()); err != nil {

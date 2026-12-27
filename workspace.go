@@ -1678,7 +1678,8 @@ func (a *workspace) clearPendingSaves() {
 	a.splitSaveMu.Unlock()
 }
 
-func (a *workspace) flushPendingWrites() error {
+// flushBackgroundWrites flushes background-safe pending writes without touching UI state or MyGo signals.
+func (a *workspace) flushBackgroundWrites() error {
 	if a.restoreInFlight.Load() {
 		return nil
 	}
@@ -1686,8 +1687,6 @@ func (a *workspace) flushPendingWrites() error {
 		release := mygo.Power.KeepRunning("正在保存手写与阅读进度")
 		defer release()
 	}
-	a.flushPendingPDFPageSave()
-	a.flushPendingSplitSave()
 	if a.store == nil {
 		return nil
 	}
@@ -1696,6 +1695,15 @@ func (a *workspace) flushPendingWrites() error {
 		return err
 	}
 	return nil
+}
+
+func (a *workspace) flushPendingWrites() error {
+	if a.restoreInFlight.Load() {
+		return nil
+	}
+	a.flushPendingPDFPageSave()
+	a.flushPendingSplitSave()
+	return a.flushBackgroundWrites()
 }
 
 func (a *workspace) handleExit(force bool, intent exitIntent) bool {
