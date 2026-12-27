@@ -400,7 +400,7 @@ func TestDrawingWriterForgetDuringActiveFlush(t *testing.T) {
 		t.Fatal("expected forgotten waiting book absent from latest()")
 	}
 
-	// Simulate confirmDeleteBook on the active book: forget() + wait() before DeleteBook().
+	// Forgetting the active book and waiting before DeleteBook().
 	writer.forget(activeBookID)
 	waitDone := make(chan struct{})
 	go func() {
@@ -606,4 +606,120 @@ func TestDrawingWriterConcurrentRaceStress(t *testing.T) {
 			t.Fatalf("stroke %d out of order: got X=%v", i, stroke.Points[0].X)
 		}
 	}
+}
+
+func TestWorkspaceDeleteBookDrawingRetentionAndForget(t *testing.T) {
+	seedBooks := func(t *testing.T, dir string) *notebook.Store {
+		t.Helper()
+		if err := os.WriteFile(
+			filepath.Join(dir, "library.json"),
+			[]byte(`{"books":[{"id":"book-a","title":"Book A"},{"id":"book-b","title":"Book B"}]}`),
+			0600,
+		); err != nil {
+			t.Fatal(err)
+		}
+		store := notebook.NewStore(dir)
+		if _, err := store.Read(); err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+
+	t.Run("DeleteBook error preserves failed drawing for subsequent flush", func(t *testing.T) {
+		dir := t.TempDir()
+		store := seedBooks(t, dir)
+		const bookA = "book-a"
+		app := &workspace{store: store}
+
+		// Block drawings directory so the stroke fails into drawingWriter.failed.
+		drawingsDir := filepath.Join(dir, "drawings")
+		if err := os.WriteFile(drawingsDir, []byte("blocked"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		strokeA := notebook.Drawing{Ink: []inkStroke{{Points: []inkPoint{{X: 11}}}}}
+		app.drawingWrites.enqueue(store, drawingSave{bookID: bookA, after: strokeA}, func(error) {})
+		app.drawingWrites.wait()
+		if latest, ok := app.drawingWrites.latest(bookA); !ok || len(latest.Ink) != 1 {
+			t.Fatalf("expected failed stroke visible before DeleteBook, got ok=%v len=%d", ok, len(latest.Ink))
+		}
+
+		// Corrupt index.json so store.DeleteBook fails closed with an error.
+		indexPath := filepath.Join(dir, "index.json")
+		origIndex, err := os.ReadFile(indexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(indexPath, []byte("{corrupt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := app.deleteBook(bookA); err == nil {
+			t.Fatal("expected deleteBook to fail when index.json is corrupt")
+		}
+
+		// Unsaved/failed stroke must NOT be forgotten on DeleteBook failure.
+		if latest, ok := app.drawingWrites.latest(bookA); !ok || len(latest.Ink) != 1 || latest.Ink[0].Points[0].X != 11 {
+			t.Fatalf("expected failed stroke preserved after DeleteBook error, got ok=%v drawing=%+v", ok, latest)
+		}
+
+		// Restore index.json and unblock drawings dir; subsequent flush must persist the stroke.
+		if err := os.WriteFile(indexPath, origIndex, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(drawingsDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.drawingWrites.flush(store); err != nil {
+			t.Fatalf("subsequent flush after failed DeleteBook returned error: %v", err)
+		}
+		got, err := notebook.NewStore(dir).ReadDrawing(bookA)
+		if err != nil || len(got.Ink) != 1 || got.Ink[0].Points[0].X != 11 {
+			t.Fatalf("expected stroke persisted on disk after flush, got=%+v err=%v", got, err)
+		}
+	})
+
+	t.Run("DeleteBook success forgets deleted book drawing and prevents ghost file", func(t *testing.T) {
+		dir := t.TempDir()
+		store := seedBooks(t, dir)
+		const bookA = "book-a"
+		const bookB = "book-b"
+		app := &workspace{store: store}
+
+		// Block drawings directory so both books have pending failed strokes.
+		drawingsDir := filepath.Join(dir, "drawings")
+		if err := os.WriteFile(drawingsDir, []byte("blocked"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		strokeA := notebook.Drawing{Ink: []inkStroke{{Points: []inkPoint{{X: 21}}}}}
+		strokeB := notebook.Drawing{Ink: []inkStroke{{Points: []inkPoint{{X: 22}}}}}
+		app.drawingWrites.enqueue(store, drawingSave{bookID: bookA, after: strokeA}, func(error) {})
+		app.drawingWrites.enqueue(store, drawingSave{bookID: bookB, after: strokeB}, func(error) {})
+		app.drawingWrites.wait()
+
+		if _, err := app.deleteBook(bookA); err != nil {
+			t.Fatalf("expected deleteBook(%s) to succeed, got %v", bookA, err)
+		}
+		if _, ok := app.drawingWrites.latest(bookA); ok {
+			t.Fatal("expected deleted book drawing forgotten after successful DeleteBook")
+		}
+		if latestB, ok := app.drawingWrites.latest(bookB); !ok || len(latestB.Ink) != 1 || latestB.Ink[0].Points[0].X != 22 {
+			t.Fatalf("expected sibling book failed drawing preserved, got ok=%v drawing=%+v", ok, latestB)
+		}
+
+		// Unblock drawings dir and flush: bookA must not write a ghost file, while bookB persists.
+		if err := os.Remove(drawingsDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.drawingWrites.flush(store); err != nil {
+			t.Fatalf("flush after DeleteBook failed: %v", err)
+		}
+		gotA, err := notebook.NewStore(dir).ReadDrawing(bookA)
+		if err != nil || len(gotA.Ink) != 0 {
+			t.Fatalf("expected no ghost drawing for deleted book, got=%+v err=%v", gotA, err)
+		}
+		gotB, err := notebook.NewStore(dir).ReadDrawing(bookB)
+		if err != nil || len(gotB.Ink) != 1 || gotB.Ink[0].Points[0].X != 22 {
+			t.Fatalf("expected sibling book drawing persisted on disk, got=%+v err=%v", gotB, err)
+		}
+	})
 }

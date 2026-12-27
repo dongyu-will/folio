@@ -461,10 +461,7 @@ func (a *workspace) confirmDeleteBook() {
 		if res.Button != 1 {
 			return func() {}
 		}
-		a.drawingWrites.forget(bookID)
-		a.drawingWrites.wait()
-		closePDFRendererCache()
-		library, err := a.store.DeleteBook(bookID)
+		library, err := a.deleteBook(bookID)
 		return func() {
 			if err != nil {
 				a.showError(err)
@@ -475,4 +472,21 @@ func (a *workspace) confirmDeleteBook() {
 			a.showMessage("已删除笔记本「"+title+"」", false)
 		}
 	})
+}
+
+func (a *workspace) deleteBook(bookID string) (notebook.Library, error) {
+	a.drawingWrites.suspendFlush()
+	deletedOK := false
+	defer func() {
+		if deletedOK {
+			a.drawingWrites.forget(bookID)
+		}
+		a.drawingWrites.resumeFlush(false)
+	}()
+	closePDFRendererCache()
+	library, err := a.store.DeleteBook(bookID)
+	if err == nil {
+		deletedOK = true
+	}
+	return library, err
 }
