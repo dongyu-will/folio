@@ -316,22 +316,6 @@ func (a *workspace) hasAsyncMediaUI() bool {
 	return ok
 }
 
-func (a *workspace) postMediaUI(fn func()) bool {
-	a.importMu.Lock()
-	win := a.win
-	post := a.postUI
-	a.importMu.Unlock()
-	if win != nil {
-		win.Update(fn)
-		return true
-	}
-	if post != nil {
-		post(fn)
-		return true
-	}
-	return false
-}
-
 func (a *workspace) setMediaFail(ref string, fail mediaFailKind) {
 	m := &a.media
 	if fail == mediaFailNone {
@@ -452,7 +436,7 @@ func (a *workspace) runMediaDimsWorker() {
 		p.mu.Unlock()
 
 		if flushPending {
-			if !a.postMediaUI(a.flushMediaDimsBatch) {
+			if !a.postUIUpdate(a.flushMediaDimsBatch) {
 				p.mu.Lock()
 				p.flushScheduled = false
 				p.results = nil
@@ -483,7 +467,7 @@ func (a *workspace) runMediaDimsWorker() {
 		p.mu.Unlock()
 
 		if shouldFlush {
-			if !a.postMediaUI(a.flushMediaDimsBatch) {
+			if !a.postUIUpdate(a.flushMediaDimsBatch) {
 				p.mu.Lock()
 				p.flushScheduled = false
 				p.results = nil
@@ -626,7 +610,7 @@ func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string,
 			bmp, pth := bitmap, entry.path
 			a.uiCtx.Post(func() { releaseMediaThumbnailPixels(bmp, pth) })
 		}
-		if !decodedAt.IsZero() {
+		if !decodedAt.IsZero() && !p.Preferences().ReduceMotion {
 			fadeDur := animFade.Duration
 			elapsed := p.Now().Sub(decodedAt)
 			if elapsed >= 0 && elapsed < fadeDur {
@@ -706,7 +690,7 @@ func (a *workspace) mediaThumbnailEntryState(ref string, tier int) (mediaThumbna
 		generation := m.generation
 		go func() {
 			bitmap, fail, canRelease := decodeMediaBitmapMeta(path, key.side)
-			a.postMediaUI(func() {
+			a.postUIUpdate(func() {
 				m.decoding--
 				if m.generation == generation {
 					delete(m.pending, key)
@@ -769,7 +753,7 @@ func (a *workspace) originalMedia(ref string) (*ui.Bitmap, bool) {
 	generation := m.generation
 	go func() {
 		bitmap, fail := decodeMediaBitmapWithKind(path, 0)
-		a.postMediaUI(func() {
+		a.postUIUpdate(func() {
 			m.readingOriginal = false
 			if m.generation != generation {
 				return
@@ -838,9 +822,4 @@ func decodeMediaBitmapMeta(path string, maxSide int) (*ui.Bitmap, mediaFailKind,
 func decodeMediaBitmapWithKind(path string, maxSide int) (*ui.Bitmap, mediaFailKind) {
 	bitmap, fail, _ := decodeMediaBitmapMeta(path, maxSide)
 	return bitmap, fail
-}
-
-func decodeMediaBitmap(path string, maxSide int) *ui.Bitmap {
-	bitmap, _ := decodeMediaBitmapWithKind(path, maxSide)
-	return bitmap
 }

@@ -395,7 +395,7 @@ func (f *fadeTracker) start(key string, now time.Time) {
 	f.starts[key] = now
 }
 
-func (f *fadeTracker) progress(key string, now time.Time, dur time.Duration) (float32, bool) {
+func (f *fadeTracker) progress(key string, now time.Time, dur time.Duration, reduceMotion bool) (float32, bool) {
 	if len(f.starts) == 0 {
 		return 1, false
 	}
@@ -403,7 +403,7 @@ func (f *fadeTracker) progress(key string, now time.Time, dur time.Duration) (fl
 	if !ok {
 		return 1, false
 	}
-	if dur <= 0 {
+	if reduceMotion || dur <= 0 {
 		delete(f.starts, key)
 		return 1, false
 	}

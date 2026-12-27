@@ -1469,6 +1469,58 @@ func TestSpatialIndexParityAndWideItems(t *testing.T) {
 	}
 }
 
+func TestSpatialIndexEdgeCases(t *testing.T) {
+	nodes := []mapNode{
+		{id: "a", x: 0, y: 0, w: 100, h: 60, parent: -1},
+		{id: "b", x: 4000, y: 4000, w: 100, h: 60, parent: 0},
+	}
+	sections := []boardSection{
+		{id: "s0", x: -50, y: -50, w: 200, h: 200},
+	}
+	q := ui.Rect{X: -10, Y: -40, W: 150, H: 100}
+
+	// Unbuilt/invalid spatial index falls back to linear scan.
+	var unbuilt mindmapSpatialIndex
+	if got := unbuilt.queryNodes(q, nodes); !slices.Equal(got, []int{0}) {
+		t.Fatalf("unbuilt queryNodes mismatch: got=%v want=[0]", got)
+	}
+	if got := unbuilt.querySections(q, sections); !slices.Equal(got, []int{0}) {
+		t.Fatalf("unbuilt querySections mismatch: got=%v want=[0]", got)
+	}
+	if got := unbuilt.queryNodes(q, nil); len(got) != 0 {
+		t.Fatalf("empty queryNodes mismatch: got=%v want=[]", got)
+	}
+	if got := unbuilt.queryEdges(q); len(got) != 0 {
+		t.Fatalf("empty queryEdges mismatch: got=%v want=[]", got)
+	}
+
+	// Built index with stale stamp length falls back to linear scan.
+	var sp mindmapSpatialIndex
+	sp.build(nodes[:1], sections)
+	if got := sp.queryNodes(ui.Rect{X: -10, Y: -40, W: 5000, H: 5000}, nodes); !slices.Equal(got, []int{0, 1}) {
+		t.Fatalf("stale-length queryNodes mismatch: got=%v want=[0 1]", got)
+	}
+
+	// Generation wraparound resets stamps cleanly without dropping results.
+	sp.build(nodes, sections)
+	sp.nodeGrid.gen = ^uint32(0)
+	if got := sp.queryNodes(q, nodes); !slices.Equal(got, []int{0}) {
+		t.Fatalf("wraparound queryNodes mismatch: got=%v want=[0]", got)
+	}
+	if sp.nodeGrid.gen != 1 {
+		t.Fatalf("expected gen=1 after wraparound, got %d", sp.nodeGrid.gen)
+	}
+
+	// Rebuild reuses maps/slices cleanly and clears prior items.
+	sp.build(nil, nil)
+	if got := sp.queryNodes(q, nil); len(got) != 0 {
+		t.Fatalf("rebuilt empty queryNodes mismatch: got=%v want=[]", got)
+	}
+	if got := sp.queryEdges(q); len(got) != 0 {
+		t.Fatalf("rebuilt empty queryEdges mismatch: got=%v want=[]", got)
+	}
+}
+
 func TestPickedTargetsSelectedBoxParity(t *testing.T) {
 	// 1. Cards mode with shared-DAG node on two trails.
 	dagBook := notebook.Book{

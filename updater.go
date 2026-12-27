@@ -43,7 +43,7 @@ var folioFallbackVersion = func() string {
 			return v
 		}
 	}
-	return "0.6.0"
+	return "0.5.1"
 }()
 
 const (
@@ -1143,6 +1143,13 @@ func installAndroidAPK(
 		if !isValidSHA256Hex(expectedSHA256) {
 			return updateInstallResult{}, errors.New("无效的 SHA-256 校验值")
 		}
+		if clearPendingAndroidUpdateDir(cacheDir) {
+			refreshedInfo, refreshErr := getCacheInfo(ctx)
+			if refreshErr != nil {
+				return updateInstallResult{}, refreshErr
+			}
+			cacheInfo.UsableSpace = refreshedInfo.UsableSpace
+		}
 		if err := checkUpdateStorageSpace(cacheInfo.UsableSpace, info.APKSize); err != nil {
 			return updateInstallResult{}, err
 		}
@@ -1265,12 +1272,15 @@ func resolveAPKWithinDir(dir, candidate string) (string, bool) {
 	return filepath.Join(dir, rel), true
 }
 
-func clearPendingAndroidUpdateDir(cacheDir string) {
+func clearPendingAndroidUpdateDir(cacheDir string) bool {
 	if strings.TrimSpace(cacheDir) == "" {
-		return
+		return false
 	}
-	_ = os.Remove(filepath.Join(cacheDir, pendingAndroidUpdateFile))
-	cleanOldUpdateFiles(cacheDir, "")
+	removed := os.Remove(filepath.Join(cacheDir, pendingAndroidUpdateFile)) == nil
+	if cleanOldUpdateFiles(cacheDir, "") {
+		removed = true
+	}
+	return removed
 }
 
 // checkPendingAndroidUpdate checks whether an already-downloaded Android update
@@ -1532,11 +1542,12 @@ func sanitizeAPKFilename(name string) string {
 	return cleaned
 }
 
-func cleanOldUpdateFiles(dir, keepName string) {
+func cleanOldUpdateFiles(dir, keepName string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return false
 	}
+	removed := false
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -1549,9 +1560,12 @@ func cleanOldUpdateFiles(dir, keepName string) {
 		if strings.HasSuffix(lower, ".apk") ||
 			(strings.HasPrefix(name, ".folio-update-") && strings.HasSuffix(name, ".tmp")) ||
 			(strings.HasPrefix(name, ".pending-") && strings.HasSuffix(name, ".tmp")) {
-			_ = os.Remove(filepath.Join(dir, name))
+			if os.Remove(filepath.Join(dir, name)) == nil {
+				removed = true
+			}
 		}
 	}
+	return removed
 }
 
 func verifyFileSHA256(filePath, expectedHex string) (int64, error) {
