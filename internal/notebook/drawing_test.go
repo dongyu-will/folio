@@ -237,4 +237,76 @@ func TestReadDrawingAutoSalvageAndQuarantine(t *testing.T) {
 			t.Fatal("expected OS I/O error to propagate instead of being quarantined")
 		}
 	})
+
+	t.Run("legacy-recovered-checkpoint-compatibility", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(dir)
+		const id = "legacy-recovered-book"
+		path := store.canvasPath(id)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		want := Drawing{Ink: []Stroke{stroke(4)}}
+		legacyJSON, err := json.Marshal(struct {
+			Drawing
+			Sequence  uint64 `json:"journalSequence,omitempty"`
+			Recovered bool   `json:"recovered,omitempty"`
+		}{
+			Drawing:   want,
+			Sequence:  3,
+			Recovered: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, legacyJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		got, rec, err := store.ReadDrawingWithRecovery(id)
+		if err != nil {
+			t.Fatalf("ReadDrawingWithRecovery failed on legacy checkpoint: %v", err)
+		}
+		if rec != (DrawingRecovery{}) {
+			t.Fatalf("expected zero recovery on valid legacy checkpoint, got %+v", rec)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("legacy checkpoint drawing mismatch: got=%+v want=%+v", got, want)
+		}
+
+		// Trigger a quarantine rewrite and verify the new checkpoint omits "recovered".
+		jDir := journalDir(path)
+		if err := os.MkdirAll(jDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(jDir, "00000000000000000004.json"), []byte("{corrupt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got2, rec2, err := NewStore(dir).ReadDrawingWithRecovery(id)
+		if err != nil || !rec2.Recovered || rec2.DroppedCount != 1 || !reflect.DeepEqual(got2, want) {
+			t.Fatalf("quarantine recovery failed: got=%+v rec=%+v err=%v", got2, rec2, err)
+		}
+		assertNoRecoveredKey := func(t *testing.T, label string) {
+			t.Helper()
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]any
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatalf("%s: unmarshal checkpoint: %v", label, err)
+			}
+			if _, exists := fields["recovered"]; exists {
+				t.Fatalf("%s: unexpected \"recovered\" key in checkpoint JSON: %s", label, string(raw))
+			}
+		}
+		assertNoRecoveredKey(t, "after quarantine rewrite")
+
+		// Also verify SaveDrawing omits "recovered".
+		updated := Drawing{Ink: []Stroke{stroke(4), stroke(5)}}
+		if err := store.SaveDrawing(id, updated); err != nil {
+			t.Fatalf("SaveDrawing failed: %v", err)
+		}
+		assertNoRecoveredKey(t, "after SaveDrawing")
+	})
 }

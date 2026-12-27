@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"image"
+	"image/color"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -829,4 +831,323 @@ func TestBatch4ClipNoFlashAndFigraNarrowToolbar(t *testing.T) {
 			t.Fatalf("expected narrow Figra toolbar button %q within 400px: ok=%v rect=%+v", label, ok, r)
 		}
 	}
+}
+
+func TestFigraStageHintTouchAndDesktop(t *testing.T) {
+	cases := []struct {
+		name  string
+		state mathfmt.SessionState
+		touch bool
+		want  string
+	}{
+		{"2d desktop", mathfmt.SessionState{}, false, "拖拽平移 · 滚轮缩放"},
+		{"2d touch", mathfmt.SessionState{}, true, "拖拽平移 · 双指缩放"},
+		{"points desktop", mathfmt.SessionState{HasInteractivePoints: true}, false, "拖拽点或画布 · 滚轮缩放"},
+		{"points touch", mathfmt.SessionState{HasInteractivePoints: true}, true, "拖拽点或画布 · 双指缩放"},
+		{"3d desktop", mathfmt.SessionState{Has3D: true}, false, "拖拽旋转 · 滚轮缩放"},
+		{"3d touch", mathfmt.SessionState{Has3D: true}, true, "拖拽旋转 · 双指缩放"},
+	}
+	for _, tc := range cases {
+		if got := figraStageHint(tc.state, tc.touch); got != tc.want {
+			t.Errorf("%s: figraStageHint() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestFigraToolbarResponsiveSingleCloseAndTouchHint(t *testing.T) {
+	const dsl = "size 540 360\nrange x -4..4 y -4..4\naxes grid=true\nf(x) = x^2\npoint P = (1, 1), interactive"
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "figra-responsive-book",
+		Title: "响应式测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "图", Body: "```figra\n" + dsl + "\n```"}},
+	}
+
+	app := &workspace{store: store, forceTouchUI: true}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+	app.openFigraPreview(dsl)
+
+	// Narrow breakpoint (<700px): 650px should use compact icon controls and hide inline hint.
+	tester := ui.NewTester(app.view, 650, 760)
+	defer tester.Close()
+	tester.Frame()
+	waitTester(t, tester, "narrow 650px Figra controls ready", func() bool {
+		return accessEnabled(tester, "放大图表")
+	})
+
+	if _, ok := tester.AccessNamed("返回"); ok {
+		t.Fatalf("expected duplicate 返回 close button removed from Figra toolbar")
+	}
+	if tester.HasText("拖拽点或画布 · 双指缩放") || tester.HasText("拖拽点或画布 · 滚轮缩放") {
+		t.Fatalf("expected inline hint hidden at 650px (<700px); texts=%v", tester.Texts())
+	}
+	narrowReset, ok := tester.Find("重置视角")
+	if !ok || narrowReset.W > 42 {
+		t.Fatalf("expected 重置视角 rendered as compact icon button at 650px: ok=%v rect=%+v", ok, narrowReset)
+	}
+	for _, label := range []string{"缩小图表", "放大图表", "重置视角", "关闭图表预览"} {
+		r, ok := tester.Find(label)
+		if !ok || r.X < 0 || r.X+r.W > 651 {
+			t.Fatalf("expected %q visible inside 650px toolbar: ok=%v rect=%+v", label, ok, r)
+		}
+	}
+
+	// Resize to wide (>=700px): inline touch hint and pill text appear, still single close button.
+	tester.Resize(900, 760)
+	tester.Frame()
+	if _, ok := tester.AccessNamed("返回"); ok {
+		t.Fatalf("expected no duplicate 返回 close button at wide width")
+	}
+	if !tester.HasText("拖拽点或画布 · 双指缩放") {
+		t.Fatalf("expected touch hint copy (双指缩放) at 900px with touchUI; texts=%v", tester.Texts())
+	}
+	wideReset, ok := tester.Find("重置视角")
+	if !ok || wideReset.W <= narrowReset.W+20 {
+		t.Fatalf("expected 重置视角 pill button wider than narrow icon button: narrow=%+v wide=%+v", narrowReset, wideReset)
+	}
+
+	assertReactiveClean(t, tester)
+}
+
+func TestFigraPinchZoomAndInvalidScaleGuard(t *testing.T) {
+	const dsl = "size 560 360\nrange x -4..4 y -3..3\naxes grid=true\nf(x) = x^2"
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "pinch-figra-book",
+		Title: "双指缩放测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "缩放", Body: "```figra\n" + dsl + "\n```"}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+	app.openFigraPreview(dsl)
+
+	tester := ui.NewTester(app.view, 1000, 720)
+	defer tester.Close()
+	tester.Frame()
+	waitTester(t, tester, "Figra session ready for pinch", func() bool {
+		return accessEnabled(tester, "放大图表") && accessDisabled(tester, "重置视角")
+	})
+
+	center := ui.Point{X: 500, Y: 380}
+	// Non-positive pinch scales must be ignored.
+	tester.Pinch(center, 0)
+	tester.Pinch(center, -1.2)
+	tester.Frame()
+	if !accessDisabled(tester, "重置视角") {
+		t.Fatalf("expected non-positive pinch scale to be ignored")
+	}
+
+	// Positive pinch scale zooms canvas and enables reset.
+	tester.Pinch(center, 1.5)
+	waitTester(t, tester, "reset enabled after pinch zoom", func() bool {
+		return accessEnabled(tester, "重置视角")
+	})
+
+	if err := tester.Click("重置视角"); err != nil {
+		t.Fatalf("click 重置视角: %v", err)
+	}
+	waitTester(t, tester, "reset disabled after reset", func() bool {
+		return accessDisabled(tester, "重置视角")
+	})
+
+	assertReactiveClean(t, tester)
+}
+
+func TestFigraRuntimeErrorRetryAndSyntaxErrorNoRetry(t *testing.T) {
+	const validDSL = "size 540 360\nrange x -4..4 y -3..3\naxes grid=true\nf(x) = x^2"
+	origFactory := newFigraSessionWorker
+	defer func() { newFigraSessionWorker = origFactory }()
+
+	attempts := 0
+	newFigraSessionWorker = func(dsl string, dark bool, pal map[string]string, onResult func(mathfmt.SessionResp, bool)) *mathfmt.SessionWorker {
+		attempts++
+		if attempts == 1 {
+			go onResult(mathfmt.SessionResp{
+				OK:         false,
+				RuntimeErr: "figra wasm init failed",
+			}, false)
+			return nil
+		}
+		return origFactory(dsl, dark, pal, onResult)
+	}
+
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "retry-figra-book",
+		Title: "恢复测试本",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "恢复测试卡片", Body: "```figra\n" + validDSL + "\n```"}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+	app.openFigraPreview(validDSL)
+
+	tester := ui.NewTester(app.view, 900, 700)
+	defer tester.Close()
+	tester.Frame()
+	waitTester(t, tester, "runtime error overlay with retry button", func() bool {
+		return tester.HasText("Figra 渲染器暂不可用") && tester.HasText("重试")
+	})
+
+	if err := tester.Click("重试"); err != nil {
+		t.Fatalf("click 重试: %v", err)
+	}
+	waitTester(t, tester, "retried Figra session recovered", func() bool {
+		return attempts >= 2 && accessEnabled(tester, "放大图表") && !tester.HasText("Figra 渲染器暂不可用") && !tester.HasText("重试")
+	})
+
+	// Syntax error must NOT show the runtime retry button.
+	app.closeFigraPreview()
+	tester.Frame()
+	const badDSL = "size 400 300\nsegment s = A -- B"
+	app.openFigraPreview(badDSL)
+	tester.Frame()
+	waitTester(t, tester, "syntax error overlay without retry", func() bool {
+		return tester.HasText("Figra 图表语法有误")
+	})
+	if tester.HasText("重试") {
+		t.Fatalf("expected no 重试 button on DSL syntax error; texts=%v", tester.Texts())
+	}
+
+	assertReactiveClean(t, tester)
+}
+
+func TestFigraCardShadowTracksThemeToggle(t *testing.T) {
+	const dsl = "size 540 360\nrange x -4..4 y -3..3\naxes grid=true\nf(x) = x^2"
+	makeApp := func(appearance string) (*workspace, *ui.Tester) {
+		store := notebook.NewStore(t.TempDir())
+		book := notebook.Book{
+			ID:    "shadow-figra-book",
+			Title: "阴影主题测试",
+			Roots: []string{"n1"},
+			Notes: []notebook.Note{{ID: "n1", Title: "主题", Body: "```figra\n" + dsl + "\n```"}},
+		}
+		app := &workspace{store: store}
+		app.settings.Appearance = appearance
+		app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+		app.selected = "n1"
+		app.page = detail
+		app.openFigraPreview(dsl)
+		tester := ui.NewTester(app.view, 900, 700)
+		tester.Frame()
+		waitTester(t, tester, "Figra preview ready ("+appearance+")", func() bool {
+			return accessEnabled(tester, "放大图表")
+		})
+		settleFrames(tester, time.Second)
+		return app, tester
+	}
+
+	// Open in light mode, then toggle to dark mode while modal stays mounted.
+	app, toggledTester := makeApp("light")
+	defer toggledTester.Close()
+	app.settings.Appearance = "dark"
+	app.notify()
+	settleFrames(toggledTester, time.Second)
+	toggledImg := toggledTester.Image()
+
+	// Open directly in dark mode as reference.
+	_, directDarkTester := makeApp("dark")
+	defer directDarkTester.Close()
+	directDarkImg := directDarkTester.Image()
+
+	// Compare the bottom shadow band below the card frame (y=672..690, x=450).
+	for y := 672; y <= 690; y += 2 {
+		got := toggledImg.RGBAAt(450, y)
+		want := directDarkImg.RGBAAt(450, y)
+		if got != want {
+			t.Fatalf("shadow pixel mismatch at (450,%d) after light->dark toggle: got=%+v want=%+v", y, got, want)
+		}
+	}
+
+	assertReactiveClean(t, toggledTester)
+}
+
+func TestDarkModeInlineFigraCardsUseSurfaceToken(t *testing.T) {
+	mathfmt.ClearCaches()
+	const dsl = "size 520 340\nrange x -2..2 y -1..4\naxes grid=true\nparam k = 1 in 0.5..3 step 0.5\nf(x) = k * x^2"
+	wantRGBA := func(c style.Color) color.RGBA {
+		return color.RGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+	}
+
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "dark-figra-surface-book",
+		Title: "暗色 Figra 卡片",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{
+			ID:    "n1",
+			Title: "谐波函数",
+			Body:  "```figra\n" + dsl + "\n```",
+		}},
+	}
+
+	app := &workspace{store: store}
+	app.settings.Appearance = "dark"
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	defer tester.Close()
+
+	// 1. Reader-mode loading placeholder renders on dark.surface, not dark.mediaPaper.
+	// Inspect immediately after NewTester (before tester.Frame drains async c.Post callbacks).
+	if !tester.HasText("图表加载中…") {
+		t.Fatalf("expected immediate loading placeholder on cold cache; texts=%v", tester.Texts())
+	}
+	loadRect, ok := tester.Find("放大 Figra 图表")
+	if !ok {
+		t.Fatalf("missing reader Figra loading button; texts=%v", tester.Texts())
+	}
+	if got := tester.Image().RGBAAt(int(loadRect.X+5), int(loadRect.Y+5)); got != wantRGBA(dark.surface) {
+		t.Fatalf("reader Figra loading card frame = %v, want dark.surface %v (mediaPaper=%v)", got, wantRGBA(dark.surface), wantRGBA(dark.mediaPaper))
+	}
+
+	// 2. Reader-mode resolved Figra card renders its frame padding on dark.surface.
+	waitTester(t, tester, "dark-mode inline Figra settled", func() bool {
+		return tester.HasText("可调参数 · 点击交互") && !tester.HasText("图表加载中…")
+	})
+	resolvedRect, ok := tester.Find("放大 Figra 图表")
+	if !ok {
+		t.Fatalf("missing resolved reader Figra button; texts=%v", tester.Texts())
+	}
+	if got := tester.Image().RGBAAt(int(resolvedRect.X+5), int(resolvedRect.Y+5)); got != wantRGBA(dark.surface) {
+		t.Fatalf("reader Figra resolved card frame = %v, want dark.surface %v (mediaPaper=%v)", got, wantRGBA(dark.surface), wantRGBA(dark.mediaPaper))
+	}
+
+	// 3. Compact-mode loading placeholder and resolved card both use dark.surface.
+	mathfmt.ClearCaches()
+	compactTester := ui.NewTester(func() {
+		ui.Box().Style(
+			style.Width(style.Fill), style.Height(style.Fill),
+			style.Background(dark.canvas), style.Padding(12),
+		).Children(func() {
+			renderFigraBlock(dark, dsl, richRenderOpts{compact: true, maxWidth: 220})
+		})
+	}, 320, 260)
+	defer compactTester.Close()
+
+	// Inside the compact card's 5dp padding (offset 12dp outer padding + 3dp inside 1px border).
+	if got := compactTester.Image().RGBAAt(15, 15); got != wantRGBA(dark.surface) {
+		t.Fatalf("compact Figra loading card frame = %v, want dark.surface %v (mediaPaper=%v)", got, wantRGBA(dark.surface), wantRGBA(dark.mediaPaper))
+	}
+	waitTester(t, compactTester, "compact dark Figra settled", func() bool {
+		_, ok := mathfmt.PeekFigraCache(dsl, true, figraPalette(dark))
+		return ok
+	})
+	compactTester.Frame()
+	if got := compactTester.Image().RGBAAt(15, 15); got != wantRGBA(dark.surface) {
+		t.Fatalf("compact Figra resolved card frame = %v, want dark.surface %v (mediaPaper=%v)", got, wantRGBA(dark.surface), wantRGBA(dark.mediaPaper))
+	}
+
+	assertReactiveClean(t, tester)
+	assertReactiveClean(t, compactTester)
 }

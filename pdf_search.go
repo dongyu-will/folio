@@ -19,10 +19,6 @@ type pdfSearchHit struct {
 	Snippet string `json:"snippet"`
 }
 
-func searchPDFText(docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
-	return searchPDFTextContext(context.Background(), docPath, query, maxHits)
-}
-
 func searchPDFTextContext(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || docPath == "" {
