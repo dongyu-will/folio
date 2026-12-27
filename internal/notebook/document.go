@@ -183,6 +183,11 @@ func (s *Store) saveDocument(ctx context.Context, source io.Reader, title string
 	if err := mapDiskSpaceError(errors.Join(copyErr, syncFileFn(temp), temp.Close())); err != nil {
 		return Document{}, "", false, err
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return Document{}, "", false, err
+		}
+	}
 	doc := Document{ID: docID, Title: title}
 	dst := s.DocumentPath(doc.ID)
 	s.addInFlightDocument(doc.ID)
@@ -228,6 +233,11 @@ func (s *Store) saveDocumentFromPath(ctx context.Context, path, title string, ca
 	if err := errors.Join(copyErr, f.Close()); err != nil {
 		return Document{}, "", false, err
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return Document{}, "", false, err
+		}
+	}
 	doc := Document{ID: docID, Title: title}
 	dst := s.DocumentPath(doc.ID)
 	s.addInFlightDocument(doc.ID)
@@ -241,6 +251,12 @@ func (s *Store) saveDocumentFromPath(ctx context.Context, path, title string, ca
 	if err := syncFilePath(path); err != nil {
 		s.releaseInFlightDocument(doc.ID)
 		return Document{}, "", false, mapDiskSpaceError(err)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			s.releaseInFlightDocument(doc.ID)
+			return Document{}, "", false, err
+		}
 	}
 	if err := os.Rename(path, dst); err == nil {
 		if err := syncDirFn(filepath.Dir(dst)); err != nil {
@@ -282,6 +298,19 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if opts.Ctx != nil {
+		if err := opts.Ctx.Err(); err != nil {
+			releaseDoc()
+			if created {
+				var liveBooks []Book
+				if _, lib, readErr := s.readIndexAndLibraryLocked(); readErr == nil {
+					liveBooks = lib.Books
+				}
+				s.cleanupCreatedDocuments([]string{doc.ID}, liveBooks)
+			}
+			return ImportResult{}, err
+		}
+	}
 	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		releaseDoc()
@@ -294,6 +323,15 @@ func (s *Store) importPDF(path string, opts ImportOptions) (ImportResult, error)
 	if indexBook(&library, book.ID) >= 0 {
 		releaseDoc()
 		return ImportResult{Library: library, BookID: book.ID}, nil
+	}
+	if opts.Ctx != nil {
+		if err := opts.Ctx.Err(); err != nil {
+			releaseDoc()
+			if created {
+				s.cleanupCreatedDocuments([]string{doc.ID}, library.Books)
+			}
+			return ImportResult{}, err
+		}
 	}
 	library.Books = append(library.Books, book)
 	if err := s.writeAllShards(library, map[string]bool{book.ID: true}); err != nil {

@@ -541,3 +541,226 @@ func TestImportFileOrphanPDFCleanupOnReadOrWriteShardFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestImportCommitBoundaryCancellationCleansUpWithoutPersisting(t *testing.T) {
+	origSpace := availableSpaceFn
+	availableSpaceFn = func(string) (int64, error) { return 1 << 30, nil }
+	t.Cleanup(func() { availableSpaceFn = origSpace })
+
+	tmp := t.TempDir()
+	existingPDF := []byte("%PDF-1.7\n% existing book pdf\n%%EOF\n")
+	existingPDFPath := filepath.Join(tmp, "existing.pdf")
+	if err := os.WriteFile(existingPDFPath, existingPDF, 0600); err != nil {
+		t.Fatal(err)
+	}
+	existingPDFID := fmt.Sprintf("%x", sha256.Sum256(existingPDF))
+
+	t.Run("Store.importFile canceled before s.mu.Lock leaves index, books, media, and documents unchanged", func(t *testing.T) {
+		dbPath := filepath.Join(tmp, "cancel-commit.marginnotes")
+		createTestMarginDB(t, dbPath, "topic-cancel-commit", "取消提交测试", []struct{ id, title, body, parent, links string }{
+			{id: "n1", title: "标题", body: "正文"},
+		}, makePNG(t, 8, 8, 1))
+		dbBytes, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newPDF := []byte("%PDF-1.7\n% cancel importFile package pdf\n%%EOF\n")
+		newPDFID := fmt.Sprintf("%x", sha256.Sum256(newPDF))
+		pkgPath := filepath.Join(tmp, "cancel-commit.marginpkg")
+		if err := os.WriteFile(pkgPath, buildTestMarginPkg(t, dbBytes, "attached.pdf", newPDF), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(existingPDFPath); err != nil {
+			t.Fatal(err)
+		}
+		indexBefore, err := os.ReadFile(store.indexPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		booksBefore, err := os.ReadDir(store.booksDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		// Hold store.mu while readMarginNoteWithCtx and importPackagePDFs finish
+		// so Store.importFile deterministically blocks right before commit.
+		store.mu.Lock()
+		done := make(chan error, 1)
+		go func() {
+			_, impErr := store.ImportWithOptions(pkgPath, ImportOptions{Ctx: ctx})
+			done <- impErr
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, statErr := os.Stat(store.DocumentPath(newPDFID)); statErr == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				store.mu.Unlock()
+				t.Fatal("timed out waiting for importPackagePDFs to stage PDF before s.mu.Lock")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		store.mu.Unlock()
+
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from Store.importFile, got: %v", err)
+		}
+		indexAfter, err := os.ReadFile(store.indexPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(indexBefore, indexAfter) {
+			t.Fatalf("expected index.json unchanged after canceled importFile")
+		}
+		booksAfter, err := os.ReadDir(store.booksDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(booksAfter) != len(booksBefore) {
+			t.Fatalf("expected books/ count %d unchanged, got %d", len(booksBefore), len(booksAfter))
+		}
+		if _, err := os.Stat(store.DocumentPath(newPDFID)); !os.IsNotExist(err) {
+			t.Fatalf("expected newly created package PDF %s removed, stat err=%v", newPDFID, err)
+		}
+		if _, err := os.Stat(store.DocumentPath(existingPDFID)); err != nil {
+			t.Fatalf("expected existing PDF %s preserved, err=%v", existingPDFID, err)
+		}
+		if store.isInFlightDocument(newPDFID) {
+			t.Fatalf("expected in-flight document lock released for %s", newPDFID)
+		}
+		mediaEntries, err := os.ReadDir(store.mediaDir())
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if len(mediaEntries) != 0 {
+			t.Fatalf("expected staged media cleaned up, found %d entries in media/", len(mediaEntries))
+		}
+	})
+
+	t.Run("Store.importPDF canceled before s.mu.Lock removes newly created PDF and preserves store", func(t *testing.T) {
+		newPDF := []byte("%PDF-1.7\n% cancel importPDF standalone\n%%EOF\n")
+		newPDFID := fmt.Sprintf("%x", sha256.Sum256(newPDF))
+		newPDFPath := filepath.Join(tmp, "cancel-standalone.pdf")
+		if err := os.WriteFile(newPDFPath, newPDF, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(existingPDFPath); err != nil {
+			t.Fatal(err)
+		}
+		indexBefore, err := os.ReadFile(store.indexPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		booksBefore, err := os.ReadDir(store.booksDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		store.mu.Lock()
+		done := make(chan error, 1)
+		go func() {
+			_, impErr := store.ImportWithOptions(newPDFPath, ImportOptions{Ctx: ctx})
+			done <- impErr
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, statErr := os.Stat(store.DocumentPath(newPDFID)); statErr == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				store.mu.Unlock()
+				t.Fatal("timed out waiting for saveDocumentFromPath to stage PDF before s.mu.Lock")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		store.mu.Unlock()
+
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from Store.importPDF, got: %v", err)
+		}
+		if _, err := os.Stat(store.DocumentPath(newPDFID)); !os.IsNotExist(err) {
+			t.Fatalf("expected newly created PDF %s removed, stat err=%v", newPDFID, err)
+		}
+		if _, err := os.Stat(store.DocumentPath(existingPDFID)); err != nil {
+			t.Fatalf("expected existing PDF %s preserved, err=%v", existingPDFID, err)
+		}
+		if store.isInFlightDocument(newPDFID) {
+			t.Fatalf("expected in-flight document lock released for %s", newPDFID)
+		}
+		indexAfter, err := os.ReadFile(store.indexPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(indexBefore, indexAfter) {
+			t.Fatalf("expected index.json unchanged after canceled importPDF")
+		}
+		booksAfter, err := os.ReadDir(store.booksDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(booksAfter) != len(booksBefore) {
+			t.Fatalf("expected books/ count %d unchanged, got %d", len(booksBefore), len(booksAfter))
+		}
+	})
+
+	t.Run("saveDocument and saveDocumentFromPath abort before renaming into documents/ when ctx is canceled", func(t *testing.T) {
+		pdfPayload := []byte("%PDF-1.7\n% pre-rename cancel test\n%%EOF\n")
+		docID := fmt.Sprintf("%x", sha256.Sum256(pdfPayload))
+
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		ctx, cancel := context.WithCancel(context.Background())
+		_, _, created, err := store.saveDocument(ctx, bytes.NewReader(pdfPayload), "PreRename", int64(len(pdfPayload)), func(done, total int64) {
+			if done >= total {
+				cancel()
+			}
+		})
+		if !errors.Is(err, context.Canceled) || created {
+			t.Fatalf("expected saveDocument context.Canceled with created=false, got created=%v err=%v", created, err)
+		}
+		if _, statErr := os.Stat(store.DocumentPath(docID)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected saveDocument not to rename PDF into documents/, stat err=%v", statErr)
+		}
+		if store.isInFlightDocument(docID) {
+			t.Fatalf("expected no leaked in-flight lock for %s", docID)
+		}
+		entries, _ := os.ReadDir(filepath.Join(store.dir, "documents"))
+		if len(entries) != 0 {
+			t.Fatalf("expected no temp or pdf files in documents/, found %d", len(entries))
+		}
+
+		// Also verify saveDocumentFromPath with canMove=true does not move source into documents/.
+		srcPath := filepath.Join(t.TempDir(), "movable.pdf")
+		if err := os.WriteFile(srcPath, pdfPayload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		_, _, created2, err2 := store.saveDocumentFromPath(ctx2, srcPath, "Movable", true, func(done, total int64) {
+			if done >= total {
+				cancel2()
+			}
+		})
+		if !errors.Is(err2, context.Canceled) || created2 {
+			t.Fatalf("expected saveDocumentFromPath context.Canceled with created=false, got created=%v err=%v", created2, err2)
+		}
+		if _, statErr := os.Stat(store.DocumentPath(docID)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected saveDocumentFromPath not to rename PDF into documents/, stat err=%v", statErr)
+		}
+		if _, statErr := os.Stat(srcPath); statErr != nil {
+			t.Fatalf("expected source PDF preserved when canceled before rename, stat err=%v", statErr)
+		}
+		if store.isInFlightDocument(docID) {
+			t.Fatalf("expected no leaked in-flight lock for %s", docID)
+		}
+	})
+}

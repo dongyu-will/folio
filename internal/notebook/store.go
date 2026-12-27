@@ -407,6 +407,21 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if opts.Ctx != nil {
+		if err := opts.Ctx.Err(); err != nil {
+			releaseDocs()
+			var liveBooks []Book
+			if len(createdDocIDs) > 0 {
+				if _, lib, readErr := s.readIndexAndLibraryLocked(); readErr == nil {
+					liveBooks = lib.Books
+				}
+			}
+			s.cleanupCreatedDocuments(createdDocIDs, liveBooks)
+			sink.cleanup()
+			return ImportResult{}, err
+		}
+	}
+
 	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		releaseDocs()
@@ -496,6 +511,14 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	}
 
 	if changed {
+		if opts.Ctx != nil {
+			if err := opts.Ctx.Err(); err != nil {
+				releaseDocs()
+				s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
+				sink.cleanup()
+				return ImportResult{}, err
+			}
+		}
 		wroteMedia := sink.hasCreated()
 		if len(files) > 0 {
 			if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
