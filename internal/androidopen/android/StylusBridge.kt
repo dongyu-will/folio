@@ -41,15 +41,29 @@ internal class StylusBridge {
         private var pointer = -1
         private var zone = ""
         private var eraser = false
+        private var palmCanceled = false
         private val location = IntArray(2)
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             val activeZones = zones
+            val action = event.actionMasked
+            val index = event.actionIndex
+            if (pointer < 0 && palmCanceled) {
+                val tool = event.getToolType(index)
+                val stylusDown = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) &&
+                    (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER)
+                if (action == MotionEvent.ACTION_DOWN) {
+                    palmCanceled = false
+                } else if (!stylusDown) {
+                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                        palmCanceled = false
+                    }
+                    return true
+                }
+            }
             if (pointer < 0 && activeZones.isEmpty()) {
                 return next.dispatchTouchEvent(event)
             }
-            val action = event.actionMasked
-            val index = event.actionIndex
             val density = content.resources.displayMetrics.density.toDouble()
             content.getLocationInWindow(location)
             val ox = location[0]
@@ -64,11 +78,12 @@ internal class StylusBridge {
                     val found = activeZones.firstOrNull { it.contains(x, y) }
                     if (found != null) {
                         // Cancel any prior palm touch so resting a hand before pen-down never pans or clicks cards.
-                        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                        if (action == MotionEvent.ACTION_POINTER_DOWN && !palmCanceled) {
                             val cancel = MotionEvent.obtain(event)
                             cancel.action = MotionEvent.ACTION_CANCEL
                             next.dispatchTouchEvent(cancel)
                             cancel.recycle()
+                            palmCanceled = true
                         }
                         content.requestUnbufferedDispatch(event)
                         pointer = event.getPointerId(index)
@@ -109,6 +124,9 @@ internal class StylusBridge {
             if (phase == "up" || phase == "cancel") {
                 pointer = -1
                 eraser = false
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL || event.pointerCount <= 1) {
+                    palmCanceled = false
+                }
             }
             return true
         }

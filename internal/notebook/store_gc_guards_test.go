@@ -203,3 +203,135 @@ func TestImportPDFAndPackagePDFsConcurrentWithGCDocuments(t *testing.T) {
 		}
 	}
 }
+
+func TestInFlightRefs(t *testing.T) {
+	t.Run("uninitialized and empty keys", func(t *testing.T) {
+		var refs inFlightRefs
+		cleanupCalls := 0
+		onZero := func() { cleanupCalls++ }
+
+		if refs.has("") {
+			t.Fatal("expected empty key to not be tracked")
+		}
+		if refs.has("missing") {
+			t.Fatal("expected missing key on uninitialized refs to return false")
+		}
+		if got := refs.release(""); got != 0 {
+			t.Fatalf("release empty key = %d, want 0", got)
+		}
+		if got := refs.release("missing"); got != 0 {
+			t.Fatalf("release missing key on uninitialized refs = %d, want 0", got)
+		}
+		if got := refs.releaseWithCleanup("", onZero); got != 0 {
+			t.Fatalf("releaseWithCleanup empty key = %d, want 0", got)
+		}
+		if got := refs.releaseWithCleanup("missing", onZero); got != 0 {
+			t.Fatalf("releaseWithCleanup missing key on uninitialized refs = %d, want 0", got)
+		}
+		if cleanupCalls != 0 {
+			t.Fatalf("cleanup callback called %d times, want 0", cleanupCalls)
+		}
+
+		refs.add("")
+		if refs.has("") {
+			t.Fatal("expected add(\"\") to be a no-op")
+		}
+		if refs.counts != nil {
+			t.Fatal("expected add(\"\") not to allocate counts map")
+		}
+	})
+
+	t.Run("reference counting and zero-count deletion", func(t *testing.T) {
+		var refs inFlightRefs
+		refs.add("k1")
+		refs.add("k1")
+		if !refs.has("k1") {
+			t.Fatal("expected k1 to be tracked")
+		}
+		if got := refs.release("k1"); got != 1 {
+			t.Fatalf("first release = %d, want 1", got)
+		}
+		if !refs.has("k1") {
+			t.Fatal("expected k1 to remain tracked while count is 1")
+		}
+		if got := refs.release("k1"); got != 0 {
+			t.Fatalf("second release = %d, want 0", got)
+		}
+		if refs.has("k1") {
+			t.Fatal("expected k1 to be untracked after reaching zero")
+		}
+		if _, exists := refs.counts["k1"]; exists {
+			t.Fatal("expected zero-count key k1 to be deleted from counts map")
+		}
+		// Extra release on absent key after map initialization must not invoke cleanup.
+		cleanupCalls := 0
+		if got := refs.releaseWithCleanup("k1", func() { cleanupCalls++ }); got != 0 {
+			t.Fatalf("extra releaseWithCleanup = %d, want 0", got)
+		}
+		if cleanupCalls != 0 {
+			t.Fatalf("cleanup callback called %d times on absent key, want 0", cleanupCalls)
+		}
+	})
+
+	t.Run("atomic zero-count cleanup holds mutex", func(t *testing.T) {
+		var refs inFlightRefs
+		refs.add("clip.png")
+		refs.add("clip.png")
+
+		cleanupCalls := 0
+		if got := refs.releaseWithCleanup("clip.png", func() { cleanupCalls++ }); got != 1 {
+			t.Fatalf("releaseWithCleanup with remaining holder = %d, want 1", got)
+		}
+		if cleanupCalls != 0 {
+			t.Fatalf("cleanup callback ran early: %d times", cleanupCalls)
+		}
+
+		enteredCleanup := make(chan struct{})
+		allowCleanupFinish := make(chan struct{})
+		addDone := make(chan struct{})
+
+		var cleanupDone atomic.Bool
+		var releaseWG sync.WaitGroup
+		releaseWG.Add(1)
+		go func() {
+			defer releaseWG.Done()
+			got := refs.releaseWithCleanup("clip.png", func() {
+				cleanupCalls++
+				close(enteredCleanup)
+				<-allowCleanupFinish
+				cleanupDone.Store(true)
+			})
+			if got != 0 {
+				t.Errorf("final releaseWithCleanup = %d, want 0", got)
+			}
+		}()
+
+		<-enteredCleanup
+		if refs.mu.TryLock() {
+			refs.mu.Unlock()
+			t.Fatal("expected inFlightRefs mutex to be held during zero-count cleanup")
+		}
+
+		go func() {
+			refs.add("clip.png")
+			close(addDone)
+		}()
+
+		select {
+		case <-addDone:
+			t.Fatal("concurrent add completed before zero-count cleanup finished")
+		default:
+		}
+
+		close(allowCleanupFinish)
+		releaseWG.Wait()
+		<-addDone
+
+		if !cleanupDone.Load() || cleanupCalls != 1 {
+			t.Fatalf("expected cleanup to run once before concurrent add, done=%v calls=%d", cleanupDone.Load(), cleanupCalls)
+		}
+		if !refs.has("clip.png") {
+			t.Fatal("expected concurrent add after cleanup to track clip.png")
+		}
+	})
+}

@@ -57,6 +57,13 @@ func (a *workspace) cancelImport() {
 	if cancel != nil {
 		cancel()
 	}
+	if runtime.GOOS == "android" {
+		go func() {
+			ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+			defer stop()
+			_ = mygo.Native(androidopen.PluginID).Call(ctx, "cancelImport", nil, nil)
+		}()
+	}
 	a.clearWorkProgress()
 	a.showProgress("正在取消导入…")
 }
@@ -412,7 +419,18 @@ func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
 			if batchActive && !moreQueued {
 				a.showBatchSummary(doneCount, failedCount, booksCount, firstErr)
 			} else if !batchActive {
-				a.showError(err)
+				if errors.Is(err, notebook.ErrBackupArchiveInImport) {
+					if !canMove {
+						backupPath := path
+						a.showErrorAction("检测到这是 Folio 整库备份文件，是否直接恢复整库？", "立即恢复", func() {
+							a.restoreBackupFromPath(backupPath)
+						})
+					} else {
+						a.showErrorAction("这是 Folio 整库备份文件，请前往设置使用「从备份恢复」", "前往备份设置", a.openPreferencesAtStorage)
+					}
+				} else {
+					a.showError(err)
+				}
 			}
 			return
 		}
@@ -673,10 +691,47 @@ func (a *workspace) chooseImport() {
 		if len(paths) == 0 {
 			return a.clearPendingMessage
 		}
-		if len(paths) > 1 {
-			a.enqueueImport(paths[1:]...)
-		}
 		first := paths[0]
+		if len(paths) > 1 {
+			cleanFirst := filepath.Clean(first)
+			a.importMu.Lock()
+			a.importCanceled = false
+			a.importBatchActive = true
+			a.importBatchTotal = len(paths)
+			a.importBatchDone = 0
+			a.importBatchFailed = 0
+			a.importBatchBooks = 0
+			a.importBatchFirstErr = nil
+			a.importingPath = cleanFirst
+			for _, p := range paths[1:] {
+				if strings.TrimSpace(p) == "" {
+					continue
+				}
+				cp := filepath.Clean(p)
+				if cp == cleanFirst {
+					continue
+				}
+				dup := false
+				for _, it := range a.importPaths {
+					if filepath.Clean(it.path) == cp {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					a.importPaths = append(a.importPaths, queuedImport{path: p})
+				}
+			}
+			a.importBatchTotal = 1 + len(a.importPaths)
+			a.importMu.Unlock()
+			defer func() {
+				a.importMu.Lock()
+				if a.importingPath == cleanFirst {
+					a.importingPath = ""
+				}
+				a.importMu.Unlock()
+			}()
+		}
 		defer cleanupAndroidPickedFiles(first)
 		a.updateUI(func() {
 			a.preferencesOpen = false

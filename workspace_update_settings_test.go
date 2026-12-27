@@ -217,7 +217,7 @@ func TestSettingsAboutGitHubAndUpdateFlows(t *testing.T) {
 	}
 	waitUpdate(updatePermissionRequired)
 	scrollSettingsToBottom()
-	if !tester.HasText("请在系统设置中允许 Folio 安装未知来源应用，授权后再次点击「立即安装」") || !tester.HasText("立即安装") {
+	if !tester.HasText("请在系统设置中允许 Folio 安装未知来源应用，授权后返回将自动继续安装（也可手动点击「立即安装」）") || !tester.HasText("立即安装") {
 		t.Fatalf("expected Android permission guidance UI, texts=%v", tester.Texts())
 	}
 	app.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
@@ -259,8 +259,11 @@ func TestSettingsAboutCompactAndHelpers(t *testing.T) {
 	if got := formatUpdateProgress(3*(1<<20)+512*(1<<10), 0); got != "正在下载更新… 3.5 MB" {
 		t.Fatalf("unexpected MB progress: %q", got)
 	}
-	if got := formatUpdateProgress(120, 100); got != "正在下载更新… 100%" {
+	if got := formatUpdateProgress(120, 100); got != "正在下载更新… 100% · 100 B / 100 B" {
 		t.Fatalf("unexpected clamped percent progress: %q", got)
+	}
+	if got := formatUpdateProgress(12<<20, 24<<20); got != "正在下载更新… 50% · 12.0 MB / 24.0 MB" {
+		t.Fatalf("unexpected MB percent progress: %q", got)
 	}
 
 	notes := formatReleaseNotesPreview("## v0.3.0\n---\n- **第一项** `说明`\n- [第二项](https://example.com)\n- 第三项\n- 第四项\n- 第五项不应出现")
@@ -598,6 +601,7 @@ func TestAutoCheckUpdatesPendingAndroidAPKOneTapInstall(t *testing.T) {
 
 	// When Unknown Sources permission is still missing, pending APK surfaces permission guidance.
 	permApp := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	permApp.isOnlineFn = func() bool { return false }
 	permApp.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
 		return &updateInfo{
 			Version:     "0.9.1",
@@ -612,6 +616,194 @@ func TestAutoCheckUpdatesPendingAndroidAPKOneTapInstall(t *testing.T) {
 	if !permApp.hasUpdateBadge() {
 		t.Fatal("expected badge dot when pending APK awaits install permission")
 	}
+
+	// Online and unthrottled: remote check continues past a pending APK.
+	for _, tc := range []struct {
+		name           string
+		canInstallNow  bool
+		remoteInfo     *updateInfo
+		remoteErr      error
+		wantReplaced   bool
+		wantVersion    string
+		wantPhase      updatePhase
+		wantRecordTime bool
+	}{
+		{
+			name:          "newer-release-replaces-ready-pending-apk",
+			canInstallNow: true,
+			remoteInfo: &updateInfo{
+				Version:    "0.9.2",
+				ReleaseURL: folioReleasesURL,
+			},
+			wantReplaced:   true,
+			wantVersion:    "0.9.2",
+			wantPhase:      updateAvailable,
+			wantRecordTime: true,
+		},
+		{
+			name:          "newer-release-replaces-permission-pending-apk",
+			canInstallNow: false,
+			remoteInfo: &updateInfo{
+				Version:    "0.9.2",
+				ReleaseURL: folioReleasesURL,
+			},
+			wantReplaced:   true,
+			wantVersion:    "0.9.2",
+			wantPhase:      updateAvailable,
+			wantRecordTime: true,
+		},
+		{
+			name:          "same-version-preserves-pending-apk",
+			canInstallNow: true,
+			remoteInfo: &updateInfo{
+				Version:    "0.9.1",
+				ReleaseURL: folioReleasesURL,
+			},
+			wantReplaced:   false,
+			wantVersion:    "0.9.1",
+			wantPhase:      updateAvailable,
+			wantRecordTime: true,
+		},
+		{
+			name:          "older-version-preserves-pending-apk",
+			canInstallNow: true,
+			remoteInfo: &updateInfo{
+				Version:    "0.9.0",
+				ReleaseURL: folioReleasesURL,
+			},
+			wantReplaced:   false,
+			wantVersion:    "0.9.1",
+			wantPhase:      updateAvailable,
+			wantRecordTime: true,
+		},
+		{
+			name:           "failed-remote-check-preserves-pending-apk",
+			canInstallNow:  true,
+			remoteErr:      errors.New("network unreachable"),
+			wantReplaced:   false,
+			wantVersion:    "0.9.1",
+			wantPhase:      updateAvailable,
+			wantRecordTime: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+			a.isOnlineFn = func() bool { return true }
+			calls := 0
+			a.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+				return &updateInfo{
+					Version:     "0.9.1",
+					PendingPath: "/cache/updates/folio-0.9.1-arm64.apk",
+					ReleaseURL:  folioReleasesURL,
+				}, tc.canInstallNow
+			}
+			a.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+				calls++
+				return tc.remoteInfo, tc.remoteErr
+			}
+
+			a.maybeAutoCheckUpdates()
+			if calls != 1 {
+				t.Fatalf("expected 1 remote check call, got %d", calls)
+			}
+			if tc.wantRecordTime && a.settings.LastUpdateCheckUnix == 0 {
+				t.Fatal("expected LastUpdateCheckUnix to be recorded")
+			}
+			if !tc.wantRecordTime && a.settings.LastUpdateCheckUnix != 0 {
+				t.Fatalf("expected LastUpdateCheckUnix=0 on network error, got %d", a.settings.LastUpdateCheckUnix)
+			}
+			st := a.updateSnapshot()
+			if st.phase != tc.wantPhase || st.info == nil || st.info.Version != tc.wantVersion {
+				t.Fatalf("got state %+v (info=%+v), want phase=%d version=%q", st, st.info, tc.wantPhase, tc.wantVersion)
+			}
+			if tc.wantReplaced && st.info.PendingPath != "" {
+				t.Fatalf("expected PendingPath cleared when replaced by newer remote release, got %q", st.info.PendingPath)
+			}
+			if !tc.wantReplaced && st.info.PendingPath != "/cache/updates/folio-0.9.1-arm64.apk" {
+				t.Fatalf("expected PendingPath preserved, got %q", st.info.PendingPath)
+			}
+		})
+	}
+
+	// If user taps Install while background remote check is in flight, remote check must not overwrite updateDownloading.
+	t.Run("in-flight-install-not-overwritten", func(t *testing.T) {
+		a := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+		a.isOnlineFn = func() bool { return true }
+		a.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+			return &updateInfo{
+				Version:     "0.9.1",
+				PendingPath: "/cache/updates/folio-0.9.1-arm64.apk",
+				ReleaseURL:  folioReleasesURL,
+			}, true
+		}
+		remoteStarted := make(chan struct{})
+		releaseRemote := make(chan struct{})
+		a.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+			close(remoteStarted)
+			<-releaseRemote
+			return &updateInfo{Version: "0.9.2", ReleaseURL: folioReleasesURL}, nil
+		}
+		installStarted := make(chan struct{})
+		releaseInstall := make(chan struct{})
+		a.installUpdateFn = func(ctx context.Context, info *updateInfo, progress func(int64, int64)) (updateInstallResult, error) {
+			close(installStarted)
+			<-releaseInstall
+			return updateInstallResult{}, nil
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.maybeAutoCheckUpdates()
+		}()
+		<-remoteStarted
+		a.installUpdate()
+		<-installStarted
+		close(releaseRemote)
+		<-done
+
+		st := a.updateSnapshot()
+		if st.phase != updateDownloading || st.info == nil || st.info.Version != "0.9.1" {
+			t.Fatalf("in-flight download must not be overwritten by background check, got %+v (info=%+v)", st, st.info)
+		}
+		close(releaseInstall)
+	})
+
+	// If user starts a manual check while background remote check is in flight, background check must not overwrite updateChecking.
+	t.Run("in-flight-manual-check-not-overwritten", func(t *testing.T) {
+		a := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+		a.isOnlineFn = func() bool { return true }
+		a.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+			return &updateInfo{
+				Version:     "0.9.1",
+				PendingPath: "/cache/updates/folio-0.9.1-arm64.apk",
+				ReleaseURL:  folioReleasesURL,
+			}, true
+		}
+		remoteStarted := make(chan struct{})
+		releaseRemote := make(chan struct{})
+		a.checkUpdateFn = func(ctx context.Context) (*updateInfo, error) {
+			close(remoteStarted)
+			<-releaseRemote
+			return &updateInfo{Version: "0.9.2", ReleaseURL: folioReleasesURL}, nil
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.maybeAutoCheckUpdates()
+		}()
+		<-remoteStarted
+		a.setUpdateState(func(st *updateUIState) {
+			*st = updateUIState{phase: updateChecking}
+		})
+		close(releaseRemote)
+		<-done
+
+		if st := a.updateSnapshot(); st.phase != updateChecking {
+			t.Fatalf("in-flight manual check must not be overwritten by background check, got %+v", st)
+		}
+	})
 }
 
 func TestUpdateDownloadFailureRetryCancelDeferredAndTouchTargets(t *testing.T) {
@@ -1456,5 +1648,425 @@ func TestMacOSMyGoCheckFailureDoesNotPersistLastUpdateCheckUnix(t *testing.T) {
 	}
 	if saved, err := store.ReadSettings(); err != nil || saved.LastUpdateCheckUnix != staleCheckUnix {
 		t.Fatalf("manual failure modified persisted LastUpdateCheckUnix: saved=%+v err=%v", saved, err)
+	}
+}
+
+func TestBatch1FriendlyErrorSettingsBackupAndRelaunchGuard(t *testing.T) {
+	// 1. PartialRollbackError surfaces preserved folder basename without leaking absolute path.
+	pErr := &notebook.PartialRollbackError{
+		BackupDir: "/Users/alice/Folio/.mgnote-old-12345",
+		Cause:     errors.New("rename failed"),
+	}
+	gotRollback := friendlyError(pErr)
+	if !strings.Contains(gotRollback, ".mgnote-old-12345") || strings.Contains(gotRollback, "/Users/alice") {
+		t.Fatalf("unexpected PartialRollbackError friendly text: %q", gotRollback)
+	}
+
+	// 2. Disk-space messages omit "无法导入", keep size details, and match ENOSPC / no space left.
+	gotSpace := friendlyError(errors.New("设备存储空间不足（至少需要 2.0 GB，当前剩余 512.0 MB）"))
+	if strings.Contains(gotSpace, "无法导入") || !strings.Contains(gotSpace, "至少需要 2.0 GB") || !strings.Contains(gotSpace, "当前剩余 512.0 MB") {
+		t.Fatalf("unexpected disk space friendly text: %q", gotSpace)
+	}
+	for _, raw := range []string{"write /x: ENOSPC", "write /x: no space left on device"} {
+		if got := friendlyError(errors.New(raw)); got != "设备存储空间不足，请清理空间后重试" {
+			t.Fatalf("friendlyError(%q) = %q, want disk space message", raw, got)
+		}
+	}
+
+	// 3. Corrupt settings wraps ErrSettingsCorrupt and BackupCorruptSettings creates a copy.
+	storeDir := t.TempDir()
+	store := notebook.NewStore(storeDir)
+	settingsPath := filepath.Join(storeDir, "settings.json")
+	rawCorrupt := []byte("{bad-settings-json")
+	if err := os.WriteFile(settingsPath, rawCorrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadSettings(); !errors.Is(err, notebook.ErrSettingsCorrupt) {
+		t.Fatalf("expected ErrSettingsCorrupt, got %v", err)
+	}
+	backupPath, err := store.BackupCorruptSettings()
+	if err != nil {
+		t.Fatalf("BackupCorruptSettings: %v", err)
+	}
+	if !strings.Contains(filepath.Base(backupPath), "settings.json.corrupt-") {
+		t.Fatalf("unexpected backup settings filename: %q", backupPath)
+	}
+	if got, err := os.ReadFile(backupPath); err != nil || string(got) != string(rawCorrupt) {
+		t.Fatalf("backup content mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 4. settingsLoadFailed prevents setLibrary, recordUpdateCheckUnix, and saveSettings from overwriting settings.json.
+	app := &workspace{store: store, settingsLoadFailed: true}
+	book := notebook.Book{ID: "b-guard", Title: "保护测试", Roots: []string{"n1"}, Notes: []notebook.Note{{ID: "n1", Title: "N1"}}}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.recordUpdateCheckUnix(time.Now().Unix())
+	if app.saveSettings(notebook.Settings{Appearance: "dark"}) {
+		t.Fatal("expected saveSettings rejected when settingsLoadFailed=true")
+	}
+	if got, err := os.ReadFile(settingsPath); err != nil || string(got) != string(rawCorrupt) {
+		t.Fatalf("settings.json must not be overwritten when settingsLoadFailed=true; got=%q err=%v", string(got), err)
+	}
+
+	// 5. relaunchApp blocks while busy, editing, or when flushPendingWrites fails, and flushes pending writes before relaunching.
+	relaunched := 0
+	app.relaunchFn = func() { relaunched++ }
+	app.busy = true
+	app.relaunchApp()
+	if relaunched != 0 || !app.messageError {
+		t.Fatalf("expected relaunch blocked while busy; relaunched=%d err=%v msg=%q", relaunched, app.messageError, app.message)
+	}
+	app.busy = false
+	app.editMode = editNote
+	app.relaunchApp()
+	if relaunched != 0 || !app.messageError {
+		t.Fatalf("expected relaunch blocked while editing; relaunched=%d err=%v msg=%q", relaunched, app.messageError, app.message)
+	}
+	app.editMode = editNone
+	app.settingsLoadFailed = false
+	app.saveSettings(app.settings)
+	// Inject a failing drawing write (regular file blocking drawings directory).
+	drawDir := filepath.Join(storeDir, "drawings")
+	if err := os.WriteFile(drawDir, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app.drawingWrites.enqueue(store, drawingSave{
+		bookID: book.ID,
+		after:  notebook.Drawing{Ink: []notebook.Stroke{{Points: []notebook.InkPoint{{X: 3, Y: 4}}}}},
+	}, func(error) {})
+	app.drawingWrites.wait()
+	app.relaunchApp()
+	if relaunched != 0 || !app.messageError {
+		t.Fatalf("expected relaunch aborted when flushPendingWrites fails; relaunched=%d err=%v msg=%q", relaunched, app.messageError, app.message)
+	}
+	_ = os.Remove(drawDir)
+	app.drawingWrites.reset()
+	app.pendingSplitSave = struct {
+		valid    bool
+		vertical bool
+		ratio    float32
+	}{valid: true, vertical: false, ratio: 0.57}
+	app.relaunchApp()
+	if relaunched != 1 {
+		t.Fatalf("expected relaunchFn invoked once when idle, got %d", relaunched)
+	}
+	if persisted, err := store.ReadSettings(); err != nil || persisted.SplitRatioH != 0.57 {
+		t.Fatalf("expected pending SplitRatioH flushed before relaunch, got %+v err=%v", persisted, err)
+	}
+}
+
+func TestBatch4SettingsModeDismissAndUpdateUX(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	docID := strings.Repeat("a", 64)
+	bookWithPDF := notebook.Book{
+		ID:        "b-pdf",
+		Title:     "带文档笔记",
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "第一章"}},
+		Documents: []notebook.Document{{ID: docID, Title: "book.pdf"}},
+	}
+	bookNoPDF := notebook.Book{
+		ID:    "b-nopdf",
+		Title: "纯笔记",
+		Roots: []string{"n2"},
+		Notes: []notebook.Note{{ID: "n2", Title: "笔记"}},
+	}
+	app := &workspace{store: store, forceTouchUI: true}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{bookWithPDF, bookNoPDF}}, bookWithPDF.ID)
+
+	// 1. WorkspaceMode persisted and restored on PDF-backed books, falls back on doc-less books.
+	app.setMode(splitMode)
+	if persisted, err := store.ReadSettings(); err != nil || persisted.WorkspaceMode != notebook.WorkspaceSplit {
+		t.Fatalf("expected WorkspaceMode=split persisted, got %+v err=%v", persisted, err)
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{bookWithPDF, bookNoPDF}}, bookNoPDF.ID)
+	if app.mode != canvasMode || app.settings.WorkspaceMode != notebook.WorkspaceSplit {
+		t.Fatalf("expected doc-less book fallback to canvas without overwriting saved mode: mode=%v saved=%q", app.mode, app.settings.WorkspaceMode)
+	}
+	reopened := &workspace{store: store, settings: app.settings}
+	reopened.setLibrary(notebook.Library{Books: []notebook.Book{bookWithPDF, bookNoPDF}}, bookWithPDF.ID)
+	if reopened.mode != splitMode {
+		t.Fatalf("expected reopened PDF-backed book to restore splitMode, got %v", reopened.mode)
+	}
+
+	// 2. Persistent DismissedUpdateVersion across auto-check; newer version re-shows banner.
+	app.setUpdateState(func(st *updateUIState) {
+		*st = updateUIState{phase: updateAvailable, info: &updateInfo{Version: "1.2.0"}}
+	})
+	app.dismissUpdateBanner()
+	if persisted, err := store.ReadSettings(); err != nil || persisted.DismissedUpdateVersion != "1.2.0" {
+		t.Fatalf("expected DismissedUpdateVersion=1.2.0 persisted, got %+v err=%v", persisted, err)
+	}
+	app.settings.LastUpdateCheckUnix = 0
+	app.isOnlineFn = func() bool { return true }
+	app.checkUpdateFn = func(context.Context) (*updateInfo, error) {
+		return &updateInfo{Version: "1.2.0"}, nil
+	}
+	app.setUpdateState(func(st *updateUIState) { *st = updateUIState{phase: updateIdle} })
+	app.maybeAutoCheckUpdates()
+	if !app.updateBannerDismissed {
+		t.Fatal("expected auto-check to keep same dismissed version hidden")
+	}
+	app.settings.LastUpdateCheckUnix = 0
+	app.checkUpdateFn = func(context.Context) (*updateInfo, error) {
+		return &updateInfo{Version: "1.3.0"}, nil
+	}
+	app.setUpdateState(func(st *updateUIState) { *st = updateUIState{phase: updateIdle} })
+	app.maybeAutoCheckUpdates()
+	if app.updateBannerDismissed {
+		t.Fatal("expected auto-check to re-show banner for newer version 1.3.0")
+	}
+
+	// 3. Manual checkForUpdates preserves pending verified Android APK when offline.
+	uiCh := make(chan func(), 16)
+	app.postUI = func(fn func()) { uiCh <- fn }
+	drain := func() {
+		for {
+			select {
+			case fn := <-uiCh:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+	app.checkUpdateFn = func(context.Context) (*updateInfo, error) {
+		return nil, errors.New("offline")
+	}
+	app.checkPendingAndroidUpdateFn = func() (*updateInfo, bool) {
+		return &updateInfo{Version: "1.4.0", PendingPath: "/cache/updates/folio-1.4.0.apk", APKSize: 10 << 20}, true
+	}
+	app.checkForUpdates()
+	deadline := time.Now().Add(2 * time.Second)
+	for app.updateSnapshot().phase == updateChecking && time.Now().Before(deadline) {
+		drain()
+		time.Sleep(10 * time.Millisecond)
+	}
+	drain()
+	st := app.updateSnapshot()
+	if st.phase != updateAvailable || st.info == nil || st.info.PendingPath == "" {
+		t.Fatalf("expected manual check offline to preserve pending APK, got %+v", st)
+	}
+
+	// 4. Update install error when Settings closed surfaces error toast with "查看更新".
+	app.preferencesOpen = false
+	app.installUpdateFn = func(context.Context, *updateInfo, func(int64, int64)) (updateInstallResult, error) {
+		return updateInstallResult{}, errors.New("网络中断")
+	}
+	app.installUpdate()
+	deadline = time.Now().Add(2 * time.Second)
+	for app.updateSnapshot().phase == updateDownloading && time.Now().Before(deadline) {
+		drain()
+		time.Sleep(10 * time.Millisecond)
+	}
+	drain()
+	if !app.messageError || app.toastActionLabel != "查看更新" {
+		t.Fatalf("expected error toast with 查看更新 when Settings closed: err=%v msg=%q action=%q", app.messageError, app.message, app.toastActionLabel)
+	}
+	app.toastActionFn()
+	if !app.preferencesOpen || app.settingsUpdateReq == 0 {
+		t.Fatalf("expected 查看更新 action to open Settings and bump settingsUpdateReq: open=%v req=%d", app.preferencesOpen, app.settingsUpdateReq)
+	}
+
+	// 5. Command palette pruning + appearance switch triggers notifyAll (canvas/pdf/ink channels).
+	app.preferencesOpen = false
+	app.setLibrary(notebook.Library{Books: []notebook.Book{bookNoPDF}}, bookNoPDF.ID)
+	app.settings.Appearance = "light"
+	app.mode = canvasMode
+	var cache commandPaletteCache
+	items := app.commandPaletteItems(false, &cache)
+	for _, it := range items {
+		switch it.ID {
+		case "cmd:mode-split", "cmd:mode-pdf", "cmd:pdf-margin", "cmd:pdf-night", "cmd:scope-all", "cmd:theme-light":
+			t.Fatalf("expected %q pruned from command palette", it.ID)
+		}
+	}
+
+	// 6. Mobile settings hide desktop-only wheel gesture rows.
+	app.openPreferences()
+	tester := ui.NewTester(app.view, 480, 800)
+	defer tester.Close()
+	tester.Frame()
+	settleMobileOverlay(tester)
+	if err := tester.Click("展开或折叠快捷键设置"); err != nil {
+		t.Fatalf("expand mobile shortcut settings: %v", err)
+	}
+	if tester.HasText("横向移动画布 / 窗口") || tester.HasText("缩放画布 / PDF") {
+		t.Fatalf("expected desktop wheel modifier rows hidden on touch UI; texts=%v", tester.Texts())
+	}
+	if !tester.HasText("连接外接键盘时可用快捷键") {
+		t.Fatalf("expected mobile shortcut summary copy; texts=%v", tester.Texts())
+	}
+	// Switching theme via Command Palette updates canvas/pdf/ink channels via notifyAll().
+	app.preferencesOpen = false
+	app.notify()
+	tester.Frame()
+	beforeCanvas := app.canvasRev.Peek()
+	beforePDF := app.pdfRev.Peek()
+	beforeInk := app.inkRev.Peek()
+	app.runCommandPaletteItem("cmd:theme-dark")
+	if app.canvasRev.Peek() <= beforeCanvas || app.pdfRev.Peek() <= beforePDF || app.inkRev.Peek() <= beforeInk {
+		t.Fatalf("expected theme change via command palette to notifyAll: canvas %d->%d pdf %d->%d ink %d->%d",
+			beforeCanvas, app.canvasRev.Peek(), beforePDF, app.pdfRev.Peek(), beforeInk, app.inkRev.Peek())
+	}
+}
+
+func TestDesktopSettingsRootOverlayModalAndFocusTrap(t *testing.T) {
+	store := notebook.NewStore(t.TempDir())
+	bookA := notebook.Book{
+		ID:    "book-a",
+		Title: "笔记本甲",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "卡片一", Body: "正文"}},
+	}
+	bookB := notebook.Book{
+		ID:    "book-b",
+		Title: "笔记本乙",
+		Roots: []string{"n2"},
+		Notes: []notebook.Note{{ID: "n2", Title: "卡片二", Body: "正文"}},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{bookA, bookB}}, bookA.ID)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	defer tester.Close()
+	settleFrames(tester, 400*time.Millisecond)
+
+	// Record sidebar collapse button position before opening Settings.
+	collapseRect, ok := tester.Find("折叠侧边栏")
+	if !ok {
+		t.Fatalf("expected 折叠侧边栏 in desktop sidebar; texts=%v", tester.Texts())
+	}
+
+	// Focus and click the sidebar Settings trigger.
+	if err := tester.Focus("设置"); err != nil {
+		t.Fatalf("focus 设置: %v", err)
+	}
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("click 设置: %v", err)
+	}
+	settleFrames(tester, 400*time.Millisecond)
+	if !app.preferencesOpen {
+		t.Fatal("expected Settings open after clicking sidebar trigger")
+	}
+	if app.activeOverlayDepth == 0 {
+		t.Fatal("expected trackOverlayMount to increment activeOverlayDepth for desktop Settings")
+	}
+
+	// Verify settings-card is centered in the full 1280px window (cardW=640 => X in [320, 960]),
+	// NOT shifted into main-surface (which starts at X=240 and centers at X=760).
+	closeRect, ok := tester.Find("关闭设置")
+	if !ok {
+		t.Fatalf("expected 关闭设置 button inside settings-card; texts=%v", tester.Texts())
+	}
+	if closeRect.X+closeRect.W > 965 || closeRect.X < 880 {
+		t.Fatalf("expected 关闭设置 near right edge of 640px centered card (x~916..946), got %+v", closeRect)
+	}
+
+	// Verify clicking the dimmed sidebar area (directly over 折叠侧边栏) dismisses Settings
+	// via settings-scrim instead of collapsing the sidebar.
+	tester.ClickAt(ui.Point{X: collapseRect.X + collapseRect.W/2, Y: collapseRect.Y + collapseRect.H/2})
+	settleFrames(tester, 400*time.Millisecond)
+	if app.preferencesOpen {
+		t.Fatal("expected clicking dimmed sidebar area to dismiss Settings via settings-scrim")
+	}
+	if app.settings.SidebarCollapsed {
+		t.Fatal("expected dimmed sidebar click not to collapse sidebar")
+	}
+	if app.activeOverlayDepth != 0 {
+		t.Fatalf("expected activeOverlayDepth=0 after dismissing Settings, got %d", app.activeOverlayDepth)
+	}
+
+	// Reopen Settings from the sidebar trigger and verify Tab focus trap + Escape focus restoration.
+	if err := tester.Focus("设置"); err != nil {
+		t.Fatalf("refocus 设置: %v", err)
+	}
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("reopen 设置: %v", err)
+	}
+	settleFrames(tester, 400*time.Millisecond)
+	if !app.preferencesOpen {
+		t.Fatal("expected Settings reopened")
+	}
+
+	// Background sidebar items must be inert in the accessibility tree while modal is open.
+	if _, visible := tester.AccessNamed("折叠侧边栏"); visible {
+		t.Fatal("expected background sidebar control 折叠侧边栏 inert while desktop Settings modal is open")
+	}
+
+	// Tab cycling must stay inside settings-card and never focus sidebar/canvas controls.
+	for i := 0; i < 20; i++ {
+		if tester.Focused("设置") || tester.Focused("折叠侧边栏") || tester.Focused("视图样式：卡片树") {
+			t.Fatalf("Tab step %d escaped Settings modal to background control", i)
+		}
+		tester.Key(0, ui.KeyTab)
+		tester.Frame()
+	}
+
+	// Pressing Escape closes Settings via OverlayShortcut and restores focus to trigger.
+	tester.Key(0, ui.KeyEscape)
+	settleFrames(tester, 400*time.Millisecond)
+	if app.preferencesOpen {
+		t.Fatal("expected Escape to close desktop Settings modal")
+	}
+	if app.activeOverlayDepth != 0 {
+		t.Fatalf("expected activeOverlayDepth=0 after Escape, got %d", app.activeOverlayDepth)
+	}
+	if !tester.Focused("设置") {
+		t.Fatal("expected focus restored to sidebar 设置 button after closing desktop Settings")
+	}
+
+	// Wide empty-state layout uses the same root ui.Overlay().Modal() host.
+	app.setLibrary(notebook.Library{}, "")
+	app.notify()
+	settleFrames(tester, 400*time.Millisecond)
+
+	app.openPreferences()
+	settleFrames(tester, 400*time.Millisecond)
+	if !app.preferencesOpen || app.activeOverlayDepth == 0 {
+		t.Fatalf("expected empty-state desktop Settings in root overlay, open=%v depth=%d", app.preferencesOpen, app.activeOverlayDepth)
+	}
+	tester.Key(0, ui.KeyTab)
+	tester.Frame()
+	tester.Key(0, ui.KeyEscape)
+	settleFrames(tester, 400*time.Millisecond)
+	if app.preferencesOpen || app.activeOverlayDepth != 0 {
+		t.Fatalf("expected Escape to close empty-state Settings cleanly, open=%v depth=%d", app.preferencesOpen, app.activeOverlayDepth)
+	}
+
+	assertReactiveClean(t, tester)
+}
+
+func TestSettingsPreviewModalGuards(t *testing.T) {
+	openers := []struct {
+		name string
+		fn   func(*workspace)
+	}{
+		{"openPreferences", (*workspace).openPreferences},
+		{"openPreferencesAtStorage", (*workspace).openPreferencesAtStorage},
+		{"openPreferencesAtUpdate", (*workspace).openPreferencesAtUpdate},
+	}
+
+	for _, tc := range openers {
+		t.Run(tc.name+"/imagePreview", func(t *testing.T) {
+			app := &workspace{preview: "img-1.png"}
+			tc.fn(app)
+			if app.preferencesOpen {
+				t.Fatalf("%s opened Settings while image preview was active", tc.name)
+			}
+		})
+		t.Run(tc.name+"/figraPreview", func(t *testing.T) {
+			app := &workspace{figraPreview: "figra-spec"}
+			tc.fn(app)
+			if app.preferencesOpen {
+				t.Fatalf("%s opened Settings while Figra preview was active", tc.name)
+			}
+		})
+		t.Run(tc.name+"/editing", func(t *testing.T) {
+			app := &workspace{editMode: editNote}
+			tc.fn(app)
+			if app.preferencesOpen {
+				t.Fatalf("%s opened Settings while editing", tc.name)
+			}
+		})
 	}
 }
