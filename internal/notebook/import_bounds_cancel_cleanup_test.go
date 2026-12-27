@@ -763,4 +763,135 @@ func TestImportCommitBoundaryCancellationCleansUpWithoutPersisting(t *testing.T)
 			t.Fatalf("expected no leaked in-flight lock for %s", docID)
 		}
 	})
+
+	t.Run("Store.importFile cancel preserves live-shard referenced media and cleans unreferenced new media", func(t *testing.T) {
+		sharedImg := makePNG(t, 12, 12, 71)
+		newOnlyImg := makePNG(t, 14, 14, 72)
+		sharedImgName := fmt.Sprintf("%x.png", sha256.Sum256(sharedImg))
+		newOnlyImgName := fmt.Sprintf("%x.png", sha256.Sum256(newOnlyImg))
+
+		seedDBPath := filepath.Join(tmp, "seed-live-media.marginnotes")
+		createTestMultiTopicMediaMarginDB(t, seedDBPath, []testTopicMediaSpec{
+			{topicID: "topic-live-media", topicTitle: "Live Book", noteTitle: "Live Note", image: sharedImg},
+		})
+		cancelDBPath := filepath.Join(tmp, "cancel-live-media.marginnotes")
+		createTestMultiTopicMediaMarginDB(t, cancelDBPath, []testTopicMediaSpec{
+			{topicID: "topic-live-media", topicTitle: "Live Book", noteTitle: "Live Note", image: sharedImg},
+			{topicID: "topic-new-media", topicTitle: "New Book", noteTitle: "New Note", image: newOnlyImg},
+		})
+
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(seedDBPath); err != nil {
+			t.Fatalf("seed import failed: %v", err)
+		}
+		// Remove sharedImg from media/ so the subsequent import's sink marks it
+		// as newly created while the live shard on disk still references it.
+		if err := os.Remove(store.MediaPath(sharedImgName)); err != nil {
+			t.Fatalf("remove seeded media failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		store.mu.Lock()
+		done := make(chan error, 1)
+		go func() {
+			_, impErr := store.ImportWithOptions(cancelDBPath, ImportOptions{Ctx: ctx})
+			done <- impErr
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			_, errShared := os.Stat(store.MediaPath(sharedImgName))
+			_, errNew := os.Stat(store.MediaPath(newOnlyImgName))
+			if errShared == nil && errNew == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				store.mu.Unlock()
+				t.Fatal("timed out waiting for media sink to stage shared and new media before s.mu.Lock")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		store.mu.Unlock()
+
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from Store.importFile, got: %v", err)
+		}
+		if _, err := os.Stat(store.MediaPath(sharedImgName)); err != nil {
+			t.Fatalf("expected live-shard referenced media %s preserved on cancel, err=%v", sharedImgName, err)
+		}
+		if _, err := os.Stat(store.MediaPath(newOnlyImgName)); !os.IsNotExist(err) {
+			t.Fatalf("expected unreferenced new media %s removed on cancel, stat err=%v", newOnlyImgName, err)
+		}
+		if store.isInFlightMedia(sharedImgName) || store.isInFlightMedia(newOnlyImgName) {
+			t.Fatalf("expected in-flight media locks released after cancel")
+		}
+	})
+
+	t.Run("Store.importFile cancel fails closed when reading live shards fails", func(t *testing.T) {
+		sharedImg := makePNG(t, 12, 12, 81)
+		newOnlyImg := makePNG(t, 14, 14, 82)
+		sharedImgName := fmt.Sprintf("%x.png", sha256.Sum256(sharedImg))
+		newOnlyImgName := fmt.Sprintf("%x.png", sha256.Sum256(newOnlyImg))
+
+		seedDBPath := filepath.Join(tmp, "seed-failclosed-media.marginnotes")
+		createTestMultiTopicMediaMarginDB(t, seedDBPath, []testTopicMediaSpec{
+			{topicID: "topic-fc-live", topicTitle: "Live Book", noteTitle: "Live Note", image: sharedImg},
+		})
+		cancelDBPath := filepath.Join(tmp, "cancel-failclosed-media.marginnotes")
+		createTestMultiTopicMediaMarginDB(t, cancelDBPath, []testTopicMediaSpec{
+			{topicID: "topic-fc-live", topicTitle: "Live Book", noteTitle: "Live Note", image: sharedImg},
+			{topicID: "topic-fc-new", topicTitle: "New Book", noteTitle: "New Note", image: newOnlyImg},
+		})
+
+		store := NewStore(filepath.Join(t.TempDir(), "store"))
+		if _, err := store.Import(seedDBPath); err != nil {
+			t.Fatalf("seed import failed: %v", err)
+		}
+		if err := os.Remove(store.MediaPath(sharedImgName)); err != nil {
+			t.Fatalf("remove seeded media failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		store.mu.Lock()
+		done := make(chan error, 1)
+		go func() {
+			_, impErr := store.ImportWithOptions(cancelDBPath, ImportOptions{Ctx: ctx})
+			done <- impErr
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			_, errShared := os.Stat(store.MediaPath(sharedImgName))
+			_, errNew := os.Stat(store.MediaPath(newOnlyImgName))
+			if errShared == nil && errNew == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				store.mu.Unlock()
+				t.Fatal("timed out waiting for media sink to stage media before s.mu.Lock")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Corrupt index.json so live shard reading fails during cancel cleanup.
+		if err := os.WriteFile(store.indexPath(), []byte("{corrupt json"), 0600); err != nil {
+			store.mu.Unlock()
+			t.Fatal(err)
+		}
+		cancel()
+		store.mu.Unlock()
+
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from Store.importFile, got: %v", err)
+		}
+		if _, err := os.Stat(store.MediaPath(sharedImgName)); err != nil {
+			t.Fatalf("expected fail-closed cancel to preserve %s, err=%v", sharedImgName, err)
+		}
+		if _, err := os.Stat(store.MediaPath(newOnlyImgName)); err != nil {
+			t.Fatalf("expected fail-closed cancel to preserve %s, err=%v", newOnlyImgName, err)
+		}
+		if store.isInFlightMedia(sharedImgName) || store.isInFlightMedia(newOnlyImgName) {
+			t.Fatalf("expected in-flight media locks released after fail-closed cancel")
+		}
+	})
 }

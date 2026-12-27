@@ -464,14 +464,17 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	if opts.Ctx != nil {
 		if err := opts.Ctx.Err(); err != nil {
 			releaseDocs()
-			var liveBooks []Book
-			if len(createdDocIDs) > 0 {
+			if len(createdDocIDs) > 0 || sink.hasCreated() {
 				if _, lib, readErr := s.readIndexAndLibraryLocked(); readErr == nil {
-					liveBooks = lib.Books
+					s.cleanupCreatedDocuments(createdDocIDs, lib.Books)
+					sink.finalize(referencedMedia(lib.Books))
+				} else {
+					// Fail-closed: preserve written media when live shards cannot be read.
+					sink.release()
 				}
+			} else {
+				sink.release()
 			}
-			s.cleanupCreatedDocuments(createdDocIDs, liveBooks)
-			sink.cleanup()
 			return ImportResult{}, err
 		}
 	}
@@ -571,7 +574,7 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 			if err := opts.Ctx.Err(); err != nil {
 				releaseDocs()
 				s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
-				sink.cleanup()
+				sink.finalize(referencedMedia(persistedBooks))
 				return ImportResult{}, err
 			}
 		}
@@ -2073,6 +2076,26 @@ func (w *storeMediaSink) finalize(referenced map[string]bool) {
 
 func (w *storeMediaSink) cleanup() {
 	w.finalize(nil)
+}
+
+// release marks the sink finalized and releases all in-flight media pins
+// without removing any files (fail-closed when live shard references cannot
+// be determined).
+func (w *storeMediaSink) release() {
+	w.mu.Lock()
+	if w.finalized {
+		w.mu.Unlock()
+		return
+	}
+	w.finalized = true
+	seen := w.seen
+	w.seen = nil
+	w.created = nil
+	w.mu.Unlock()
+
+	for name := range seen {
+		w.store.releaseInFlightMedia(name)
+	}
 }
 
 func (s *Store) gcMedia(books []Book) {
