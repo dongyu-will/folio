@@ -216,12 +216,19 @@ func (a *workspace) outlineRowItems(animateThreshold int) []outlineRowItem {
 	return out
 }
 
-func (a *workspace) outlineView(p palette, width float32) {
-	padX := float32(28)
-	if width < 520 {
-		padX = 14
-	}
-	streamW := min(800, max(240, width-2*padX))
+func (a *workspace) outlineView(p palette, widthFn func() float32) {
+	a.outlineViewMounts++
+	padXMemo := ui.NewMemo(func() float32 {
+		if widthFn() < 520 {
+			return 14
+		}
+		return 28
+	})
+	streamWMemo := ui.NewMemo(func() float32 {
+		w := widthFn()
+		padX := padXMemo.Get()
+		return min(800, max(240, w-2*padX))
+	})
 
 	itemsMemo := ui.NewMemoFunc(func() []outlineRowItem {
 		a.trackUI()
@@ -245,7 +252,7 @@ func (a *workspace) outlineView(p palette, width float32) {
 		ui.Show(func() bool { return len(itemsMemo.Get()) == 0 }, func() {
 			ui.Dynamic(func() {
 				a.trackUI()
-				ui.Box().Style(s.Width(streamW), s.Padding(28), s.Radius(12), s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.rule), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Box().Style(s.Width(func() s.Length { return s.Px(streamWMemo.Get()) }), s.Padding(28), s.Radius(12), s.Background(p.surface), s.BorderWidth(1), s.BorderColor(p.rule), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 					switch {
 					case a.hasActiveFilter() || strings.TrimSpace(a.query) != "":
 						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
@@ -303,11 +310,11 @@ func (a *workspace) outlineView(p palette, width float32) {
 				a.notify()
 			})
 			list := ui.List(itemsMemo, func(it outlineRowItem) string { return it.id }, func(it outlineRowItem, _ ui.ListRow) {
-				a.outlineCard(p, outlineItem{id: it.id, depth: it.depth}, streamW, it.animate, isSelected, mediaRevMemo)
+				a.outlineCard(p, outlineItem{id: it.id, depth: it.depth}, streamWMemo.Get, padXMemo.Get, it.animate, isSelected, mediaRevMemo)
 			}).
 				EstimatedRowHeight(110).
 				Overscan(4).
-				RowStyle(s.Of(s.Align(s.Center), s.Padding(0, padX, 10, padX))).
+				RowStyle(s.Of(s.Align(s.Center), s.Padding(0, 0, 10, 0))).
 				Select(outlineSelSig).
 				MenuKeepsSelection().
 				SelectionColor(s.RGBA(0, 0, 0, 0)).
@@ -340,7 +347,7 @@ func (a *workspace) outlineView(p palette, width float32) {
 	})
 }
 
-func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, animateRow bool, isSelected *ui.Selector[string], mediaRev *ui.Memo[uint64]) {
+func (a *workspace) outlineCard(p palette, item outlineItem, streamWFn, padXFn func() float32, animateRow bool, isSelected *ui.Selector[string], mediaRev *ui.Memo[uint64]) {
 	n := a.tree.notes[item.id]
 	title := noteTitle(n)
 	rawTitle := strings.TrimSpace(n.Title)
@@ -360,7 +367,11 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 	if animateRow && !a.reciteMode {
 		rowAnim = trPanelSlideV
 	}
-	ui.Row().Key("orow-"+item.id).Style(s.Width(streamW), s.NoShrink(true), s.Padding(0, 0, 0, indent), s.Gap(8), s.Align(s.Stretch), rowAnim).Children(func() {
+	ui.Row().Key("orow-"+item.id).Style(
+		s.Width(func() s.Length { return s.Px(streamWFn()) }),
+		s.Margin(func() s.Edges { return s.Pad(0, padXFn()) }),
+		s.NoShrink(true), s.Padding(0, 0, 0, indent), s.Gap(8), s.Align(s.Stretch), rowAnim,
+	).Children(func() {
 		if item.depth > 0 {
 			baseRail := ct.accent.Alpha(.45)
 			if !ct.tinted {
@@ -382,7 +393,10 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 		if !hasBody {
 			cardBg = ct.headerBg
 		}
-		cardW := max(180, streamW-indent-10)
+		imgMaxWMemo := ui.NewMemo(func() float32 {
+			cardW := max(180, streamWFn()-indent-10)
+			return max(140, cardW-44)
+		})
 		idleShadow := s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: -1, Color: p.shadowSoft})
 		selShadow := s.Shadow(
 			s.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: .85, Color: p.accent},
@@ -514,7 +528,6 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 			if hasBody {
 				ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(ct.border.Alpha(.45)))
 				renderBody := func() {
-					imgMaxW := max(140, cardW-44)
 					ui.Column().Key("obody-"+item.id).Style(s.Width(s.Fill), s.Gap(10), s.Padding(12, 16, 14), trCrossfade).HighlightText(a.newSearchHighlight(p)).Children(func() {
 						renderOutlineImg := func(ref string) bool {
 							if ref == "" {
@@ -523,19 +536,23 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 							render := func() {
 								iw, ih, settled := a.imageDimsState(ref)
 								if !settled {
-									a.loadingMediaPlaceholder(p, ref, "oimg-load-", imgMaxW)
+									a.loadingMediaPlaceholder(p, ref, "oimg-load-", ui.Untrack(imgMaxWMemo.Get))
 									return
 								}
 								if iw <= 0 || ih <= 0 {
 									a.brokenMediaPlaceholder(p, ref, "oimg-err-")
 									return
 								}
-								dispW := min(imgMaxW, float32(iw))
-								dispH := max(16, dispW*float32(ih)/float32(max(1, iw)))
-								if dispH > 340 {
-									dispH = 340
-									dispW = max(16, dispH*float32(iw)/float32(max(1, ih)))
-								}
+								type imgDims struct{ w, h float32 }
+								dispDims := ui.NewMemo(func() imgDims {
+									dispW := min(imgMaxWMemo.Get(), float32(iw))
+									dispH := max(16, dispW*float32(ih)/float32(max(1, iw)))
+									if dispH > 340 {
+										dispH = 340
+										dispW = max(16, dispH*float32(iw)/float32(max(1, ih)))
+									}
+									return imgDims{w: dispW, h: dispH}
+								})
 								ui.ButtonBase().Key("oimg-"+ref).Style(
 									s.AlignSelf(s.Start), s.Radius(8), s.Padding(8),
 									s.Background(p.mediaPaper), s.BorderWidth(1), s.BorderColor(ct.border.Alpha(.5)),
@@ -548,7 +565,10 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 									a.preview = ref
 									a.notify()
 								}).Children(func() {
-									ui.Box().Style(s.Width(dispW), s.Height(dispH)).Draw(func(pr *ui.Painter, rect ui.Rect) {
+									ui.Box().Style(
+										s.Width(func() s.Length { return s.Px(dispDims.Get().w) }),
+										s.Height(func() s.Length { return s.Px(dispDims.Get().h) }),
+									).Draw(func(pr *ui.Painter, rect ui.Rect) {
 										a.paintMediaThumbnail(pr, rect, ref, p)
 									})
 								})
@@ -567,7 +587,7 @@ func (a *workspace) outlineCard(p palette, item outlineItem, streamW float32, an
 							renderOutlineImg(n.Clip)
 						}
 						useBlocks := n.BlocksCoverBody(bodyText)
-						opts := richRenderOpts{maxWidth: imgMaxW, onOpenFigra: a.openFigraPreview, onCopy: a.copyText}
+						opts := richRenderOpts{maxWidth: ui.Untrack(imgMaxWMemo.Get), onOpenFigra: a.openFigraPreview, onCopy: a.copyText}
 						if !useBlocks && bodyText != "" {
 							renderNoteRichText(p, bodyText, 13.5, 1.62, true, opts)
 						}
