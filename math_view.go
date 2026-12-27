@@ -795,6 +795,8 @@ func screenToFigraCoords(localX, localY float32, stageBounds ui.Rect, fig mathfm
 	return float64(localX-ox) / float64(sc), float64(localY-oy) / float64(sc), sc, true
 }
 
+var newFigraSessionWorker = mathfmt.NewSessionWorker
+
 func (a *workspace) figraPreviewView(
 	getDims func() (float32, float32, bool),
 	dsl string,
@@ -862,20 +864,63 @@ func (a *workspace) figraPreviewView(
 	}
 
 	c := ui.Current()
-	worker := mathfmt.NewSessionWorker(dsl, initDark, initFigPal, func(resp mathfmt.SessionResp, fromReset bool) {
-		if closed.Load() || c == nil {
+	var (
+		worker     *mathfmt.SessionWorker
+		sessionGen uint64
+	)
+	spawnWorker := func(isDark bool) {
+		if closed.Load() {
 			return
 		}
-		c.Post(func() {
-			if closed.Load() {
+		if worker != nil {
+			worker.Close()
+			worker = nil
+		}
+		sessionGen++
+		gen := sessionGen
+		syncedDark = isDark
+		pal := light
+		if isDark {
+			pal = dark
+		}
+		worker = newFigraSessionWorker(dsl, isDark, figraPalette(pal), func(resp mathfmt.SessionResp, fromReset bool) {
+			if closed.Load() || c == nil {
 				return
 			}
-			applyResp(resp, fromReset)
+			c.Post(func() {
+				if closed.Load() || gen != sessionGen {
+					return
+				}
+				applyResp(resp, fromReset)
+			})
 		})
-	})
+	}
+	retrySession := func() {
+		if closed.Load() {
+			return
+		}
+		if worker != nil {
+			worker.Close()
+			worker = nil
+		}
+		sessionReadySig.Set(false)
+		sessionActiveSig.Set(false)
+		stateSig.Set(mathfmt.SessionState{})
+		renderSig.Set(mathfmt.FigraRender{Width: estW, Height: estH})
+		renderRev.Update(func(v int) int { return v + 1 })
+		isDark := ui.Untrack(func() bool {
+			_, _, d := getDims()
+			return d
+		})
+		spawnWorker(isDark)
+	}
+	spawnWorker(initDark)
 	ui.OnCleanup(func() {
 		closed.Store(true)
-		worker.Close()
+		if worker != nil {
+			worker.Close()
+			worker = nil
+		}
 	})
 
 	ui.Watch(renderRev.Get, func(_, _ int) {
@@ -1035,7 +1080,7 @@ func (a *workspace) figraPreviewView(
 					canReset: st.CanReset,
 					ready:    sessionActiveSig.Get(),
 					touch:    a.touchUI(),
-					narrow:   w < 500,
+					narrow:   w < 700,
 				}
 			})
 			ui.Dynamic(func() {
@@ -1050,10 +1095,9 @@ func (a *workspace) figraPreviewView(
 				}
 				st := mathfmt.SessionState{Has3D: bk.has3D, HasInteractivePoints: bk.hasPts}
 				ui.Row().Style(s.Height(52), s.Width(s.Fill), s.Padding(0, 16, 0, 16), s.Gap(8), s.Align(s.Center), s.Background(p.surface)).Children(func() {
-					pillButton(p, "返回", icArrowLeft, true, false, onClose)
-					ui.Text("Figra 图表").Style(s.FontSize(13.5), s.FontWeight(650), s.TextColor(p.ink), s.SingleLine(true))
+					ui.Text("Figra 图表").Style(s.FontSize(13.5), s.FontWeight(650), s.TextColor(p.ink), s.SingleLine(true), s.MinWidth(0), s.Shrink(1), s.Ellipsis("…"))
 					if !bk.narrow {
-						ui.Text("· "+figraStageHint(st, bk.touch)).Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true))
+						ui.Text("· "+figraStageHint(st, bk.touch)).Style(s.FontSize(12), s.TextColor(p.quiet), s.SingleLine(true), s.MinWidth(0), s.Shrink(1), s.Ellipsis("…"))
 					}
 					ui.Box().Style(s.Grow(1), s.MinWidth(0))
 					designToolbarButton(p, icMinus, "缩小图表", btnSz, false, !bk.ready, func() {
@@ -1062,7 +1106,11 @@ func (a *workspace) figraPreviewView(
 					designToolbarButton(p, icPlus, "放大图表", btnSz, false, !bk.ready, func() {
 						doZoomCenter(1.2)
 					})
-					pillButton(p, "重置视角", icUpdateRefresh, false, !bk.canReset || !bk.ready, doReset)
+					if bk.narrow {
+						designToolbarButton(p, icUpdateRefresh, "重置视角", btnSz, false, !bk.canReset || !bk.ready, doReset)
+					} else {
+						pillButton(p, "重置视角", icUpdateRefresh, false, !bk.canReset || !bk.ready, doReset)
+					}
 					iconButton(p, icClose, "关闭图表预览", false, false, onClose)
 				})
 				horizontalRule(p)
@@ -1082,7 +1130,9 @@ func (a *workspace) figraPreviewView(
 				s.Background(func() s.Color { return paletteNow().surface }),
 				s.BorderWidth(1),
 				s.BorderColor(func() s.Color { return paletteNow().rule }),
-				s.Shadow(s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -8, Color: initPal.modalShadow}),
+				s.Dynamic(func() s.Attr {
+					return s.Shadow(s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -8, Color: paletteNow().modalShadow})
+				}),
 				trModalCard,
 			).Children(func() {
 				stageBox := ui.Box().Key("figra-interactive-canvas").Style(s.Dynamic(func() s.Attr {
@@ -1220,10 +1270,15 @@ func (a *workspace) figraPreviewView(
 							e := fig.Errors[0]
 							msg = fmt.Sprintf("第 %d 行：%s", e.Line, e.Message)
 						}
-						ui.Column().Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Padding(16), s.Gap(6), s.Justify(s.Center)).Children(func() {
+						ui.Column().Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Padding(16), s.Gap(6), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							ui.Text(title).Style(s.FontSize(14), s.FontWeight(650), s.TextColor(p.danger))
 							if msg != "" {
 								ui.Text(msg).Style(s.FontSize(13), s.TextColor(p.secondary))
+							}
+							if fig.RuntimeErr != "" {
+								ui.Row().Style(s.Margin(6, 0, 0, 0), s.Align(s.Center)).Children(func() {
+									primaryButton(p, "重试", icUpdateRefresh, false, retrySession)
+								})
 							}
 						})
 					})

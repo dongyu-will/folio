@@ -2598,3 +2598,95 @@ func TestBatch1EditorSafetyTagsClipHTMLAndMoreMenu(t *testing.T) {
 
 	assertReactiveClean(t, tester)
 }
+
+func TestFigraModalBlocksGlobalShortcuts(t *testing.T) {
+	const dsl = "size 540 360\nrange x -4..4 y -4..4\nf(x) = x^2\npoint P = (1, 1)\nstep 1 \"曲线\" focus=f\nstep 2 \"点\" focus=P"
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "figra-shortcuts-book",
+		Title: "快捷键拦截测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{ID: "n1", Title: "图", Body: "```figra\n" + dsl + "\n```"}},
+		Documents: []notebook.Document{
+			{ID: "doc1", Title: "讲义"},
+		},
+	}
+	app := &workspace{store: store}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.setPDFDocument("doc1")
+	app.mode = splitMode
+	pageImg := image.NewRGBA(image.Rect(0, 0, 400, 600))
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {light: bmp, night: bmp, count: 5},
+		{"doc1", 1}: {light: bmp, night: bmp, count: 5},
+	}
+	app.pdf.counts = map[string]int{"doc1": 5}
+	app.selected = "n1"
+	app.page = browse
+	app.openFigraPreview(dsl)
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	defer tester.Close()
+	tester.Frame()
+	waitTester(t, tester, "Figra preview ready for shortcut test", func() bool {
+		return accessEnabled(tester, "放大图表")
+	})
+
+	initSidebar := app.settings.SidebarCollapsed
+	initScale := app.scale
+	initPDFPage := app.pdf.page
+
+	fire := func(id string) {
+		ks := app.shortcutFor(id)
+		if ks.Key != 0 {
+			tester.Key(ks.Mods, ks.Key)
+			tester.Frame()
+		}
+	}
+
+	fire(scCommandPalette)
+	if app.commandPaletteOpen {
+		t.Fatal("command palette shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scOpenSettings)
+	if app.preferencesOpen {
+		t.Fatal("settings shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scToggleSidebar)
+	if app.settings.SidebarCollapsed != initSidebar {
+		t.Fatal("sidebar toggle shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scSearchNotes)
+	if app.pdf.searchOpen {
+		t.Fatal("search shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scToggleRecite)
+	if app.reciteMode {
+		t.Fatal("recite mode shortcut must stay blocked while Figra modal is open")
+	}
+	fire(scZoomIn)
+	fire(scZoomOut)
+	if app.scale != initScale {
+		t.Fatalf("canvas zoom shortcut must stay blocked while Figra modal is open: got %g want %g", app.scale, initScale)
+	}
+	fire(scNextPage)
+	if app.pdf.page != initPDFPage {
+		t.Fatalf("PDF next page shortcut must stay blocked while Figra modal is open: got %d want %d", app.pdf.page, initPDFPage)
+	}
+
+	// Modal step shortcut (KeyRight) still works while open.
+	tester.Key(0, ui.KeyRight)
+	waitTester(t, tester, "Figra step 1 via KeyRight", func() bool {
+		return tester.HasText("步骤 1 / 2 · 曲线")
+	})
+
+	// Escape still closes Figra modal.
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if app.figraPreview != "" {
+		t.Fatalf("expected Escape to close Figra modal, got %q", app.figraPreview)
+	}
+
+	assertReactiveClean(t, tester)
+}
