@@ -775,11 +775,13 @@ func (a *workspace) measureCard(n notebook.Note, fixedWidth float32, depth int, 
 	bodyText := noteCardText(n)
 	imgs := noteCardImages(n)
 	hasPage := n.Page != nil && *n.Page > 0
+	hasLinks := a.tree.totalLinkCount(n.ID) > 0
 	hasDocs := len(a.tree.book.Documents) > 0
 	pageReserve := float32(46)
 	if hasDocs {
 		pageReserve = 56
 	}
+	linkReserve := float32(34)
 	isHeading := !noHeader && bodyText == "" && len(imgs) == 0
 
 	if isHeading {
@@ -799,11 +801,17 @@ func (a *workspace) measureCard(n notebook.Note, fixedWidth float32, depth int, 
 			if hasPage {
 				extra += pageReserve
 			}
+			if hasLinks {
+				extra += linkReserve
+			}
 			w = clamp(estimateTextWidth(displayTitle, 13.5)+extra, minW, maxW)
 		}
 		titleAvail := max(60, w-26)
 		if hasPage {
 			titleAvail = max(60, titleAvail-pageReserve)
+		}
+		if hasLinks {
+			titleAvail = max(60, titleAvail-linkReserve)
 		}
 		if hasKids && depth > 0 {
 			titleAvail = max(60, titleAvail-40)
@@ -824,10 +832,13 @@ func (a *workspace) measureCard(n notebook.Note, fixedWidth float32, depth int, 
 
 	var h float32
 	if !noHeader {
-		if title != "" || hasPage {
+		if title != "" || hasPage || hasLinks {
 			titleAvail := innerW
 			if hasPage {
-				titleAvail = max(70, innerW-pageReserve)
+				titleAvail = max(70, titleAvail-pageReserve)
+			}
+			if hasLinks {
+				titleAvail = max(70, titleAvail-linkReserve)
 			}
 			if hasKids && depth > 0 {
 				titleAvail = max(70, titleAvail-40)
