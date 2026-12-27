@@ -157,6 +157,7 @@ func (a *workspace) view() {
 			drawActive   bool
 			cardMenu     bool
 			hasBook      bool
+			hasDoc       bool
 			wide         bool
 			mode         workspaceMode
 			layout       string
@@ -180,6 +181,7 @@ func (a *workspace) view() {
 				drawActive:   a.drawing.tool != panTool,
 				cardMenu:     a.cardMenuOpen,
 				hasBook:      a.bookID != "",
+				hasDoc:       a.pdf.document != "",
 				wide:         wide,
 				mode:         a.mode,
 				layout:       a.settings.LayoutMode(),
@@ -305,11 +307,13 @@ func (a *workspace) view() {
 						a.setPDFPage(a.pdf.page + 1)
 					})
 				}
-				if k.mode == pdfMode {
+				switch zoomShortcutTargetFor(k.mode, k.layout, k.hasDoc) {
+				case zoomTargetPDF:
 					bindShortcut(a.shortcutFor(scZoomIn), func() { a.zoomPDF(1.18) })
 					bindShortcut(a.shortcutFor(scZoomOut), func() { a.zoomPDF(1 / 1.18) })
 					bindShortcut(a.shortcutFor(scZoomFit), func() { a.zoomPDF(0) })
-				} else if k.layout != notebook.LayoutOutline {
+					bindShortcut(a.shortcutFor(scZoomReset), func() { a.zoomPDF(-1) })
+				case zoomTargetCanvas:
 					bindShortcut(a.shortcutFor(scZoomIn), func() {
 						a.zoomAt(a.scale*1.18, a.canvasWidth/2, a.canvasHeight/2)
 					})
