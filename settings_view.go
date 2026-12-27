@@ -67,6 +67,7 @@ func (a *workspace) openPreferences() {
 		a.page = browse
 	}
 	a.settingsStorageHandled = a.settingsStorageReq
+	a.settingsBookHandled = a.settingsBookReq
 	a.settingsUpdateHandled = a.settingsUpdateReq
 	a.preferencesOpen = true
 	if a.settingsScroll != nil {
@@ -80,9 +81,22 @@ func (a *workspace) openPreferencesAtStorage() {
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
+	a.settingsBookHandled = a.settingsBookReq
 	a.settingsUpdateHandled = a.settingsUpdateReq
 	a.preferencesOpen = true
 	a.settingsStorageReq++
+	a.refreshStorageBytes()
+	a.notify()
+}
+
+func (a *workspace) openPreferencesAtBook() {
+	if !a.lastViewWide && a.page == libraryScreen {
+		a.page = browse
+	}
+	a.settingsStorageHandled = a.settingsStorageReq
+	a.settingsUpdateHandled = a.settingsUpdateReq
+	a.preferencesOpen = true
+	a.settingsBookReq++
 	a.refreshStorageBytes()
 	a.notify()
 }
@@ -92,6 +106,7 @@ func (a *workspace) openPreferencesAtUpdate() {
 		a.page = browse
 	}
 	a.settingsStorageHandled = a.settingsStorageReq
+	a.settingsBookHandled = a.settingsBookReq
 	a.preferencesOpen = true
 	a.settingsUpdateReq++
 	a.refreshStorageBytes()
@@ -695,7 +710,55 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 }
 
 func (a *workspace) bookSettings(p palette, compact bool) {
-	settingGroup(p, icBook, "笔记本管理", func() {
+	btnH := settingButtonHeight(a.touchUI())
+	titleSig := ui.NewSignal(a.tree.book.Title)
+	ui.Watch(func() string {
+		a.trackUI()
+		return a.bookID + "\x00" + a.tree.book.Title
+	}, func(_, _ string) {
+		if titleSig.Peek() != a.tree.book.Title {
+			titleSig.Set(a.tree.book.Title)
+		}
+	})
+	canSave := func() bool {
+		a.trackUI()
+		trimmed := strings.TrimSpace(titleSig.Get())
+		return !a.busy && !a.editing() && a.bookID != "" && trimmed != "" && trimmed != a.tree.book.Title
+	}
+	submitRename := func() {
+		trimmed := strings.TrimSpace(titleSig.Peek())
+		if a.busy || a.editing() || a.bookID == "" || trimmed == "" || trimmed == a.tree.book.Title {
+			return
+		}
+		a.renameBook(trimmed)
+	}
+	group := settingGroup(p, icBook, "笔记本管理", func() {
+		settingRow(p, compact, "笔记本名称", "修改当前笔记本的显示名称", func() {
+			rowStyle := style.Of(style.Gap(8), style.Align(style.Center), style.NoShrink(true))
+			inputWidth := style.Width(176)
+			if compact {
+				rowStyle = style.Of(style.Width(style.Fill), style.Gap(8), style.Align(style.Center))
+				inputWidth = style.Of(style.Grow(1), style.MinWidth(0))
+			}
+			ui.Row().Style(rowStyle).Children(func() {
+				ui.TextInput(titleSig).Placeholder("输入笔记本名称").OnSubmit(submitRename).Label("笔记本名称").
+					Style(
+						inputWidth, style.Height(btnH), style.MinHeight(0), style.Radius(8),
+						style.Padding(0, 10, 0, 10), style.FontSize(12.5),
+						style.Background(p.inputBg), style.BorderWidth(1), style.BorderColor(p.border),
+						style.TextColor(p.ink),
+					).
+					FocusRingColor(p.accent).
+					Disabled(func() bool {
+						a.trackUI()
+						return a.busy || a.editing() || a.bookID == ""
+					})
+				a.settingButton(p, "保存", nil, false, false, submitRename).Disabled(func() bool {
+					return !canSave()
+				})
+			})
+		})
+		horizontalRule(p)
 		bookTitle := func() string {
 			a.trackUI()
 			if a.tree.book.Title != "" {
@@ -719,12 +782,25 @@ func (a *workspace) bookSettings(p palette, compact bool) {
 			})
 		})
 	})
+	ui.Watch(func() int {
+		a.trackUI()
+		return a.settingsBookReq
+	}, func(req, _ int) {
+		if req > a.settingsBookHandled && group.Valid() {
+			a.settingsBookHandled = req
+			group.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start, NearestContainer: true})
+		}
+	})
 }
 
 func (a *workspace) renameBook(title string) {
+	trimmed := strings.TrimSpace(title)
 	bookID := a.bookID
+	if trimmed == "" || bookID == "" || a.store == nil || a.busy || a.editing() {
+		return
+	}
 	a.work(func() func() {
-		book, err := a.store.RenameBook(bookID, title)
+		book, err := a.store.RenameBook(bookID, trimmed)
 		return func() {
 			if err != nil {
 				a.showError(err)

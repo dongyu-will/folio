@@ -417,6 +417,13 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 		})
 	}
 	items = append(items, command.Item{
+		ID:       "cmd:rename-book",
+		Title:    "重命名当前笔记本",
+		Detail:   "修改当前笔记本名称",
+		Keywords: "rename book notebook title 重命名 笔记本 名称",
+		Disabled: editing || a.busy || !hasBook,
+	})
+	items = append(items, command.Item{
 		ID:       "cmd:import",
 		Title:    "导入笔记或 PDF…",
 		Detail:   "增量导入 .marginpkg、.marginnotes 或 PDF 文档",
@@ -689,6 +696,10 @@ func (a *workspace) runCommandPaletteItem(id string) {
 			next.Appearance = ""
 		}
 		a.saveSettings(next)
+	case "cmd:rename-book":
+		if !a.busy && a.bookID != "" {
+			a.openPreferencesAtBook()
+		}
 	case "cmd:import":
 		if !a.busy && a.store != nil {
 			a.chooseImport()

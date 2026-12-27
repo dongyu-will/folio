@@ -565,12 +565,49 @@ func (a *workspace) workspaceToolbar(p palette, width float32, bar workspaceBar)
 			}).Style(s.FontSize(14), s.FontWeight(650), s.TextColor(p.ink), s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1)).
 				ContentTransition(ctText)
 		}, func() {
-			ui.EditableText(bookTitleSig).Style(
-				s.FontSize(14), s.FontWeight(650), s.TextColor(p.ink), s.MinWidth(0), s.Shrink(1),
-			).Disabled(func() bool {
+			titleHovered := ui.NewSignal(false)
+			titleDisabled := func() bool {
 				a.trackUI()
 				return a.editing() || a.busy || a.bookID == ""
-			}).Tooltip("双击重命名笔记本")
+			}
+			ui.Row().Style(
+				s.Align(s.Center), s.Gap(4), s.Padding(2, 6), s.Radius(7),
+				s.MinWidth(0), s.Shrink(1),
+				s.Hover(s.Background(p.hover)),
+				s.Pressed(s.Background(p.pressed)),
+			).OnHover(func(in bool) {
+				if titleHovered.Peek() != in {
+					titleHovered.Set(in)
+				}
+			}).Children(func() {
+				ui.EditableText(bookTitleSig).Style(
+					s.FontSize(14), s.FontWeight(650), s.TextColor(p.ink), s.MinWidth(0), s.Shrink(1),
+				).Disabled(titleDisabled).Tooltip("双击重命名笔记本")
+				ui.ButtonBase().Style(
+					s.Width(22), s.Height(22), s.Radius(5),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.TextColor(p.quiet),
+					s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+					s.Pressed(s.Background(p.pressed)),
+					s.Opacity(func() float32 {
+						if touch || titleHovered.Get() {
+							return 1
+						}
+						return 0
+					}),
+					s.Focused(s.Opacity(1)),
+					touchHitSlop(touch, 44, 22),
+				).Label("重命名笔记本").Tooltip("重命名笔记本").FocusRingColor(p.accent).
+					Disabled(titleDisabled).
+					OnClick(func() {
+						if !titleDisabled() {
+							a.openPreferencesAtBook()
+						}
+					}).
+					Children(func() {
+						ui.Icon(icEdit).Style(s.Width(13), s.Height(13))
+					})
+			})
 		})
 		if !bar.tight {
 			ui.Dynamic(func() {

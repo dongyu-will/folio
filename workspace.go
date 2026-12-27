@@ -119,6 +119,8 @@ type workspace struct {
 	settingsScroll         *ui.ScrollState
 	settingsStorageReq     int
 	settingsStorageHandled int
+	settingsBookReq        int
+	settingsBookHandled    int
 	settingsUpdateReq      int
 	settingsUpdateHandled  int
 
