@@ -626,7 +626,7 @@ func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string,
 			bmp, pth := bitmap, entry.path
 			a.uiCtx.Post(func() { releaseMediaThumbnailPixels(bmp, pth) })
 		}
-		if !decodedAt.IsZero() {
+		if !decodedAt.IsZero() && !p.Preferences().ReduceMotion {
 			fadeDur := animFade.Duration
 			elapsed := p.Now().Sub(decodedAt)
 			if elapsed >= 0 && elapsed < fadeDur {

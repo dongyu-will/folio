@@ -2602,7 +2602,7 @@ func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect
 				}
 				maskKey := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
 				revealed := a.revealedMasks[maskKey]
-				prog, active := a.maskFades.progress(maskKey, paint.Now(), animFade.Duration)
+				prog, active := a.maskFades.progress(maskKey, paint.Now(), animFade.Duration, paint.Preferences().ReduceMotion)
 				if active {
 					paint.RepaintNext()
 				}

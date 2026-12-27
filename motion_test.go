@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"image"
 	"testing"
 	"time"
 
@@ -95,32 +96,32 @@ func TestFadeTrackerExpiryAndAutoPrune(t *testing.T) {
 	var ft fadeTracker
 
 	// Unstarted key returns finished opacity 1 and inactive.
-	if p, active := ft.progress("missing", t0, dur); active || p != 1 {
+	if p, active := ft.progress("missing", t0, dur, false); active || p != 1 {
 		t.Fatalf("expected (1, false) for untracked key, got (%v, %v)", p, active)
 	}
 
 	ft.start("k1", t0)
 	ft.start("k2", t0.Add(100*time.Millisecond))
 
-	p1, active1 := ft.progress("k1", t0.Add(90*time.Millisecond), dur)
+	p1, active1 := ft.progress("k1", t0.Add(90*time.Millisecond), dur, false)
 	if !active1 || p1 <= 0 || p1 >= 1 {
 		t.Fatalf("expected active mid-fade for k1, got (%v, %v)", p1, active1)
 	}
 
 	// k1 expires at t0 + 180ms and is pruned; k2 remains active.
-	p1Done, active1Done := ft.progress("k1", t0.Add(dur), dur)
+	p1Done, active1Done := ft.progress("k1", t0.Add(dur), dur, false)
 	if active1Done || p1Done != 1 {
 		t.Fatalf("expected k1 elapsed to return (1, false), got (%v, %v)", p1Done, active1Done)
 	}
 	if _, exists := ft.starts["k1"]; exists {
 		t.Fatal("expected k1 to be auto-pruned once elapsed")
 	}
-	if _, active2 := ft.progress("k2", t0.Add(dur), dur); !active2 {
+	if _, active2 := ft.progress("k2", t0.Add(dur), dur, false); !active2 {
 		t.Fatal("expected k2 to remain active at 180ms")
 	}
 
 	// k2 expires at t0 + 280ms.
-	if p2, active2 := ft.progress("k2", t0.Add(280*time.Millisecond), dur); active2 || p2 != 1 {
+	if p2, active2 := ft.progress("k2", t0.Add(280*time.Millisecond), dur, false); active2 || p2 != 1 {
 		t.Fatalf("expected k2 elapsed to return (1, false), got (%v, %v)", p2, active2)
 	}
 	if len(ft.starts) != 0 {
@@ -132,12 +133,137 @@ func TestFadeTrackerExpiryAndAutoPrune(t *testing.T) {
 		ft.start(fmt.Sprintf("stale-%d", i), t0)
 	}
 	ft.start("fresh", t0.Add(300*time.Millisecond))
-	if _, active := ft.progress("fresh", t0.Add(320*time.Millisecond), dur); !active {
+	if _, active := ft.progress("fresh", t0.Add(320*time.Millisecond), dur, false); !active {
 		t.Fatal("expected fresh key to be active")
 	}
 	if len(ft.starts) != 1 {
 		t.Fatalf("expected stale keys to auto-prune leaving only fresh, got %d keys", len(ft.starts))
 	}
+}
+
+func TestFadeTrackerReduceMotion(t *testing.T) {
+	t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	const dur = 180 * time.Millisecond
+	var ft fadeTracker
+
+	ft.start("mask-1", t0)
+	p, active := ft.progress("mask-1", t0.Add(30*time.Millisecond), dur, true)
+	if active || p != 1 {
+		t.Fatalf("expected reduceMotion progress to settle immediately with (1, false), got (%v, %v)", p, active)
+	}
+	if _, exists := ft.starts["mask-1"]; exists {
+		t.Fatal("expected reduceMotion progress to remove tracked key")
+	}
+
+	// Disabling ReduceMotion later must not resume a stale fade.
+	p2, active2 := ft.progress("mask-1", t0.Add(60*time.Millisecond), dur, false)
+	if active2 || p2 != 1 {
+		t.Fatalf("expected removed key to stay settled after ReduceMotion is disabled, got (%v, %v)", p2, active2)
+	}
+}
+
+func TestCustomPaintFadesRespectReduceMotion(t *testing.T) {
+	t.Run("mediaThumbnail", func(t *testing.T) {
+		app := &workspace{store: notebook.NewStore(t.TempDir())}
+		ref := "thumb-reduce-motion.png"
+		bmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 64, 64)))
+		tick := ui.NewSignal(0)
+		var paintNow time.Time
+		view := func() {
+			ui.Dynamic(func() {
+				_ = tick.Get()
+				ui.Box().Style(style.Width(120), style.Height(120)).Draw(func(p *ui.Painter, rect ui.Rect) {
+					paintNow = p.Now()
+					app.paintMediaThumbnail(p, rect, ref, light)
+				})
+			})
+		}
+
+		tt := ui.NewTester(view, 200, 200)
+		// Capture the tester's clock, then seed a freshly decoded thumbnail.
+		tt.Frame()
+		app.media.thumbnails.putWithTime(mediaThumbnailKey{ref: ref, side: mediaThumbnailSizes[0]}, bmp, thumbnailBudget, paintNow)
+		tick.Set(1)
+
+		// Under normal motion, freshly decoded thumbnail requests animation frames until settled.
+		tt.Frame()
+		if !tt.FrameRequested() {
+			t.Fatal("expected paintMediaThumbnail to request animation frame during fade-in")
+		}
+		tt.Advance(animFade.Duration + 20*time.Millisecond)
+		if tt.FrameRequested() {
+			t.Fatal("expected paintMediaThumbnail fade-in to settle after animFade.Duration")
+		}
+
+		// Under ReduceMotion, freshly decoded thumbnail settles in one frame without requesting another frame.
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		app.media.thumbnails.putWithTime(mediaThumbnailKey{ref: ref, side: mediaThumbnailSizes[0]}, bmp, thumbnailBudget, paintNow)
+		tick.Set(2)
+		tt.Frame()
+		if tt.FrameRequested() {
+			t.Fatal("expected paintMediaThumbnail not to request animation frame under ReduceMotion")
+		}
+	})
+
+	t.Run("pdfReciteMask", func(t *testing.T) {
+		app := &workspace{store: notebook.NewStore(t.TempDir())}
+		book := notebook.Book{
+			ID:    "recite-book",
+			Title: "背诵测试",
+			Roots: []string{"n1"},
+			Notes: []notebook.Note{{
+				ID:    "n1",
+				Title: "挖空卡片",
+				MaskRects: []notebook.HighlightRect{
+					{Page: 1, X: 0.1, Y: 0.1, W: 0.4, H: 0.1},
+				},
+			}},
+		}
+		app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+		app.reciteMode = true
+		app.revealedMasks = map[string]bool{"n1:1:0": true}
+		ref := pageRef{document: "doc1", page: 0}
+		const maskKey = "n1:1:0"
+
+		tick := ui.NewSignal(0)
+		var paintNow time.Time
+		view := func() {
+			ui.Dynamic(func() {
+				_ = tick.Get()
+				ui.Box().Style(style.Width(200), style.Height(260)).Draw(func(p *ui.Painter, rect ui.Rect) {
+					paintNow = p.Now()
+					app.pdfHighlights(p, light, rect, ref, "doc1:0")
+				})
+			})
+		}
+
+		tt := ui.NewTester(view, 240, 300)
+		tt.Frame()
+
+		// Under normal motion, active mask fade schedules RepaintNext until settled.
+		app.maskFades.start(maskKey, paintNow)
+		tick.Set(1)
+		tt.Frame()
+		if !tt.FrameRequested() {
+			t.Fatal("expected pdfHighlights to request next frame while mask fade is active")
+		}
+		tt.Advance(animFade.Duration + 20*time.Millisecond)
+		if tt.FrameRequested() {
+			t.Fatal("expected pdfHighlights mask fade to settle after animFade.Duration")
+		}
+
+		// Under ReduceMotion, active mask fade settles in one frame and clears tracked key.
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		app.maskFades.start(maskKey, paintNow)
+		tick.Set(2)
+		tt.Frame()
+		if tt.FrameRequested() {
+			t.Fatal("expected pdfHighlights not to request next frame under ReduceMotion")
+		}
+		if len(app.maskFades.starts) != 0 {
+			t.Fatalf("expected maskFades key to be cleared under ReduceMotion, got %d entries", len(app.maskFades.starts))
+		}
+	})
 }
 
 func TestButtonTransitionsAndBadgeNumericSettle(t *testing.T) {
