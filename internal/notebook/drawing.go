@@ -40,11 +40,9 @@ func (s *Store) canvasPath(bookID string) string {
 
 // DrawingRecovery reports whether ReadDrawingWithRecovery salvaged a valid
 // prefix after isolating damaged checkpoint or journal files.
-// Recovered is true only on the read that performed quarantine; FromSalvage
-// remains true until a clean full-snapshot SaveDrawing replaces the drawing.
+// Recovered is true only on the read that performed quarantine.
 type DrawingRecovery struct {
 	Recovered    bool
-	FromSalvage  bool
 	DroppedCount int
 }
 
@@ -61,14 +59,12 @@ func (s *Store) ReadDrawingWithRecovery(bookID string) (Drawing, DrawingRecovery
 
 type drawingCheckpoint struct {
 	Drawing
-	Sequence  uint64 `json:"journalSequence,omitempty"`
-	Recovered bool   `json:"recovered,omitempty"`
+	Sequence uint64 `json:"journalSequence,omitempty"`
 }
 
 type drawingJournal struct {
 	sequence, checkpoint uint64
 	bytes                int64
-	recovered            bool
 }
 
 type sliceChange[T any] struct {
@@ -204,7 +200,7 @@ func (s *Store) quarantineDrawingFiles(basePath string, files []string) error {
 		return nil
 	}
 	root := filepath.Join(s.dir, "drawings", ".quarantine")
-	if err := os.MkdirAll(root, 0700); err != nil {
+	if err := s.mkdirAllSynced(root); err != nil {
 		return err
 	}
 	stem := strings.TrimSuffix(filepath.Base(basePath), ".json")
@@ -213,8 +209,27 @@ func (s *Store) quarantineDrawingFiles(basePath string, files []string) error {
 	if err != nil {
 		return err
 	}
+	var srcDirs []string
 	for _, src := range files {
-		if err := os.Rename(src, filepath.Join(destDir, filepath.Base(src))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Rename(src, filepath.Join(destDir, filepath.Base(src))); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		srcDir := filepath.Clean(filepath.Dir(src))
+		if !slices.Contains(srcDirs, srcDir) {
+			srcDirs = append(srcDirs, srcDir)
+		}
+	}
+	if err := syncDirFn(destDir); err != nil {
+		return err
+	}
+	if err := syncDirFn(root); err != nil {
+		return err
+	}
+	for _, srcDir := range srcDirs {
+		if err := syncDirFn(srcDir); err != nil {
 			return err
 		}
 	}
@@ -268,17 +283,17 @@ func (s *Store) readDrawing(path string) (Drawing, DrawingRecovery, error) {
 		if err := s.quarantineDrawingFiles(path, quarantined); err != nil {
 			return Drawing{}, DrawingRecovery{}, err
 		}
-		if err := s.writeDrawingCheckpointWithFlag(path, Drawing{}, seq, true); err != nil {
+		if err := s.writeDrawingCheckpoint(path, Drawing{}, seq); err != nil {
 			return Drawing{}, DrawingRecovery{}, err
 		}
 		if s.drawingJournals == nil {
 			s.drawingJournals = make(map[string]drawingJournal)
 		}
-		s.drawingJournals[path] = drawingJournal{sequence: seq, checkpoint: seq, recovered: true}
-		return Drawing{}, DrawingRecovery{Recovered: true, FromSalvage: true, DroppedCount: len(quarantined)}, nil
+		s.drawingJournals[path] = drawingJournal{sequence: seq, checkpoint: seq}
+		return Drawing{}, DrawingRecovery{Recovered: true, DroppedCount: len(quarantined)}, nil
 	}
 
-	state := drawingJournal{sequence: base.Sequence, checkpoint: base.Sequence, recovered: base.Recovered}
+	state := drawingJournal{sequence: base.Sequence, checkpoint: base.Sequence}
 	corruptAt := -1
 	for i, entry := range entries {
 		seq, ok := journalSequence(entry.Name())
@@ -314,21 +329,21 @@ func (s *Store) readDrawing(path string) (Drawing, DrawingRecovery, error) {
 		if err := s.quarantineDrawingFiles(path, tailFiles); err != nil {
 			return Drawing{}, DrawingRecovery{}, err
 		}
-		if err := s.writeDrawingCheckpointWithFlag(path, base.Drawing, state.sequence, true); err != nil {
+		if err := s.writeDrawingCheckpoint(path, base.Drawing, state.sequence); err != nil {
 			return Drawing{}, DrawingRecovery{}, err
 		}
-		state.checkpoint, state.bytes, state.recovered = state.sequence, 0, true
+		state.checkpoint, state.bytes = state.sequence, 0
 		if s.drawingJournals == nil {
 			s.drawingJournals = make(map[string]drawingJournal)
 		}
 		s.drawingJournals[path] = state
-		return base.Drawing, DrawingRecovery{Recovered: true, FromSalvage: true, DroppedCount: len(tailFiles)}, nil
+		return base.Drawing, DrawingRecovery{Recovered: true, DroppedCount: len(tailFiles)}, nil
 	}
 	if s.drawingJournals == nil {
 		s.drawingJournals = make(map[string]drawingJournal)
 	}
 	s.drawingJournals[path] = state
-	return base.Drawing, DrawingRecovery{FromSalvage: state.recovered}, nil
+	return base.Drawing, DrawingRecovery{}, nil
 }
 
 // SaveDrawingChange persists the transition from the last saved state.
@@ -353,7 +368,7 @@ func (s *Store) SaveDrawingChange(bookID string, before, after Drawing) error {
 		state = s.drawingJournals[path]
 	}
 	dir := journalDir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := s.mkdirAllSynced(dir); err != nil {
 		return err
 	}
 	seq := state.sequence + 1
@@ -362,7 +377,7 @@ func (s *Store) SaveDrawingChange(bookID string, before, after Drawing) error {
 	}
 	state.sequence, state.bytes = seq, state.bytes+int64(len(data))
 	// Each patch is already durable. A checkpoint only limits recovery work.
-	if (seq-state.checkpoint >= 128 && seq%32 == 0 || state.bytes > 8<<20 && seq%8 == 0) && s.writeDrawingCheckpointWithFlag(path, after, seq, state.recovered) == nil {
+	if (seq-state.checkpoint >= 128 && seq%32 == 0 || state.bytes > 8<<20 && seq%8 == 0) && s.writeDrawingCheckpoint(path, after, seq) == nil {
 		state.checkpoint, state.bytes = seq, 0
 	}
 	s.drawingJournals[path] = state
@@ -386,15 +401,11 @@ func (s *Store) SaveDrawing(bookID string, drawing Drawing) error {
 }
 
 func (s *Store) writeDrawingCheckpoint(path string, drawing Drawing, seq uint64) error {
-	return s.writeDrawingCheckpointWithFlag(path, drawing, seq, false)
-}
-
-func (s *Store) writeDrawingCheckpointWithFlag(path string, drawing Drawing, seq uint64, recovered bool) error {
-	data, err := json.Marshal(drawingCheckpoint{Drawing: drawing, Sequence: seq, Recovered: recovered})
+	data, err := json.Marshal(drawingCheckpoint{Drawing: drawing, Sequence: seq})
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := s.mkdirAllSynced(filepath.Dir(path)); err != nil {
 		return err
 	}
 	if err := WriteFile(path, data); err != nil {

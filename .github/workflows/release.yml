@@ -153,6 +153,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: python3 scripts/release_gates.py verify-macos-artifacts --dir release-macos
 
@@ -429,13 +430,6 @@ jobs:
           set -euo pipefail
           rm -f dist/update-*.json
 
-      - name: Verify required release artifacts
-        shell: bash
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          IS_REHEARSAL: ${{ steps.mode.outputs.rehearsal }}
-        run: python3 scripts/release_gates.py verify-publish-artifacts --dir dist
-
       - name: Generate SHA256SUMS
         shell: bash
         run: |
@@ -453,6 +447,14 @@ jobs:
             sha256sum "${files[@]}" > SHA256SUMS
           fi
           ls -lh
+
+      - name: Verify required release artifacts
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_REHEARSAL: ${{ steps.mode.outputs.rehearsal }}
+        run: python3 scripts/release_gates.py verify-publish-artifacts --dir dist
 
       - name: Generate release download notes
         if: steps.mode.outputs.rehearsal != 'true'

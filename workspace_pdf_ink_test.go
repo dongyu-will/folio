@@ -2991,6 +2991,19 @@ func TestExcerptTargetParentPinningAndStrip(t *testing.T) {
 	}
 	tester.Type("二次型")
 	tester.Frame()
+
+	// 4a. Background notify() / notifyInk() / notifyPDF() while the popover is open must NOT close it or clear the search query.
+	app.notify()
+	app.notifyInk()
+	app.notifyPDF()
+	tester.Frame()
+	if _, ok := tester.Find("搜索目标分组"); !ok {
+		t.Fatalf("expected target parent popover to remain open after notify()/notifyInk()/notifyPDF(); texts=%v", tester.Texts())
+	}
+	if _, ok := tester.Find("顶层（无上级）"); ok {
+		t.Fatal("expected search filter '二次型' to persist after notify()/notifyInk() (top-level option should remain filtered out)")
+	}
+
 	if err := tester.Click("第四章 二次型"); err != nil {
 		t.Fatalf("click 第四章 二次型 in popover: %v", err)
 	}
@@ -3054,16 +3067,84 @@ func TestExcerptTargetParentPinningAndStrip(t *testing.T) {
 		t.Fatalf("expected 2 sibling children under %q in splitMode, got %v", ex5ID, app.tree.notes[ex5ID].Children)
 	}
 
-	// 7. Narrow width & Dark mode parity.
+	// 7. Narrow width stacked layout & Dark mode parity (no horizontal overflow, adequate dockBottomReserve).
+	app.setMode(pdfMode)
 	tester.SetDark(true)
 	tester.Resize(320, 760)
 	tester.Frame()
-	if _, ok := tester.Find("选择摘录目标分组"); !ok {
+	targetRect, ok := tester.Find("选择摘录目标分组")
+	if !ok {
 		t.Fatal("expected excerpt target strip visible in narrow dark mode")
 	}
+	siblingRect, ok := tester.Find("同级追加")
+	if !ok {
+		t.Fatal("expected 同级追加 visible in narrow dark mode")
+	}
+	childRect, ok := tester.Find("缩进子级")
+	if !ok {
+		t.Fatal("expected 缩进子级 visible in narrow dark mode")
+	}
+	for name, r := range map[string]ui.Rect{
+		"选择摘录目标分组": targetRect,
+		"同级追加":     siblingRect,
+		"缩进子级":     childRect,
+	} {
+		if r.X < 0 || r.X+r.W > 320 || r.Y < 0 || r.Y+r.H > 760 {
+			t.Fatalf("narrow stacked control %q overflowed 320x760 viewport: %+v", name, r)
+		}
+	}
+	if siblingRect.Y <= targetRect.Y {
+		t.Fatalf("expected stacked vertical layout at width 320 (sibling Y=%v <= target Y=%v)", siblingRect.Y, targetRect.Y)
+	}
+	app.lastViewW = 320
+	if got := app.dockBottomReserve(); got < 168 {
+		t.Fatalf("expected desktop stacked dockBottomReserve >= 168, got %v", got)
+	}
+	app.forceTouchUI = true
+	if got := app.dockBottomReserve(); got < 192 {
+		t.Fatalf("expected touch stacked dockBottomReserve >= 192, got %v", got)
+	}
+	app.forceTouchUI = false
+
 	tester.SetDark(false)
 	tester.Resize(1200, 820)
 	tester.Frame()
+
+	// 7a. Editing state disables all excerpt target strip controls and closes any open popover.
+	if err := tester.Click("选择摘录目标分组"); err != nil {
+		t.Fatalf("open popover before editing: %v", err)
+	}
+	if _, ok := tester.Find("搜索目标分组"); !ok {
+		t.Fatal("expected popover open before entering edit mode")
+	}
+	app.editMode = editNote
+	app.notify()
+	tester.Frame()
+	if _, ok := tester.Find("搜索目标分组"); ok {
+		t.Fatal("expected open target parent popover to close when entering editing mode")
+	}
+	for _, label := range []string{"选择摘录目标分组", "同级追加", "缩进子级"} {
+		if !accessDisabled(tester, label) {
+			t.Fatalf("expected %q to report disabled accessibility state while editing", label)
+		}
+	}
+	_ = tester.Click("选择摘录目标分组")
+	if _, ok := tester.Find("搜索目标分组"); ok {
+		t.Fatal("expected clicking disabled 选择摘录目标分组 to keep popover closed while editing")
+	}
+	_ = tester.Click("缩进子级")
+	app.setExcerptChildMode(true)
+	if app.drawing.excerptChildMode {
+		t.Fatal("expected excerptChildMode guarded while editing")
+	}
+	app.editMode = editNone
+	app.notify()
+	tester.Frame()
+	for _, label := range []string{"选择摘录目标分组", "同级追加", "缩进子级"} {
+		if accessDisabled(tester, label) {
+			t.Fatalf("expected %q re-enabled after exiting editing mode", label)
+		}
+	}
 
 	// 8. Switching away to panTool or penTool closes the floating strip.
 	if err := tester.Click("浏览与选择"); err != nil {

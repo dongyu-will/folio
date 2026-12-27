@@ -790,41 +790,60 @@ func (a *workspace) renderInkRetryPills(p palette) {
 	}
 }
 
-func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
-	ui.Dynamic(func() {
+func penOptionsWidthBucket(width float32) float32 {
+	switch {
+	case width < 194:
+		return 180
+	case width < 300:
+		return 250
+	case width < 380:
+		return 340
+	case width < 430:
+		return 400
+	default:
+		return 500
+	}
+}
+
+func (a *workspace) inkDock(p palette, mode workspaceMode, widthFn func() float32) {
+	collapsedMemo := ui.NewMemo(func() bool {
 		a.trackInk()
 		a.trackUI()
 		d := &a.drawing
-		icons := dockIcons[0]
-		if p.dark {
-			icons = dockIcons[1]
+		return mode != canvasMode && d.pdfDockCollapsed && d.tool == panTool
+	})
+
+	type inkDockKey struct {
+		inkRev    uint64
+		uiRev     uint64
+		collapsed bool
+		wrap      bool
+		wrapW     float32
+		size      float32
+		btnH      float32
+		barH      float32
+		gap       float32
+		padV      float32
+		padH      float32
+		closeSize float32
+		optsWidth float32
+	}
+	dockStateMemo := ui.NewMemo(func() inkDockKey {
+		a.trackInk()
+		a.trackUI()
+		d := &a.drawing
+		var k inkDockKey
+		if a.inkRev != nil {
+			k.inkRev = a.inkRev.Peek()
+		}
+		if a.rev != nil {
+			k.uiRev = a.rev.Peek()
 		}
 		if mode != canvasMode && d.pdfDockCollapsed && d.tool == panTool {
-			dockBtnSize := float32(38)
-			if a.touchUI() {
-				dockBtnSize = 44
-			}
-			ui.Column().Style(
-				s.Position(s.Absolute), s.Left(16), s.Bottom(16), s.ZIndex(4),
-				s.Align(s.Start), s.Gap(8), trFloatingBarStatic,
-			).Children(func() {
-				a.renderInkRetryPills(p)
-				ui.Box().Key("ink-fab").Style(
-					s.Radius(99),
-					s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
-					s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
-				).Children(func() {
-					designToolbarButton(p, icons[dockPen], "打开笔盒", dockBtnSize, false, a.editing(), func() {
-						nextTool := d.effectiveLastWriteTool()
-						d.pdfDockCollapsed = false
-						d.tool, d.toolPrefs, d.penBrowseMode = nextTool, false, false
-						d.syncBrushForTool(nextTool)
-						a.notify()
-					})
-				})
-			})
-			return
+			k.collapsed = true
+			return k
 		}
+		width := max(1, widthFn())
 		touch := a.touchUI()
 		size, btnH, barH, gap, padV, padH := float32(32), float32(32), float32(44), float32(4), float32(5), float32(7)
 		closeSize := float32(26)
@@ -839,7 +858,7 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 		// A thumbnail rail or a dragged split can leave less than one row
 		// even at the minimum button size. Keep the end buttons reachable.
 		wrap := width < 236
-		var wrapStyle s.Attr
+		var wrapW float32
 		if wrap {
 			cols := float32(4)
 			if mode == splitMode {
@@ -850,128 +869,211 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 			size = clamp(float32(math.Floor(float64((width-8-frame)/cols))), 20, 34)
 			btnH, closeSize = 30, min(size, 30)
 			barH = 2*btnH + gap + 2*padV + 2
-			wrapStyle = s.Of(s.Width(frame+cols*size), s.Wrap(true), s.Justify(s.Center))
+			wrapW = frame + cols*size
 		} else if avail := width - 24 - 2*padH - 12; avail > 0 && maxButtons*(size+gap) > avail {
 			gap = 2
 			if width < 360 {
 				gap = 1
 			}
-			size = clamp((avail-maxButtons*gap)/maxButtons, 20, size)
+			size = clamp(float32(math.Floor(float64((avail-maxButtons*gap)/maxButtons))), 20, size)
 			btnH = min(btnH, max(30, size))
 			closeSize = min(closeSize, size)
+		}
+		k.wrap = wrap
+		k.wrapW = wrapW
+		k.size = size
+		k.btnH = btnH
+		k.barH = barH
+		k.gap = gap
+		k.padV = padV
+		k.padH = padH
+		k.closeSize = closeSize
+		if d.toolPrefs {
+			k.optsWidth = penOptionsWidthBucket(width)
+		}
+		return k
+	})
+
+	ui.Dynamic(func() {
+		if collapsedMemo.Get() {
+			fabMemo := ui.NewMemo(func() [3]bool {
+				a.trackInk()
+				a.trackUI()
+				return [3]bool{a.drawing.loadErr != nil, a.drawing.saveFailed, a.editing()}
+			})
+			ui.Dynamic(func() {
+				_ = fabMemo.Get()
+				d := &a.drawing
+				icons := dockIcons[0]
+				if p.dark {
+					icons = dockIcons[1]
+				}
+				dockBtnSize := float32(38)
+				if a.touchUI() {
+					dockBtnSize = 44
+				}
+				ui.Column().Style(
+					s.Position(s.Absolute), s.Left(16), s.Bottom(16), s.ZIndex(4),
+					s.Align(s.Start), s.Gap(8), trFloatingBarStatic,
+				).Children(func() {
+					a.renderInkRetryPills(p)
+					ui.Box().Key("ink-fab").Style(
+						s.Radius(99),
+						s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+						s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
+					).Children(func() {
+						designToolbarButton(p, icons[dockPen], "打开笔盒", dockBtnSize, false, a.editing(), func() {
+							nextTool := d.effectiveLastWriteTool()
+							d.pdfDockCollapsed = false
+							d.tool, d.toolPrefs, d.penBrowseMode = nextTool, false, false
+							d.syncBrushForTool(nextTool)
+							a.notify()
+						})
+					})
+				})
+			})
+			return
 		}
 		ui.Column().Key("ink-dock").Style(
 			s.Position(s.Absolute), s.Bottom(16), s.Left(0), s.Right(0), s.ZIndex(4),
 			s.Align(s.Center), s.Gap(10), trFloatingBarStatic,
 		).Children(func() {
-			a.renderInkRetryPills(p)
-			if mode != canvasMode && d.tool == excerptTool {
-				a.excerptTargetStrip(p, width)
-			} else if d.toolPrefs {
-				a.penOptions(p, width)
+			retryMemo := ui.NewMemo(func() [2]bool {
+				a.trackInk()
+				a.trackUI()
+				return [2]bool{a.drawing.loadErr != nil, a.drawing.saveFailed}
+			})
+			ui.Dynamic(func() {
+				st := retryMemo.Get()
+				if st[0] || st[1] {
+					a.renderInkRetryPills(p)
+				}
+			})
+			if mode != canvasMode {
+				a.excerptTargetStrip(p, widthFn)
 			}
-			ui.Row().Style(
-				s.Height(barH), s.Padding(padV, padH), s.Gap(gap), s.Radius(14), s.Align(s.Center), wrapStyle,
-				s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
-				s.Shadow(s.BoxShadow{X: 0, Y: 5, Blur: 14, Spread: -3, Color: p.shadow}),
-			).Children(func() {
-				a.inkButton(p, size, btnH, icPointer, "浏览与选择", d.tool == panTool, false, func() {
-					d.tool, d.toolPrefs, d.penBrowseMode = panTool, false, true
-					hapticSelection()
-					a.notify()
-				})
-				toolButton := func(tool inkTool, icon *ui.SVG, label, baseTip string) {
-					configurable := tool == penTool || tool == markerTool
-					active := d.tool == tool
-					tip := func() string {
+			ui.Dynamic(func() {
+				dk := dockStateMemo.Get()
+				if dk.collapsed {
+					return
+				}
+				d := &a.drawing
+				icons := dockIcons[0]
+				if p.dark {
+					icons = dockIcons[1]
+				}
+				size, btnH, barH, gap, padV, padH, closeSize := dk.size, dk.btnH, dk.barH, dk.gap, dk.padV, dk.padH, dk.closeSize
+				wrap := dk.wrap
+				var wrapStyle s.Attr
+				if wrap {
+					wrapStyle = s.Of(s.Width(dk.wrapW), s.Wrap(true), s.Justify(s.Center))
+				}
+				if d.toolPrefs {
+					a.penOptions(p, dk.optsWidth)
+				}
+				ui.Row().Style(
+					s.Height(barH), s.Padding(padV, padH), s.Gap(gap), s.Radius(14), s.Align(s.Center), wrapStyle,
+					s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+					s.Shadow(s.BoxShadow{X: 0, Y: 5, Blur: 14, Spread: -3, Color: p.shadow}),
+				).Children(func() {
+					a.inkButton(p, size, btnH, icPointer, "浏览与选择", d.tool == panTool, false, func() {
+						d.tool, d.toolPrefs, d.penBrowseMode = panTool, false, true
+						hapticSelection()
+						a.notify()
+					})
+					toolButton := func(tool inkTool, icon *ui.SVG, label, baseTip string) {
+						configurable := tool == penTool || tool == markerTool
+						active := d.tool == tool
+						tip := func() string {
+							if active && configurable {
+								return baseTip + " · 再次点击调整选项"
+							}
+							return baseTip
+						}
+						var cue inkButtonCue
 						if active && configurable {
-							return baseTip + " · 再次点击调整选项"
+							cue.chevron = true
+							cue.expanded = d.toolPrefs
+							cueColor := d.penColor
+							if tool == markerTool {
+								cueColor = d.markerColor
+							}
+							cue.color, cue.hasColor = activeInkSwatchColor(tool, cueColor, p)
 						}
-						return baseTip
+						a.inkButtonWithCue(p, size, btnH, icon, label, tip, active, false, cue, func() {
+							d.penBrowseMode = false
+							hapticSelection()
+							if d.tool == tool {
+								if configurable {
+									d.toolPrefs = !d.toolPrefs
+								}
+							} else {
+								d.tool, d.toolPrefs = tool, false
+								if tool == penTool || tool == markerTool {
+									d.lastWriteTool = tool
+									d.syncBrushForTool(tool)
+								} else if tool == excerptTool {
+									a.initExcerptTarget()
+								}
+							}
+							a.notify()
+						})
 					}
-					var cue inkButtonCue
-					if active && configurable {
-						cue.chevron = true
-						cue.expanded = d.toolPrefs
-						cueColor := d.penColor
-						if tool == markerTool {
-							cueColor = d.markerColor
+					if mode != pdfMode {
+						lassoTip := "套索"
+						if mode == splitMode {
+							lassoTip = "套索（画布笔迹）"
 						}
-						cue.color, cue.hasColor = activeInkSwatchColor(tool, cueColor, p)
+						toolButton(lassoTool, icons[dockLasso], "套索", lassoTip)
 					}
-					a.inkButtonWithCue(p, size, btnH, icon, label, tip, active, false, cue, func() {
+					toolButton(penTool, icons[dockPen], "钢笔", "钢笔")
+					toolButton(markerTool, icons[dockHighlighter], "荧光笔", "荧光笔")
+					eraserActive := d.tool == strokeEraser || d.tool == partialEraser
+					eraserTip := func() string {
+						if eraserActive {
+							return "橡皮 · 再次点击调整选项"
+						}
+						return "橡皮"
+					}
+					eraserCue := inkButtonCue{chevron: eraserActive, expanded: d.toolPrefs}
+					a.inkButtonWithCue(p, size, btnH, icons[dockEraser], "橡皮", eraserTip, eraserActive, false, eraserCue, func() {
 						d.penBrowseMode = false
 						hapticSelection()
-						if d.tool == tool {
-							if configurable {
-								d.toolPrefs = !d.toolPrefs
-							}
+						if d.tool != strokeEraser && d.tool != partialEraser {
+							d.tool, d.toolPrefs = d.effectiveLastEraser(), false
 						} else {
-							d.tool, d.toolPrefs = tool, false
-							if tool == penTool || tool == markerTool {
-								d.lastWriteTool = tool
-								d.syncBrushForTool(tool)
-							} else if tool == excerptTool {
-								a.initExcerptTarget()
-							}
+							d.toolPrefs = !d.toolPrefs
 						}
 						a.notify()
 					})
-				}
-				if mode != pdfMode {
-					lassoTip := "套索"
-					if mode == splitMode {
-						lassoTip = "套索（画布笔迹）"
+					if mode != canvasMode {
+						excerptTip := "框选摘录"
+						if mode == splitMode {
+							excerptTip = "框选摘录（PDF 原页）"
+						}
+						toolButton(excerptTool, icons[dockExcerpt], "框选摘录", excerptTip)
 					}
-					toolButton(lassoTool, icons[dockLasso], "套索", lassoTip)
-				}
-				toolButton(penTool, icons[dockPen], "钢笔", "钢笔")
-				toolButton(markerTool, icons[dockHighlighter], "荧光笔", "荧光笔")
-				eraserActive := d.tool == strokeEraser || d.tool == partialEraser
-				eraserTip := func() string {
-					if eraserActive {
-						return "橡皮 · 再次点击调整选项"
+					if !wrap {
+						ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
 					}
-					return "橡皮"
-				}
-				eraserCue := inkButtonCue{chevron: eraserActive, expanded: d.toolPrefs}
-				a.inkButtonWithCue(p, size, btnH, icons[dockEraser], "橡皮", eraserTip, eraserActive, false, eraserCue, func() {
-					d.penBrowseMode = false
-					hapticSelection()
-					if d.tool != strokeEraser && d.tool != partialEraser {
-						d.tool, d.toolPrefs = d.effectiveLastEraser(), false
-					} else {
-						d.toolPrefs = !d.toolPrefs
-					}
-					a.notify()
+					a.inkButtonTip(p, size, btnH, icons[dockUndo], "撤销手写", a.tooltipFuncWithShortcutID("撤销手写", scUndoInk), false, len(d.undo) == 0, func() {
+						a.stepDrawing(true)
+						a.notifyAll()
+					})
+					a.inkButtonTip(p, size, btnH, icons[dockRedo], "重做手写", a.tooltipFuncWithShortcutID("重做手写", scRedoInk), false, len(d.redo) == 0, func() {
+						a.stepDrawing(false)
+						a.notifyAll()
+					})
+					designToolbarButton(p, icClose, "收起笔盒", closeSize, false, false, func() {
+						if mode == canvasMode {
+							d.dockOpen = false
+						} else {
+							d.pdfDockCollapsed = true
+						}
+						d.toolPrefs, d.tool = false, panTool
+						a.notify()
+					}).Style(touchHitSlop(a.touchUI(), closeSize, closeSize))
 				})
-				if mode != canvasMode {
-					excerptTip := "框选摘录"
-					if mode == splitMode {
-						excerptTip = "框选摘录（PDF 原页）"
-					}
-					toolButton(excerptTool, icons[dockExcerpt], "框选摘录", excerptTip)
-				}
-				if !wrap {
-					ui.Box().Style(s.Width(1), s.Height(18), s.Background(p.rule))
-				}
-				a.inkButtonTip(p, size, btnH, icons[dockUndo], "撤销手写", a.tooltipFuncWithShortcutID("撤销手写", scUndoInk), false, len(d.undo) == 0, func() {
-					a.stepDrawing(true)
-					a.notifyAll()
-				})
-				a.inkButtonTip(p, size, btnH, icons[dockRedo], "重做手写", a.tooltipFuncWithShortcutID("重做手写", scRedoInk), false, len(d.redo) == 0, func() {
-					a.stepDrawing(false)
-					a.notifyAll()
-				})
-				designToolbarButton(p, icClose, "收起笔盒", closeSize, false, false, func() {
-					if mode == canvasMode {
-						d.dockOpen = false
-					} else {
-						d.pdfDockCollapsed = true
-					}
-					d.toolPrefs, d.tool = false, panTool
-					a.notify()
-				}).Style(touchHitSlop(a.touchUI(), closeSize, closeSize))
 			})
 		})
 	})
@@ -1341,7 +1443,7 @@ func (a *workspace) setExcerptTargetParent(id string) {
 }
 
 func (a *workspace) setExcerptChildMode(child bool) {
-	if a.drawing.excerptChildMode == child {
+	if a.editing() || a.drawing.excerptChildMode == child {
 		return
 	}
 	a.drawing.excerptChildMode = child
@@ -1361,196 +1463,345 @@ func (a *workspace) setExcerptChildMode(child bool) {
 	a.notify()
 }
 
-func (a *workspace) excerptTargetStrip(p palette, paneWidth float32) {
-	d := &a.drawing
-	touch := a.touchUI()
+func (a *workspace) excerptTargetStrip(p palette, widthFn func() float32) {
+	showStripMemo := ui.NewMemo(func() bool {
+		a.trackInk()
+		a.trackUI()
+		return a.drawing.tool == excerptTool
+	})
 
-	allParents := make([]excerptParentOption, 0, len(a.tree.order)+1)
-	allParents = append(allParents, excerptParentOption{id: "", title: excerptTopLevelLabel, depth: 0})
-	titleByID := make(map[string]string, len(a.tree.order)+1)
-	titleByID[""] = excerptTopLevelLabel
-	for _, cid := range a.tree.order {
-		if cid == "" || cid == a.tree.root {
-			continue
+	ui.Show(func() bool { return showStripMemo.Get() }, func() {
+		parentOpenSig := ui.NewSignal(false)
+		parentQuerySig := ui.NewSignal("")
+
+		curParentMemo := ui.NewMemo(func() string {
+			a.trackInk()
+			a.trackUI()
+			return a.resolvedExcerptParentID()
+		})
+		isParentSelected := ui.NewSelector(curParentMemo)
+
+		targetTitleMemo := ui.NewMemo(func() string {
+			a.trackInk()
+			a.trackUI()
+			id := a.resolvedExcerptParentID()
+			if id != "" && id != a.tree.root {
+				if n, ok := a.tree.notes[id]; ok {
+					return noteTitle(n)
+				}
+			}
+			return excerptTopLevelLabel
+		})
+
+		childModeMemo := ui.NewMemo(func() bool {
+			a.trackInk()
+			a.trackUI()
+			return a.drawing.excerptChildMode
+		})
+
+		editingMemo := ui.NewMemo(func() bool {
+			a.trackUI()
+			return a.editing()
+		})
+
+		ui.Watch(func() bool { return editingMemo.Get() }, func(editing, _ bool) {
+			if editing && parentOpenSig.Peek() {
+				parentOpenSig.Set(false)
+			}
+		})
+
+		type stripLayout struct {
+			touch      bool
+			stack      bool
+			showPrefix bool
+			titleMaxW  float32
+			popW       float32
 		}
-		title := noteTitle(a.tree.notes[cid])
-		titleByID[cid] = title
-		allParents = append(allParents, excerptParentOption{id: cid, title: title, depth: a.noteDepth(cid)})
-	}
+		layoutMemo := ui.NewMemo(func() stripLayout {
+			a.trackUI()
+			paneWidth := max(1, widthFn())
+			touch := a.touchUI()
+			stack := paneWidth < 340 || (touch && paneWidth < 400)
+			showPrefix := paneWidth >= 420 && !stack
+			titleMaxW := clamp(paneWidth-260, 72, 180)
+			if stack {
+				titleMaxW = clamp(paneWidth-96, 80, 220)
+			}
+			popW := min(float32(280), max(float32(200), paneWidth-24))
+			return stripLayout{
+				touch:      touch,
+				stack:      stack,
+				showPrefix: showPrefix,
+				titleMaxW:  titleMaxW,
+				popW:       popW,
+			}
+		})
 
-	curParent := a.resolvedExcerptParentID()
-	parentOpenSig := ui.NewSignal(false)
-	parentQuerySig := ui.NewSignal("")
-	parentSelSig := ui.NewSignal(curParent)
-	isParentSelected := ui.NewSelector(parentSelSig)
-	filteredMemo := ui.NewMemoFunc(func() []excerptParentOption {
-		q := strings.ToLower(strings.TrimSpace(parentQuerySig.Get()))
-		if q == "" {
+		var allParents []excerptParentOption
+		var parentsLoaded bool
+		var loadedTreeID uint64
+		loadParents := func() []excerptParentOption {
+			if parentsLoaded && loadedTreeID == a.tree.id {
+				return allParents
+			}
+			depths := a.noteDepths()
+			allParents = make([]excerptParentOption, 0, len(a.tree.order)+1)
+			allParents = append(allParents, excerptParentOption{id: "", title: excerptTopLevelLabel, depth: 0})
+			for _, cid := range a.tree.order {
+				if cid == "" || cid == a.tree.root {
+					continue
+				}
+				allParents = append(allParents, excerptParentOption{
+					id:    cid,
+					title: noteTitle(a.tree.notes[cid]),
+					depth: depths[cid],
+				})
+			}
+			parentsLoaded = true
+			loadedTreeID = a.tree.id
 			return allParents
 		}
-		var out []excerptParentOption
-		for _, opt := range allParents {
-			if strings.Contains(strings.ToLower(opt.title), q) {
-				out = append(out, opt)
+
+		filteredMemo := ui.NewMemoFunc(func() []excerptParentOption {
+			if !parentOpenSig.Get() {
+				return nil
 			}
-		}
-		return out
-	}, slices.Equal)
-
-	stripH, pillH, padX, gap := float32(38), float32(26), float32(10), float32(8)
-	fontSize := float32(12)
-	if touch {
-		stripH, pillH, padX, gap = 44, 32, 12, 8
-		fontSize = 12.5
-	}
-	stack := paneWidth < 340 || (touch && paneWidth < 400)
-	showPrefix := paneWidth >= 420 && !stack
-	titleMaxW := clamp(paneWidth-260, 72, 180)
-	if stack {
-		titleMaxW = clamp(paneWidth-96, 80, 220)
-	}
-	popW := min(float32(280), max(float32(200), paneWidth-24))
-
-	dir := s.Direction(s.Horizontal)
-	radius := float32(99)
-	padAttr := s.Padding(0, padX)
-	heightAttr := s.Height(stripH)
-	if stack {
-		dir = s.Direction(s.Vertical)
-		radius = 14
-		padAttr = s.Padding(6, 10)
-		heightAttr = s.MinHeight(stripH)
-		gap = 6
-	}
-
-	modePill := func(key, title, tip string, active bool, onClick func()) {
-		var stateAttr s.Attr
-		fg := p.secondary
-		weight := 500
-		if active {
-			fg = p.accent
-			weight = 550
-			stateAttr = s.Of(
-				s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
-				s.Checked(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
-			)
-		} else {
-			stateAttr = s.Of(
-				s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
-				s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
-			)
-		}
-		ui.ButtonBase().Key(key).Style(
-			s.Height(pillH), s.Padding(0, 10), s.Radius(99),
-			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-			s.TextColor(fg), stateAttr,
-			touchHitSlop(touch, 44, pillH), pressPoseAttr(false),
-		).Label(title).Tooltip(tip).FocusRingColor(p.accent).Selected(active).OnClick(onClick).Children(func() {
-			ui.Text(title).Style(s.FontSize(fontSize), s.FontWeight(weight), s.SingleLine(true))
-		})
-	}
-
-	ui.Row().Key("excerpt-target-strip").Style(
-		dir, heightAttr, padAttr, s.Radius(radius), s.Gap(gap), s.Align(s.Center), s.Justify(s.Center),
-		s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
-		s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
-		trFloatingBarStatic,
-	).Children(func() {
-		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-			ui.Icon(icFolder).Style(s.Width(15), s.Height(15), s.TextColor(p.secondary), s.NoShrink(true))
-			if showPrefix {
-				ui.Text("摘录至").Style(s.FontSize(fontSize), s.FontWeight(500), s.TextColor(p.secondary), s.SingleLine(true))
+			a.trackUI()
+			opts := loadParents()
+			q := strings.ToLower(strings.TrimSpace(parentQuerySig.Get()))
+			if q == "" {
+				return opts
 			}
-			targetBtn := ui.ButtonBase().Key("excerpt-target-btn").Style(
-				s.Height(pillH), s.Padding(0, 10), s.Radius(99),
-				s.Background(p.tint), s.TextColor(p.accent),
+			var out []excerptParentOption
+			for _, opt := range opts {
+				if strings.Contains(strings.ToLower(opt.title), q) {
+					out = append(out, opt)
+				}
+			}
+			return out
+		}, slices.Equal)
+
+		modePill := func(key, title, tip string, activeFn func() bool, onClick func()) {
+			ui.ButtonBase().Key(key).Style(
+				s.Radius(99),
 				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-				s.Hover(s.Background(p.tintBorder.Alpha(.45))),
-				s.Pressed(s.Background(p.tintBorder.Alpha(.65))),
-				touchHitSlop(touch, 44, pillH), pressPoseAttr(false),
-			).Label("选择摘录目标分组").Tooltip("切换摘录归属分组").FocusRingColor(p.accent).OnClick(func() {
-				next := !parentOpenSig.Peek()
-				if next {
-					parentQuerySig.Set("")
+				s.Dynamic(func() s.Attr {
+					lo := layoutMemo.Get()
+					pillH := float32(26)
+					if lo.touch {
+						pillH = 32
+					}
+					active := activeFn()
+					disabled := editingMemo.Get()
+					var stateAttr s.Attr
+					fg := p.secondary
+					if active {
+						fg = p.accent
+						stateAttr = s.Of(
+							s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
+							s.Checked(s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder), s.TextColor(p.accent)),
+						)
+					} else if !disabled {
+						stateAttr = s.Of(
+							s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+							s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
+						)
+					}
+					return s.Of(
+						s.Height(pillH), s.Padding(0, 10),
+						s.TextColor(fg), stateAttr,
+						touchHitSlop(lo.touch, 44, pillH), pressPoseAttr(disabled),
+					)
+				}),
+			).Label(title).Tooltip(tip).FocusRingColor(p.accent).Selected(activeFn).Disabled(editingMemo).OnClick(func() {
+				if a.editing() {
+					return
 				}
-				parentOpenSig.Set(next)
-			})
-			targetBtn.Children(func() {
-				ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
-					ui.Text(func() string {
-						if t, ok := titleByID[parentSelSig.Get()]; ok {
-							return t
+				onClick()
+			}).Children(func() {
+				ui.Text(title).Style(
+					s.SingleLine(true),
+					s.Dynamic(func() s.Attr {
+						lo := layoutMemo.Get()
+						fs := float32(12)
+						if lo.touch {
+							fs = 12.5
 						}
-						return excerptTopLevelLabel
-					}).Style(s.FontSize(fontSize), s.FontWeight(550), s.TextColor(p.accent), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(titleMaxW))
-					ui.Icon(icChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(p.accent), s.NoShrink(true))
-				})
-			})
-			ui.PopoverBase(targetBtn, parentOpenSig, func(panel ui.Element) {
-				panel.Key("excerpt-target-popover").Style(
-					s.Width(popW), s.MaxHeight(300), s.Radius(10), s.Overflow(s.Clip),
-					s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
-					s.Shadow(
-						s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
-						s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -6, Color: p.shadow},
-					),
-					trPopover,
+						weight := 500
+						if activeFn() {
+							weight = 550
+						}
+						return s.Of(s.FontSize(fs), s.FontWeight(weight))
+					}),
 				)
-				rowH := float32(32)
-				if touch {
-					rowH = 40
+			})
+		}
+
+		ui.Row().Key("excerpt-target-strip").Style(
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+			s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: -2, Color: p.shadow}),
+			trFloatingBarStatic,
+			s.Dynamic(func() s.Attr {
+				lo := layoutMemo.Get()
+				stripH, padX, gap := float32(38), float32(10), float32(8)
+				if lo.touch {
+					stripH, padX, gap = 44, 12, 8
 				}
-				ui.Column().Style(s.Width(s.Fill), s.MaxHeight(300)).Children(func() {
-					ui.Box().Style(s.Width(s.Fill), s.Padding(8), s.NoShrink(true)).Children(func() {
-						ui.SearchField(parentQuerySig).Placeholder("搜索目标分组…").Label("搜索目标分组").
-							Style(s.Width(s.Fill), s.Height(32), s.Radius(7), s.FontSize(12.5),
-								s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink))
-					})
-					horizontalRule(p)
-					ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
-						ui.Box().Style(s.Width(s.Fill), s.Padding(16), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-							ui.Text("无匹配分组").Style(s.FontSize(12.5), s.TextColor(p.quiet))
-						})
-					})
-					list := ui.List(filteredMemo, func(opt excerptParentOption) string { return opt.id }, func(opt excerptParentOption, _ ui.ListRow) {
-						padLeft := float32(10 + min(opt.depth, 5)*14)
-						ui.ButtonBase().Key("ex-parent-"+opt.id).Label(opt.title).Style(
-							s.Width(s.Fill), s.Height(rowH), s.Padding(0, 10, 0, padLeft), s.Align(s.Center), s.Gap(6),
-							s.Hover(s.Background(p.hover)),
-							s.Pressed(s.Background(p.pressed)),
+				if lo.stack {
+					return s.Of(
+						s.Direction(s.Vertical),
+						s.MinHeight(stripH),
+						s.Padding(6, 10),
+						s.Radius(14),
+						s.Gap(6),
+					)
+				}
+				return s.Of(
+					s.Direction(s.Horizontal),
+					s.Height(stripH),
+					s.Padding(0, padX),
+					s.Radius(99),
+					s.Gap(gap),
+				)
+			}),
+		).Children(func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+				ui.Icon(icFolder).Style(s.Width(15), s.Height(15), s.TextColor(p.secondary), s.NoShrink(true))
+				ui.Show(func() bool { return layoutMemo.Get().showPrefix }, func() {
+					ui.Text("摘录至").Style(
+						s.FontWeight(500), s.TextColor(p.secondary), s.SingleLine(true),
+						s.Dynamic(func() s.Attr {
+							if layoutMemo.Get().touch {
+								return s.FontSize(12.5)
+							}
+							return s.FontSize(12)
+						}),
+					)
+				})
+				targetBtn := ui.ButtonBase().Key("excerpt-target-btn").Style(
+					s.Padding(0, 10), s.Radius(99),
+					s.Background(p.tint), s.TextColor(p.accent),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						lo := layoutMemo.Get()
+						pillH := float32(26)
+						if lo.touch {
+							pillH = 32
+						}
+						disabled := editingMemo.Get()
+						var hoverAttr s.Attr
+						if !disabled {
+							hoverAttr = s.Of(
+								s.Hover(s.Background(p.tintBorder.Alpha(.45))),
+								s.Pressed(s.Background(p.tintBorder.Alpha(.65))),
+							)
+						}
+						return s.Of(
+							s.Height(pillH), hoverAttr,
+							touchHitSlop(lo.touch, 44, pillH), pressPoseAttr(disabled),
+						)
+					}),
+				).Label("选择摘录目标分组").Tooltip("切换摘录归属分组").FocusRingColor(p.accent).Disabled(editingMemo).OnClick(func() {
+					if a.editing() {
+						return
+					}
+					next := !parentOpenSig.Peek()
+					if next {
+						parentQuerySig.Set("")
+					}
+					parentOpenSig.Set(next)
+				})
+				targetBtn.Children(func() {
+					ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+						ui.Text(func() string {
+							return targetTitleMemo.Get()
+						}).Style(
+							s.FontWeight(550), s.TextColor(p.accent), s.SingleLine(true), s.Ellipsis("…"),
 							s.Dynamic(func() s.Attr {
-								if isParentSelected.Is(opt.id) {
-									return s.Of(s.Background(p.tint), s.TextColor(p.accent))
+								lo := layoutMemo.Get()
+								fs := float32(12)
+								if lo.touch {
+									fs = 12.5
 								}
-								return s.Of(s.TextColor(p.ink))
+								return s.Of(s.FontSize(fs), s.MaxWidth(lo.titleMaxW))
 							}),
-						).FocusRingColor(p.accent).OnClick(func() {
-							a.setExcerptTargetParent(opt.id)
-							parentSelSig.Set(opt.id)
-							parentOpenSig.Set(false)
-							hapticSelection()
-							a.notify()
-						}).Children(func() {
-							ui.Icon(icFolder).Style(s.Width(14), s.Height(14), s.NoShrink(true))
-							ui.Text(opt.title).Style(s.FontSize(12.5), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
-							ui.Show(func() bool { return isParentSelected.Is(opt.id) }, func() {
-								ui.Icon(icCheck).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+						)
+						ui.Icon(icChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(p.accent), s.NoShrink(true))
+					})
+				})
+				ui.PopoverBase(targetBtn, parentOpenSig, func(panel ui.Element) {
+					panel.Key("excerpt-target-popover").Style(
+						s.MaxHeight(300), s.Radius(10), s.Overflow(s.Clip),
+						s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.border),
+						s.Shadow(
+							s.BoxShadow{X: 0, Y: 1, Blur: 0, Spread: 0, Color: p.specular, Inset: true},
+							s.BoxShadow{X: 0, Y: 12, Blur: 32, Spread: -6, Color: p.shadow},
+						),
+						trPopover,
+						s.Dynamic(func() s.Attr {
+							return s.Width(layoutMemo.Get().popW)
+						}),
+					)
+					rowH := float32(32)
+					if a.touchUI() {
+						rowH = 40
+					}
+					ui.Column().Style(s.Width(s.Fill), s.MaxHeight(300)).Children(func() {
+						ui.Box().Style(s.Width(s.Fill), s.Padding(8), s.NoShrink(true)).Children(func() {
+							ui.SearchField(parentQuerySig).Placeholder("搜索目标分组…").Label("搜索目标分组").
+								Style(s.Width(s.Fill), s.Height(32), s.Radius(7), s.FontSize(12.5),
+									s.Background(p.inputBg), s.BorderWidth(1), s.BorderColor(p.border), s.TextColor(p.ink))
+						})
+						horizontalRule(p)
+						ui.Show(func() bool { return len(filteredMemo.Get()) == 0 }, func() {
+							ui.Box().Style(s.Width(s.Fill), s.Padding(16), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								ui.Text("无匹配分组").Style(s.FontSize(12.5), s.TextColor(p.quiet))
 							})
 						})
+						list := ui.List(filteredMemo, func(opt excerptParentOption) string { return opt.id }, func(opt excerptParentOption, _ ui.ListRow) {
+							padLeft := float32(10 + min(opt.depth, 5)*14)
+							ui.ButtonBase().Key("ex-parent-"+opt.id).Label(opt.title).Style(
+								s.Width(s.Fill), s.Height(rowH), s.Padding(0, 10, 0, padLeft), s.Align(s.Center), s.Gap(6),
+								s.Hover(s.Background(p.hover)),
+								s.Pressed(s.Background(p.pressed)),
+								s.Dynamic(func() s.Attr {
+									if isParentSelected.Is(opt.id) {
+										return s.Of(s.Background(p.tint), s.TextColor(p.accent))
+									}
+									return s.Of(s.TextColor(p.ink))
+								}),
+							).FocusRingColor(p.accent).OnClick(func() {
+								if a.editing() {
+									parentOpenSig.Set(false)
+									return
+								}
+								a.setExcerptTargetParent(opt.id)
+								parentOpenSig.Set(false)
+								hapticSelection()
+								a.notify()
+							}).Children(func() {
+								ui.Icon(icFolder).Style(s.Width(14), s.Height(14), s.NoShrink(true))
+								ui.Text(opt.title).Style(s.FontSize(12.5), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+								ui.Show(func() bool { return isParentSelected.Is(opt.id) }, func() {
+									ui.Icon(icCheck).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+								})
+							})
+						})
+						list.RowHeight(rowH).Key("excerpt-parent-list").Label("摘录目标分组列表").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MaxHeight(240))
 					})
-					list.RowHeight(rowH).Key("excerpt-parent-list").Label("摘录目标分组列表").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MaxHeight(240))
 				})
 			})
-		})
-		if !stack {
-			ui.Box().Style(s.Width(1), s.Height(16), s.Background(p.rule))
-		}
-		ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
-			modePill("excerpt-mode-sibling", "同级追加", "连续摘录追加为当前目标分组的同级子卡片", !d.excerptChildMode, func() {
-				a.setExcerptChildMode(false)
+			ui.Show(func() bool { return !layoutMemo.Get().stack }, func() {
+				ui.Box().Style(s.Width(1), s.Height(16), s.Background(p.rule))
 			})
-			modePill("excerpt-mode-child", "缩进子级", "下一次摘录缩进为最新摘录卡片的子级", d.excerptChildMode, func() {
-				a.setExcerptChildMode(true)
+			ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+				modePill("excerpt-mode-sibling", "同级追加", "连续摘录追加为当前目标分组的同级子卡片", func() bool { return !childModeMemo.Get() }, func() {
+					a.setExcerptChildMode(false)
+				})
+				modePill("excerpt-mode-child", "缩进子级", "连续摘录逐级缩进为上一条的子级", func() bool { return childModeMemo.Get() }, func() {
+					a.setExcerptChildMode(true)
+				})
 			})
 		})
 	})
