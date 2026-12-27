@@ -783,10 +783,14 @@ func hoverPressSurfaceAttrs(p palette, active bool, baseBg, baseBorder, activeBg
 }
 
 func (a *workspace) zoomControl(p palette, scaleFn func() float32, action func(float32), setAbs func(float32)) {
-	a.zoomControlWithLabels(p, scaleFn, "", "", 10, 300, action, setAbs)
+	a.zoomControlWithLabels(p, scaleFn, "", "", 10, 300, func() bool {
+		a.trackUI()
+		a.trackPDF()
+		return a.zoomShortcutTarget() == zoomTargetCanvas
+	}, action, setAbs)
 }
 
-func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, keyPrefix, suffix string, minPct, maxPct float64, action func(float32), setAbs func(float32)) {
+func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, keyPrefix, suffix string, minPct, maxPct float64, showShortcuts func() bool, action func(float32), setAbs func(float32)) {
 	touch := a.touchUI()
 	rowH, btnSz, pctW, icSz, fontSz := float32(32), float32(26), float32(46), float32(13.5), float32(11.5)
 	if touch {
@@ -822,18 +826,22 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 		}
 
 		zoomTip := func(base, scID string) func() string {
-			if suffix != "" && a.mode != pdfMode {
-				return func() string { return base }
+			withShortcut := a.tooltipFuncWithShortcutID(base, scID)
+			return func() string {
+				if showShortcuts != nil && showShortcuts() {
+					return withShortcut()
+				}
+				return base
 			}
-			return a.tooltipFuncWithShortcutID(base, scID)
 		}
 		zoomBtn("zoom-out", icMinus, "缩小"+suffix, zoomTip("缩小"+suffix, scZoomOut), func() bool {
 			return int(scaleFn()*100+.5) <= int(minPct)
 		}, func() { action(1 / 1.18) })
 		resetLabel := "重置为 100%" + suffix
+		resetWithShortcut := a.tooltipFuncWithShortcutID(resetLabel, scZoomReset)
 		resetTip := func() string {
-			if suffix == "" {
-				return a.tooltipFuncWithShortcutID(resetLabel, scZoomReset)() + " · 左右拖动调节"
+			if showShortcuts != nil && showShortcuts() {
+				return resetWithShortcut() + " · 左右拖动调节"
 			}
 			return resetLabel + " · 左右拖动调节"
 		}
@@ -1658,7 +1666,11 @@ func (a *workspace) pdfNavigation(p palette, barMemo *ui.Memo[pdfNavLayout], wid
 				a.zoomControlWithLabels(p, func() float32 {
 					a.trackPDF()
 					return max(1, a.pdf.zoom)
-				}, "pdf-", " PDF", 100, 400, a.zoomPDF, a.setPDFZoom)
+				}, "pdf-", " PDF", 100, 400, func() bool {
+					a.trackUI()
+					a.trackPDF()
+					return a.zoomShortcutTarget() == zoomTargetPDF
+				}, a.zoomPDF, a.setPDFZoom)
 			}
 			if k.layout.showOverflow {
 				overflowOpen := ui.NewSignal(false)
