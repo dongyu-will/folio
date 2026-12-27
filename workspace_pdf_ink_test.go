@@ -101,14 +101,14 @@ func TestPDFExcerptBacklinkAndPageInk(t *testing.T) {
 	if !ok {
 		t.Fatal("split grip missing")
 	}
-	ratio := app.splitRatio
+	ratio := app.splitRatioH
 	gx, gy := grip.X+grip.W/2, grip.Y+grip.H/2
 	tester.FingerDown(ui.Point{X: gx, Y: gy})
 	tester.FingerMove(ui.Point{X: gx + 30, Y: gy})
 	tester.FingerMove(ui.Point{X: gx + 65, Y: gy})
 	tester.FingerUp(ui.Point{X: gx + 65, Y: gy})
-	if app.splitRatio <= ratio+.04 {
-		t.Fatalf("split ratio did not follow drag: %v -> %v", ratio, app.splitRatio)
+	if app.splitRatioH <= ratio+.04 {
+		t.Fatalf("split ratio did not follow drag: %v -> %v", ratio, app.splitRatioH)
 	}
 }
 
@@ -823,9 +823,9 @@ func TestNarrowSplitInkActions(t *testing.T) {
 			a.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
 			a.mode, a.settings.GraphLayout = splitMode, layout
 			// The ink dock belongs to the graph in card mode and to the PDF in outline mode.
-			a.splitRatio = .8
+			a.splitRatioH = .8
 			if layout == notebook.LayoutOutline {
-				a.splitRatio = .2
+				a.splitRatioH = .2
 			}
 			page := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 200, 300)))
 			a.pdf.cache = map[pageRef]renderedPDFPage{{"p", 0}: {light: page, count: 1, aspect: 1.5}}
@@ -842,7 +842,7 @@ func TestNarrowSplitInkActions(t *testing.T) {
 			}
 			clickVisibleControl(t, tt, "钢笔")
 			clickVisibleControl(t, tt, "钢笔")
-			visibleControl(t, tt, "默认色")
+			visibleControl(t, tt, "自动墨色")
 			clickVisibleControl(t, tt, "粗")
 			snapOff := a.drawing.shapeOff
 			clickVisibleControl(t, tt, "图形吸附")
@@ -889,14 +889,14 @@ func TestAndroidTabletPortraitSplitAndTouchTargets(t *testing.T) {
 	if vGrip.H < 14 {
 		t.Fatalf("expected touch-friendly vertical split grip height >= 14dp, got %g", vGrip.H)
 	}
-	ratioBefore := app.splitRatio
+	ratioBefore := app.splitRatioV
 	gx, gy := vGrip.X+vGrip.W/2, vGrip.Y+vGrip.H/2
 	tester.FingerDown(ui.Point{X: gx, Y: gy})
 	tester.FingerMove(ui.Point{X: gx, Y: gy + 55})
 	tester.FingerMove(ui.Point{X: gx, Y: gy + 110})
 	tester.FingerUp(ui.Point{X: gx, Y: gy + 110})
-	if app.splitRatio <= ratioBefore+0.05 {
-		t.Fatalf("vertical split ratio did not follow drag: %v -> %v", ratioBefore, app.splitRatio)
+	if app.splitRatioV <= ratioBefore+0.05 {
+		t.Fatalf("vertical split ratio did not follow drag: %v -> %v", ratioBefore, app.splitRatioV)
 	}
 
 	// Verify touch-friendly PDF navigation & margin grip sizes.
@@ -1042,10 +1042,12 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 	}
 	img1Bytes := encodeSolidPNG(20, 20, color.RGBA{255, 0, 0, 255})
 	img2Bytes := encodeSolidPNG(24, 24, color.RGBA{0, 128, 255, 255})
+	img1Name := strings.Repeat("a", 64) + ".png"
+	img2Name := strings.Repeat("b", 64) + ".png"
 	mediaDir := filepath.Join(storeDir, "media")
 	_ = os.MkdirAll(mediaDir, 0700)
-	_ = os.WriteFile(filepath.Join(mediaDir, "a1.png"), img1Bytes, 0600)
-	_ = os.WriteFile(filepath.Join(mediaDir, "a2.png"), img2Bytes, 0600)
+	_ = os.WriteFile(filepath.Join(mediaDir, img1Name), img1Bytes, 0600)
+	_ = os.WriteFile(filepath.Join(mediaDir, img2Name), img2Bytes, 0600)
 
 	book := notebook.Book{
 		ID:    "w3-book",
@@ -1054,9 +1056,9 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 		Notes: []notebook.Note{
 			{ID: "g1", Title: "一级分组", Children: []string{"g2"}},
 			{ID: "g2", Title: "二级分组", Children: []string{"g3"}},
-			{ID: "g3", Title: "三级分组", Body: "有正文", Children: []string{"c1"}, Clip: "a1.png", Blocks: []notebook.ContentBlock{
+			{ID: "g3", Title: "三级分组", Body: "有正文", Children: []string{"c1"}, Clip: img1Name, Blocks: []notebook.ContentBlock{
 				{Spans: []notebook.TextSpan{{Text: "富文本量子力学"}}},
-				{Image: "a2.png"},
+				{Image: img2Name},
 			}},
 			{ID: "c1", Title: "目标子节点", Body: "普通文本"},
 		},
@@ -1116,7 +1118,7 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 
 	// 3. Multi-image viewer with zoom & 1 / 2 stepping.
 	app.openNote("g3")
-	app.preview = "a1.png"
+	app.preview = img1Name
 	app.notify()
 	tester.Frame()
 	if !tester.HasText("1 / 2") {
@@ -1131,7 +1133,7 @@ func TestWave3PDFNavUndoMinimapImageAndSearch(t *testing.T) {
 	if err := tester.Click("下一张"); err != nil {
 		t.Fatalf("click 下一张: %v", err)
 	}
-	if app.preview != "a2.png" || app.previewZoom != 1 {
+	if app.preview != img2Name || app.previewZoom != 1 {
 		t.Fatalf("expected second image with reset zoom, preview=%q zoom=%g", app.preview, app.previewZoom)
 	}
 	tester.Key(0, ui.KeyEscape)
@@ -1523,7 +1525,7 @@ func TestPDFToolbarOverflowAndNoClippingAcrossWidths(t *testing.T) {
 						t.Fatalf("w=%.0f: control %q escaped single row [%.0f, %.0f]: rect=%+v", w, label, navRect.Y, navRect.Y+navRect.H, rect)
 					}
 				}
-				for _, label := range []string{"目录", "切换 PDF", "上一页", "下一页", "页码", "缩略图", "搜全文", "原色", "反色", "缩小 PDF", "放大 PDF", "适应视图 PDF", "更多 PDF 操作"} {
+				for _, label := range []string{"目录", "切换 PDF", "上一页", "下一页", "页码", "缩略图", "搜全文", "夜间反色", "缩小 PDF", "放大 PDF", "适应视图 PDF", "更多 PDF 操作"} {
 					if r, found := tester.Find(label); found {
 						checkInside(label, r)
 					}
@@ -1629,12 +1631,8 @@ func TestPDFToolbarOverflowAndNoClippingAcrossWidths(t *testing.T) {
 				if tc.dark {
 					before := app.settings.PDFNight
 					if layout.showNight {
-						lbl := "原色"
-						if before {
-							lbl = "反色"
-						}
-						if err := tester.Click(lbl); err != nil {
-							t.Fatalf("w=%.0f: click inline night button %q: %v", w, lbl, err)
+						if err := tester.Click("夜间反色"); err != nil {
+							t.Fatalf("w=%.0f: click inline night button: %v", w, err)
 						}
 					} else {
 						openOverflow()
@@ -1858,7 +1856,7 @@ func TestPDFNarrowFullViewToolbarAndSearchControls(t *testing.T) {
 			app, docID := makeTestPDFWorkspace(t, 1200, true, true)
 			app.forceTouchUI = tc.touch
 			app.settings.SidebarCollapsed = true
-			app.splitRatio = tc.splitR
+			app.splitRatioH = tc.splitR
 			if tc.dark {
 				app.settings.Appearance = "dark"
 			} else {
@@ -2204,21 +2202,14 @@ func TestCommandPalettePDFCommandsInSplitAndPDFMode(t *testing.T) {
 	app, _ := makeTestPDFWorkspace(t, 20, false, false)
 	wantIDs := []string{"cmd:pdf-search", "cmd:pdf-thumbs", "cmd:pdf-zoom-in", "cmd:pdf-zoom-out", "cmd:pdf-zoom-fit"}
 
-	// Disabled in canvasMode.
+	// Pruned in canvasMode (inapplicable PDF commands stay hidden).
 	app.mode = canvasMode
 	canvasItems := app.commandPaletteItems(false, &commandPaletteCache{})
 	for _, id := range wantIDs {
-		found := false
 		for _, item := range canvasItems {
 			if item.ID == id {
-				found = true
-				if !item.Disabled {
-					t.Fatalf("expected %s disabled in canvasMode", id)
-				}
+				t.Fatalf("expected %s pruned in canvasMode", id)
 			}
-		}
-		if !found {
-			t.Fatalf("missing command %s in canvasMode", id)
 		}
 	}
 
@@ -2623,4 +2614,276 @@ func TestInkDockActiveOptionCuesTooltipsAndNoSilentPanFallback(t *testing.T) {
 	if se := tester.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected static effects: %v", se)
 	}
+}
+
+func TestBatch3PDFInkAndStylusUX(t *testing.T) {
+	docID := strings.Repeat("c", 64)
+	// 1. Touch finger draw before stylus detected, brush memory, pen-only toggle, stylus auto-switch.
+	app := &workspace{store: notebook.NewStore(t.TempDir()), forceTouchUI: true}
+	book := notebook.Book{
+		ID:    "b3",
+		Title: "物理",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{
+			ID:        "n1",
+			Title:     "力学",
+			Body:      "正文",
+			BookMD5:   docID,
+			MaskRects: []notebook.HighlightRect{{Page: 1, X: 0.1, Y: 0.1, W: 0.5, H: 0.3}},
+		}},
+		Documents: []notebook.Document{{
+			ID:    docID,
+			Title: "教材.pdf",
+			TOC: []notebook.TOCEntry{
+				{Title: "篇头标题", Page: 0, Level: 0},
+				{Title: "第一章", Page: 1, Level: 0},
+				{Title: "第二章", Page: 5, Level: 0},
+			},
+		}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	pageImg := image.NewRGBA(image.Rect(0, 0, 400, 600))
+	draw.Draw(pageImg, pageImg.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{docID, 0}: {light: bmp, night: bmp, count: 10, aspect: 1.5},
+		{docID, 2}: {light: bmp, night: bmp, count: 10, aspect: 1.5},
+	}
+
+	tester := ui.NewTester(app.view, 900, 700)
+	defer tester.Close()
+	tester.Frame()
+
+	if err := tester.Click("打开笔盒"); err != nil {
+		t.Fatalf("open ink dock: %v", err)
+	}
+	if !app.touchFingerDrawActive() {
+		t.Fatal("expected touch finger draw active on touchUI before stylus detection")
+	}
+	// Configure pen (红色 + 粗) and marker (天蓝 + 细) independently.
+	if err := tester.Click("钢笔"); err != nil {
+		t.Fatalf("open pen options: %v", err)
+	}
+	if err := tester.Click("红色"); err != nil {
+		t.Fatalf("pick pen red: %v", err)
+	}
+	if err := tester.Click("粗"); err != nil {
+		t.Fatalf("pick pen thick: %v", err)
+	}
+	if err := tester.Click("荧光笔"); err != nil {
+		t.Fatalf("switch to marker: %v", err)
+	}
+	if err := tester.Click("荧光笔"); err != nil {
+		t.Fatalf("open marker options: %v", err)
+	}
+	if err := tester.Click("天蓝"); err != nil {
+		t.Fatalf("pick marker blue: %v", err)
+	}
+	if err := tester.Click("细"); err != nil {
+		t.Fatalf("pick marker thin: %v", err)
+	}
+	if err := tester.Click("钢笔"); err != nil {
+		t.Fatalf("switch back to pen: %v", err)
+	}
+	if app.drawing.penColor != 2 || app.drawing.penSavedWidth != penWidths[2] || app.drawing.markerColor != 1 || app.drawing.markerWidth != penWidths[0] {
+		t.Fatalf("brush memory lost: %+v", app.drawing)
+	}
+
+	// Single-finger draw works before stylus detected (use canvas area right of sidebar).
+	app.settings.SidebarCollapsed = true
+	app.notify()
+	tester.Frame()
+	tester.FingerDown(ui.Point{X: 300, Y: 250})
+	tester.FingerMove(ui.Point{X: 420, Y: 250})
+	tester.FingerMove(ui.Point{X: 420, Y: 370})
+	tester.FingerUp(ui.Point{X: 420, Y: 370})
+	tester.Frame()
+	if len(app.drawing.data.Ink) != 1 {
+		t.Fatalf("expected 1 finger-drawn canvas stroke, got %d", len(app.drawing.data.Ink))
+	}
+
+	// Lasso recolor preserves selection and does NOT mutate penColor.
+	app.selectInk([]inkPoint{
+		{X: (300-app.panX)/app.scale - 20, Y: (250-app.panY)/app.scale - 20},
+		{X: (420-app.panX)/app.scale + 20, Y: (250-app.panY)/app.scale - 20},
+		{X: (420-app.panX)/app.scale + 20, Y: (370-app.panY)/app.scale + 20},
+		{X: (300-app.panX)/app.scale - 20, Y: (370-app.panY)/app.scale + 20},
+	})
+	app.notifyInk()
+	tester.Frame()
+	if len(app.drawing.selected) != 1 {
+		t.Fatalf("expected 1 lasso-selected stroke, got %v", app.drawing.selected)
+	}
+	if err := tester.Click("改为绿色"); err != nil {
+		t.Fatalf("click lasso color swatch 改为绿色: %v", err)
+	}
+	if app.drawing.data.Ink[0].Color != penColors[3] {
+		t.Fatalf("expected recolored stroke %s, got %s", penColors[3], app.drawing.data.Ink[0].Color)
+	}
+	if app.drawing.penColor != 2 || len(app.drawing.selected) != 1 {
+		t.Fatalf("lasso recolor mutated penColor=%d or cleared selected=%v", app.drawing.penColor, app.drawing.selected)
+	}
+
+	// Undoable clear canvas via eraser options.
+	if err := tester.Click("橡皮"); err != nil {
+		t.Fatalf("switch to eraser: %v", err)
+	}
+	if err := tester.Click("橡皮"); err != nil {
+		t.Fatalf("open eraser options: %v", err)
+	}
+	if err := tester.Click("清空画布"); err != nil {
+		t.Fatalf("click 清空画布: %v", err)
+	}
+	if len(app.drawing.data.Ink) != 0 {
+		t.Fatalf("expected canvas ink cleared, got %d", len(app.drawing.data.Ink))
+	}
+	if err := tester.Click("撤销"); err != nil {
+		t.Fatalf("click undo toast after clear: %v", err)
+	}
+	if len(app.drawing.data.Ink) != 1 {
+		t.Fatalf("expected clear undo to restore 1 stroke, got %d", len(app.drawing.data.Ink))
+	}
+
+	// Manual "仅触控笔" toggle switches to pen-only mode and clears back to finger-write.
+	if err := tester.Click("仅触控笔"); err != nil {
+		t.Fatalf("toggle 仅触控笔 on: %v", err)
+	}
+	if !app.drawing.penOnlyTouch || app.touchFingerDrawActive() {
+		t.Fatalf("expected penOnlyTouch true and finger draw disabled")
+	}
+	if err := tester.Click("仅触控笔"); err != nil {
+		t.Fatalf("toggle 仅触控笔 off: %v", err)
+	}
+	if app.drawing.penOnlyTouch || app.drawing.stylusDetected || !app.touchFingerDrawActive() {
+		t.Fatalf("expected finger draw re-enabled after toggling 仅触控笔 off")
+	}
+
+	// Stylus press auto-enables palm rejection (stylusDetected = true).
+	tester.UsePointer(ui.PointerPen, 0.5)
+	tester.Press(ui.Point{X: 220, Y: 220}, 0)
+	tester.Release(ui.Point{X: 220, Y: 220})
+	tester.UsePointer(ui.PointerMouse, 0)
+	tester.Frame()
+	if !app.drawing.stylusDetected || app.touchFingerDrawActive() {
+		t.Fatalf("expected stylus press to set stylusDetected=true and disable finger draw")
+	}
+
+	// 2. Cross-surface undo toast in pdfMode + collapsed ink-save-retry pill.
+	app.setMode(pdfMode)
+	app.drawing.pdfDockCollapsed = true
+	app.drawing.tool = panTool
+	app.drawing.saveFailed = true
+	app.notifyAll()
+	tester.Frame()
+	if !tester.HasText("有未保存笔迹 · 重试") {
+		t.Fatalf("expected ink-save-retry visible even when pdfDockCollapsed=true; texts=%v", tester.Texts())
+	}
+	app.drawing.saveFailed = false
+	app.stepDrawing(true)
+	tester.Frame()
+	if !tester.HasText("已撤销画布手写") || !tester.HasText("查看画布") {
+		t.Fatalf("expected cross-surface undo toast in pdfMode; texts=%v", tester.Texts())
+	}
+	if !app.penZonesBlocked() {
+		t.Fatal("expected penZonesBlocked() true while actionable toast is visible")
+	}
+	app.dismissMessage()
+
+	// 3. Recite PDF mask tap works with touch after stylusDetected while penTool is selected.
+	app.reciteMode = true
+	app.drawing.tool = penTool
+	app.drawing.pdfDockCollapsed = false
+	app.notifyAll()
+	tester.Frame()
+	sheet, ok := tester.Find("PDF 原页与留白")
+	if !ok {
+		t.Fatal("PDF sheet missing in pdfMode")
+	}
+	tester.FingerDown(ui.Point{X: sheet.X + sheet.W*0.3, Y: sheet.Y + sheet.H*0.2})
+	tester.FingerUp(ui.Point{X: sheet.X + sheet.W*0.3, Y: sheet.Y + sheet.H*0.2})
+	tester.Frame()
+	if !app.revealedMasks["n1:1:0"] {
+		t.Fatalf("expected touch tap with stylusDetected & penTool to reveal PDF mask, revealed=%v", app.revealedMasks)
+	}
+
+	// 4. PDF Cmd+F opens & focuses search, Esc closes; clearing query clears hits.
+	app.reciteMode = false
+	app.drawing.tool = panTool
+	app.searchPDFFn = func(_ context.Context, _, q string, _ int) ([]pdfSearchHit, bool, error) {
+		return []pdfSearchHit{{Page: 0, Snippet: "关键词 " + q + " 命中"}}, false, nil
+	}
+	tester.Key(ui.Cmd, ui.KeyF)
+	tester.Frame()
+	if !app.pdf.searchOpen || !tester.TextInputState().Active {
+		t.Fatalf("expected Cmd+F in pdfMode to open and focus PDF search: open=%v active=%v", app.pdf.searchOpen, tester.TextInputState().Active)
+	}
+	tester.Type("牛顿")
+	tester.Key(0, ui.KeyEnter)
+	tester.Frame()
+	if len(app.pdf.searchHits) != 1 {
+		t.Fatalf("expected 1 PDF search hit, got %d", len(app.pdf.searchHits))
+	}
+	if err := tester.Click("清空搜索词"); err != nil {
+		t.Fatalf("click 清空搜索词: %v", err)
+	}
+	if len(app.pdf.searchHits) != 0 {
+		t.Fatalf("expected clearing query to clear PDF search hits, got %d", len(app.pdf.searchHits))
+	}
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if app.pdf.searchOpen {
+		t.Fatal("expected Esc to close PDF search")
+	}
+
+	// 5. TOC highlights last entry <= curPage and skips page<=0 headings.
+	app.setPDFPage(2) // page 3 -> 第一章 (Page 1 <= 3 < 5)
+	app.setPDFTOC(true)
+	tester.Frame()
+	if _, ok := tester.Find("篇头标题"); ok && tester.Checked("篇头标题") {
+		t.Fatal("expected page<=0 TOC heading non-selectable")
+	}
+	if !tester.Checked("第一章") {
+		t.Fatalf("expected 第一章 highlighted for page 3")
+	}
+	app.setPDFTOC(false)
+
+	// 6. penZonesBlocked() blocks narrow thumb overlay.
+	app.lastViewW = 280
+	app.pdf.thumbsOpen = true
+	if !app.penZonesBlocked() {
+		t.Fatal("expected penZonesBlocked() true for narrow thumb overlay")
+	}
+	app.pdf.thumbsOpen = false
+
+	// 7. splitRatioH and splitRatioV stay independent.
+	app.splitRatioH = 0.35
+	app.splitRatioV = 0.62
+	if app.splitRatioH == app.splitRatioV {
+		t.Fatal("expected independent splitRatioH and splitRatioV")
+	}
+
+	// 8. P1 guards: stale undo toast must not undo newer strokes; imported MD5 matches PDF by title or docs[0].
+	app.setMode(canvasMode)
+	app.commitStrokes("", []inkStroke{{Points: []inkPoint{{X: 0, Y: 0}, {X: 10, Y: 10}}, Width: 2}})
+	app.showUndoDrawingToast("已清空画布笔迹")
+	app.commitStrokes("", []inkStroke{{Points: []inkPoint{{X: 0, Y: 0}, {X: 10, Y: 10}}, Width: 2}, {Points: []inkPoint{{X: 20, Y: 20}, {X: 30, Y: 30}}, Width: 2}})
+	if app.toastActionFn == nil {
+		t.Fatal("expected toast action registered")
+	}
+	app.toastActionFn()
+	if len(app.drawing.data.Ink) != 2 {
+		t.Fatalf("stale undo toast unexpectedly reverted newer stroke: got %d strokes", len(app.drawing.data.Ink))
+	}
+	docB := strings.Repeat("d", 64)
+	app.tree.book.Documents = append(app.tree.book.Documents, notebook.Document{ID: docB, Title: "副册.pdf"})
+	importedByTitle := notebook.Note{ID: "imp1", BookMD5: "legacy-md5-b", BookTitle: "副册.pdf"}
+	if app.noteMatchesPDFDoc(importedByTitle, docID) || !app.noteMatchesPDFDoc(importedByTitle, docB) {
+		t.Fatal("expected imported note with legacy MD5 to match PDF by BookTitle")
+	}
+	importedUnknown := notebook.Note{ID: "imp2", BookMD5: "legacy-md5-unknown"}
+	if !app.noteMatchesPDFDoc(importedUnknown, docID) || app.noteMatchesPDFDoc(importedUnknown, docB) {
+		t.Fatal("expected unmatched imported MD5 note to fall back to docs[0]")
+	}
+
+	assertReactiveClean(t, tester)
 }

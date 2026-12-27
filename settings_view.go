@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"maps"
-	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -15,6 +14,11 @@ import (
 )
 
 func (a *workspace) saveSettings(next notebook.Settings) bool {
+	if a.settingsLoadFailed {
+		a.showMessage("因启动时未能读取原设置，已暂停保存设置以保护原文件", true)
+		a.notify()
+		return false
+	}
 	if a.store != nil {
 		if err := a.store.SaveSettings(next); err != nil {
 			a.showError(err)
@@ -27,6 +31,7 @@ func (a *workspace) saveSettings(next notebook.Settings) bool {
 		a.settings.WheelZoomMod != next.WheelZoomMod ||
 		!maps.Equal(a.settings.Shortcuts, next.Shortcuts)
 	a.settings = next
+	a.settingsLoadFailed = false
 	if shortcutsChanged {
 		a.shortcutRev++
 	}
@@ -35,6 +40,8 @@ func (a *workspace) saveSettings(next notebook.Settings) bool {
 		if win := a.window(); win != nil {
 			_ = win.SetBackgroundColor(windowBackgroundForAppearance(next.Appearance))
 		}
+		a.notifyAll()
+		return true
 	}
 	a.notify()
 	return true
@@ -60,6 +67,7 @@ func (a *workspace) openPreferences() {
 		a.page = browse
 	}
 	a.settingsStorageHandled = a.settingsStorageReq
+	a.settingsUpdateHandled = a.settingsUpdateReq
 	a.preferencesOpen = true
 	if a.settingsScroll != nil {
 		a.settingsScroll.ScrollTo(0, 0)
@@ -72,6 +80,7 @@ func (a *workspace) openPreferencesAtStorage() {
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
+	a.settingsUpdateHandled = a.settingsUpdateReq
 	a.preferencesOpen = true
 	a.settingsStorageReq++
 	a.refreshStorageBytes()
@@ -84,9 +93,7 @@ func (a *workspace) openPreferencesAtUpdate() {
 	}
 	a.settingsStorageHandled = a.settingsStorageReq
 	a.preferencesOpen = true
-	if a.settingsScroll != nil {
-		a.settingsScroll.ScrollTo(0, math.MaxFloat32)
-	}
+	a.settingsUpdateReq++
 	a.refreshStorageBytes()
 	a.notify()
 }
@@ -476,7 +483,6 @@ func (a *workspace) displaySettings(p palette, compact bool) {
 					next := a.settings
 					next.Appearance = value
 					a.saveSettings(next)
-					a.notifyAll()
 				})
 			})
 		})
@@ -526,7 +532,13 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 			}
 		})
 	}
-	settingGroup(p, icShortcut, "快捷键与手势", func() {
+	groupTitle := "快捷键与手势"
+	toggleTitle := "滚轮手势与键盘快捷键"
+	if touch {
+		groupTitle = "键盘快捷键"
+		toggleTitle = "键盘快捷键"
+	}
+	settingGroup(p, icShortcut, groupTitle, func() {
 		var co *ui.CollapsibleParts
 		ui.Row().Style(style.MinHeight(57), style.Width(style.Fill), style.NoShrink(true), style.Padding(8, 16), style.Gap(10), style.Align(style.Center)).Children(func() {
 			co = ui.CollapsibleBase(expanded)
@@ -541,7 +553,7 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 					chevronPoseAttr(expanded.Get),
 				)
 				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
-					ui.Text("滚轮手势与键盘快捷键").Style(style.FontSize(13), style.FontWeight(550), style.TextColor(p.ink), style.SingleLine(true))
+					ui.Text(toggleTitle).Style(style.FontSize(13), style.FontWeight(550), style.TextColor(p.ink), style.SingleLine(true))
 					ui.Text(func() string {
 						a.trackUI()
 						return a.shortcutSummary()
@@ -557,34 +569,36 @@ func (a *workspace) shortcutSettings(p palette, compact bool) {
 		})
 		co.Panel(func(panel ui.Element) {
 			panel.Style(style.Width(style.Fill), trPanelSlideV)
-			horizontalRule(p)
-			settingRow(p, compact, "横向移动画布 / 窗口", "按住修饰键配合鼠标滚轮上下滚动，左右平移画布或放大的 PDF", func() {
-				ui.Dynamic(func() {
-					a.trackUI()
-					segmentsWithLayout(p, touch, segmentLayout{labelPrefix: "横向移动："}, []segment[string]{
-						{wheelModLabel(wheelModShift), wheelModShift, nil},
-						{wheelModLabel(wheelModAlt), wheelModAlt, nil},
-						{wheelModLabel(wheelModCtrl), wheelModCtrl, nil},
-						{"关闭", wheelModOff, nil},
-					}, a.wheelPanMod(), func(value string) {
-						a.setWheelPanMod(value)
+			if !touch {
+				horizontalRule(p)
+				settingRow(p, compact, "横向移动画布 / 窗口", "按住修饰键配合鼠标滚轮上下滚动，左右平移画布或放大的 PDF", func() {
+					ui.Dynamic(func() {
+						a.trackUI()
+						segmentsWithLayout(p, touch, segmentLayout{labelPrefix: "横向移动："}, []segment[string]{
+							{wheelModLabel(wheelModShift), wheelModShift, nil},
+							{wheelModLabel(wheelModAlt), wheelModAlt, nil},
+							{wheelModLabel(wheelModCtrl), wheelModCtrl, nil},
+							{"关闭", wheelModOff, nil},
+						}, a.wheelPanMod(), func(value string) {
+							a.setWheelPanMod(value)
+						})
 					})
 				})
-			})
-			horizontalRule(p)
-			settingRow(p, compact, "缩放画布 / PDF", "按住修饰键配合鼠标滚轮上下滚动，以指针位置为中心缩放", func() {
-				ui.Dynamic(func() {
-					a.trackUI()
-					segmentsWithLayout(p, touch, segmentLayout{labelPrefix: "缩放："}, []segment[string]{
-						{wheelModLabel(wheelModCtrl), wheelModCtrl, nil},
-						{wheelModLabel(wheelModAlt), wheelModAlt, nil},
-						{wheelModLabel(wheelModShift), wheelModShift, nil},
-						{"关闭", wheelModOff, nil},
-					}, a.wheelZoomMod(), func(value string) {
-						a.setWheelZoomMod(value)
+				horizontalRule(p)
+				settingRow(p, compact, "缩放画布 / PDF", "按住修饰键配合鼠标滚轮上下滚动，以指针位置为中心缩放", func() {
+					ui.Dynamic(func() {
+						a.trackUI()
+						segmentsWithLayout(p, touch, segmentLayout{labelPrefix: "缩放："}, []segment[string]{
+							{wheelModLabel(wheelModCtrl), wheelModCtrl, nil},
+							{wheelModLabel(wheelModAlt), wheelModAlt, nil},
+							{wheelModLabel(wheelModShift), wheelModShift, nil},
+							{"关闭", wheelModOff, nil},
+						}, a.wheelZoomMod(), func(value string) {
+							a.setWheelZoomMod(value)
+						})
 					})
 				})
-			})
+			}
 			horizontalRule(p)
 			settingRow(p, compact, "PDF 上一页 / 下一页", "分屏或 PDF 模式下翻页（PageUp / PageDown 无需修饰键）", func() {
 				ui.Dynamic(func() {
@@ -730,6 +744,8 @@ func (a *workspace) aboutSettings(p palette, compact bool) {
 		canInstall bool
 		pending    string
 		releaseURL string
+		busy       bool
+		editing    bool
 	}
 	ctrlKey := ui.NewMemo(func() aboutControlsKey {
 		a.trackUI()
@@ -750,6 +766,8 @@ func (a *workspace) aboutSettings(p palette, compact bool) {
 			canInstall: canInstall,
 			pending:    pending,
 			releaseURL: rel,
+			busy:       a.busy,
+			editing:    a.editing(),
 		}
 	})
 	isDownloading := ui.NewMemo(func() bool {
@@ -811,7 +829,7 @@ func (a *workspace) aboutSettings(p palette, compact bool) {
 					}
 				})
 			case updateRelaunchRequired:
-				a.settingPrimaryButton(p, "立即重启", icUpdateRefresh, false, a.relaunchApp)
+				a.settingPrimaryButton(p, "立即重启", icUpdateRefresh, k.busy || k.editing, a.relaunchApp)
 			case updatePermissionRequired:
 				controlsRow(func() {
 					a.settingPrimaryButton(p, "立即安装", icImport, false, a.installUpdate)
@@ -858,7 +876,7 @@ func (a *workspace) aboutSettings(p palette, compact bool) {
 		})
 	}
 
-	settingGroup(p, icInfo, "关于 Folio", func() {
+	group := settingGroup(p, icInfo, "关于 Folio", func() {
 		ui.Column().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(12, 16), style.Gap(10)).Children(func() {
 			titleBlock := func(col ui.Element) {
 				col.Style(style.Gap(3)).Children(func() {
@@ -960,6 +978,15 @@ func (a *workspace) aboutSettings(p palette, compact bool) {
 			})
 		})
 	})
+	ui.Watch(func() int {
+		a.trackUI()
+		return a.settingsUpdateReq
+	}, func(req, _ int) {
+		if req > a.settingsUpdateHandled && group.Valid() {
+			a.settingsUpdateHandled = req
+			group.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.End, NearestContainer: true})
+		}
+	})
 }
 
 func (a *workspace) openExternalURL(rawURL string) {
@@ -1008,7 +1035,7 @@ func updateStatusPresentation(p palette, st updateUIState) (string, style.Color)
 	case updateRelaunchRequired:
 		return "更新已就绪，重启后生效", p.accent
 	case updatePermissionRequired:
-		return "请在系统设置中允许 Folio 安装未知来源应用，授权后再次点击「立即安装」", p.secondary
+		return "请在系统设置中允许 Folio 安装未知来源应用，授权后返回将自动继续安装（也可手动点击「立即安装」）", p.secondary
 	case updateDeferredForeground:
 		return "下载已完成，返回应用将自动打开安装器", p.accent
 	case updateInstallerLaunched:
@@ -1025,8 +1052,9 @@ func updateStatusPresentation(p palette, st updateUIState) (string, style.Color)
 
 func formatUpdateProgress(downloaded, total int64) string {
 	if total > 0 {
-		pct := int(min(100, max(0, downloaded*100/total)))
-		return fmt.Sprintf("正在下载更新… %d%%", pct)
+		clamped := min(max(int64(0), downloaded), total)
+		pct := int(min(100, max(0, clamped*100/total)))
+		return fmt.Sprintf("正在下载更新… %d%% · %s / %s", pct, notebook.FormatByteSize(clamped), notebook.FormatByteSize(total))
 	}
 	if downloaded <= 0 {
 		return "正在下载更新…"

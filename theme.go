@@ -315,12 +315,12 @@ func primaryButton(p palette, label string, icon *ui.SVG, disabled bool, pressed
 	return accentButton(p, 36, 14, 13, 14, label, icon, disabled, pressed)
 }
 
-func colorSwatchDot(p palette, key, label string, size, dotSize float32, borderW float32, color style.Color, selected bool, onClick func()) {
+func colorSwatchDot(p palette, key, label string, size, dotSize float32, borderW float32, color style.Color, selected bool, onClick func()) ui.Element {
 	sw := ui.ButtonBase()
 	if key != "" {
 		sw = sw.Key(key)
 	}
-	sw.Style(
+	return sw.Style(
 		style.Width(size), style.Height(size), style.Radius(99),
 		style.Align(style.Center), style.Justify(style.Center),
 		selectScalePoseAttr(func() bool { return selected }),

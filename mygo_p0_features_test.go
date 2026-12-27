@@ -347,21 +347,24 @@ func TestTouchSettingsExposesCollapsedShortcuts(t *testing.T) {
 	if !tester.HasText("触控笔与平板") {
 		t.Fatalf("expected 触控笔与平板 group in touch Settings, texts=%v", tester.Texts())
 	}
-	if !tester.HasText("滚轮手势与键盘快捷键") {
-		t.Fatalf("expected 滚轮手势与键盘快捷键 group in touch Settings, texts=%v", tester.Texts())
+	if !tester.HasText("键盘快捷键") || !tester.HasText("连接外接键盘时可用快捷键") {
+		t.Fatalf("expected 键盘快捷键 group in touch Settings, texts=%v", tester.Texts())
 	}
 	// Collapsed by default: inner rows are not visible yet.
-	if tester.HasText("横向移动画布 / 窗口") {
+	if tester.HasText("PDF 上一页 / 下一页") || tester.HasText("横向移动画布 / 窗口") {
 		t.Fatalf("expected shortcutSettings to be collapsed by default on touchUI, texts=%v", tester.Texts())
 	}
 
-	// Expanding reveals shortcut rows and reset controls.
+	// Expanding reveals keyboard rows and reset controls while hiding desktop-only wheel rows.
 	if err := tester.Click("展开或折叠快捷键设置"); err != nil {
 		t.Fatalf("click shortcuts toggle: %v", err)
 	}
 	settleFrames(tester, 400*time.Millisecond)
-	if !tester.HasText("横向移动画布 / 窗口") || !tester.HasText("恢复默认") {
-		t.Fatalf("expected expanded shortcut rows and reset control, texts=%v", tester.Texts())
+	if !tester.HasText("PDF 上一页 / 下一页") || !tester.HasText("恢复默认") {
+		t.Fatalf("expected expanded keyboard rows and reset control, texts=%v", tester.Texts())
+	}
+	if tester.HasText("横向移动画布 / 窗口") || tester.HasText("缩放画布 / PDF") {
+		t.Fatalf("expected desktop-only wheel modifier rows hidden on touchUI, texts=%v", tester.Texts())
 	}
 	assertReactiveClean(t, tester)
 }

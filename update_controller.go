@@ -94,9 +94,23 @@ func (a *workspace) hasUpdateBadge() bool {
 }
 
 func (a *workspace) dismissUpdateBanner() {
+	var ver string
 	a.updateMu.Lock()
 	a.updateBannerDismissed = true
+	if a.update.info != nil {
+		ver = strings.TrimSpace(a.update.info.Version)
+	}
 	a.updateMu.Unlock()
+	if ver != "" && a.settings.DismissedUpdateVersion != ver && !a.settingsLoadFailed {
+		next := a.settings
+		next.DismissedUpdateVersion = ver
+		a.settings = next
+		if a.store != nil {
+			if err := a.store.SaveSettings(next); err != nil {
+				log.Printf("folio warning: save dismissedUpdateVersion %q: %v", ver, err)
+			}
+		}
+	}
 }
 
 func (a *workspace) setUpdateState(fn func(*updateUIState)) {
@@ -156,7 +170,7 @@ func (a *workspace) recordUpdateCheckUnix(nowUnix int64) {
 		next := a.settings
 		next.LastUpdateCheckUnix = nowUnix
 		a.settings = next
-		if a.store != nil {
+		if a.store != nil && !a.settingsLoadFailed {
 			if err := a.store.SaveSettings(next); err != nil {
 				log.Printf("folio warning: save lastUpdateCheckUnix %d: %v", nowUnix, err)
 			}
@@ -258,7 +272,7 @@ func (a *workspace) maybeAutoCheckUpdates() {
 			phase: updateAvailable,
 			info:  &cp,
 		}
-		a.updateBannerDismissed = false
+		a.updateBannerDismissed = cp.Version != "" && cp.Version == a.settings.DismissedUpdateVersion
 	})
 }
 
@@ -273,6 +287,10 @@ func (a *workspace) checkForUpdates() {
 	if checkFn == nil {
 		checkFn = checkAppUpdate
 	}
+	pendingFn := a.checkPendingAndroidUpdateFn
+	if pendingFn == nil && runtime.GOOS == "android" {
+		pendingFn = checkPendingAndroidUpdate
+	}
 	a.updateMu.Unlock()
 	a.notify()
 
@@ -280,10 +298,26 @@ func (a *workspace) checkForUpdates() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		info, err := checkFn(ctx)
+		var pendingInfo *updateInfo
+		var canInstallNow bool
+		if pendingFn != nil {
+			pendingInfo, canInstallNow = pendingFn()
+		}
 		a.setUpdateState(func(st *updateUIState) {
 			switch {
 			case errors.Is(err, errNoPublishedRelease):
 				*st = updateUIState{phase: updateNoRelease}
+			case err != nil && pendingInfo != nil:
+				cp := *pendingInfo
+				targetPhase := updateAvailable
+				if !canInstallNow {
+					targetPhase = updatePermissionRequired
+				}
+				*st = updateUIState{
+					phase: targetPhase,
+					info:  &cp,
+				}
+				a.updateBannerDismissed = false
 			case err != nil:
 				*st = updateUIState{
 					phase:   updateError,
@@ -293,6 +327,9 @@ func (a *workspace) checkForUpdates() {
 				*st = updateUIState{phase: updateUpToDate}
 			default:
 				cp := *info
+				if pendingInfo != nil && pendingInfo.Version == cp.Version {
+					cp.PendingPath = pendingInfo.PendingPath
+				}
 				*st = updateUIState{
 					phase: updateAvailable,
 					info:  &cp,
@@ -337,7 +374,7 @@ func (a *workspace) cancelUpdateDownload() {
 }
 
 func (a *workspace) installUpdate() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
 	a.updateMu.Lock()
 	if a.update.phase == updateChecking || a.update.phase == updateDownloading || a.update.info == nil {
 		a.updateMu.Unlock()
@@ -444,6 +481,9 @@ func (a *workspace) installUpdate() {
 		}, func() {
 			if completed {
 				a.clearUpdateProgress()
+				if err != nil && !a.preferencesOpen {
+					a.showErrorAction(summarizeUpdateError(err), "查看更新", a.openPreferencesAtUpdate)
+				}
 			}
 		})
 		if err == nil && res.FallbackURL != "" && ui.SafeToOpen(res.FallbackURL) && !a.isDownloadSuperseded(gen) {
@@ -458,6 +498,16 @@ func (a *workspace) installUpdate() {
 }
 
 func (a *workspace) relaunchApp() {
+	if a.busy || a.editing() {
+		a.showMessage("当前有导入、备份或编辑正在进行，请完成后再重启", true)
+		a.notify()
+		return
+	}
+	if err := a.flushPendingWrites(); err != nil {
+		a.showError(err)
+		a.notify()
+		return
+	}
 	if a.relaunchFn != nil {
 		a.relaunchFn()
 		return
@@ -508,11 +558,15 @@ func (a *workspace) onAndroidInstallState(raw []byte) {
 	default:
 		return
 	}
-	a.setUpdateState(func(st *updateUIState) {
+	a.setUpdateStateAndProgress(func(st *updateUIState) {
 		st.phase = nextPhase
 		st.errText = errText
 		if nextPhase == updatePermissionRequired {
 			a.updateBannerDismissed = false
+		}
+	}, func() {
+		if nextPhase == updateError && !a.preferencesOpen {
+			a.showErrorAction(errText, "查看更新", a.openPreferencesAtUpdate)
 		}
 	})
 }

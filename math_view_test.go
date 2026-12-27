@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"image"
 	"strings"
 	"testing"
 	"time"
@@ -773,5 +774,59 @@ func BenchmarkFigraOverlayPointerBurst(b *testing.B) {
 			tester.MoveTo(ui.Point{X: pt.X + float32(j+1), Y: pt.Y + float32((i+j)%3)})
 		}
 		tester.ReleaseButton(ui.Point{X: pt.X + 20, Y: pt.Y}, 0)
+	}
+}
+
+func TestBatch4ClipNoFlashAndFigraNarrowToolbar(t *testing.T) {
+	// 1. Pending clip image dims do NOT flash Excerpt text before clip settles.
+	store := notebook.NewStore(t.TempDir())
+	clipRef := strings.Repeat("b", 64) + ".png"
+	book := notebook.Book{
+		ID:    "clip-book",
+		Title: "摘录测试",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{
+			ID:      "n1",
+			Title:   "带摘录卡片",
+			Clip:    clipRef,
+			Excerpt: "不应闪现的 OCR 摘录文本",
+			Body:    "正式正文说明",
+		}},
+	}
+	app := &workspace{store: store}
+	app.postUI = func(func()) {} // keep async probe pending
+	app.media.probeDimsFn = func(string) (image.Point, mediaFailKind) {
+		return image.Pt(200, 100), mediaFailNone
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+	tester := ui.NewTester(app.view, 900, 700)
+	defer tester.Close()
+	tester.Frame()
+	if tester.HasText("不应闪现的 OCR 摘录文本") {
+		t.Fatalf("expected pending clip image not to flash excerpt text; texts=%v", tester.Texts())
+	}
+	if !tester.HasText("正式正文说明") {
+		t.Fatalf("expected body text visible while clip loads; texts=%v", tester.Texts())
+	}
+
+	// 2. Narrow (<500px) Figra overlay toolbar hides desktop hint and keeps controls visible.
+	dsl := "size 540 360\nrange x 0..3*pi y auto\naxes grid=true x=\"x\" y=\"y\"\nf(x) = e^{-x}\\sin x on 0..3*pi, color=primary_curve\n"
+	app.openFigraPreview(dsl)
+	narrow := ui.NewTester(app.view, 400, 760)
+	defer narrow.Close()
+	narrow.Frame()
+	waitTester(t, narrow, "narrow Figra controls ready", func() bool {
+		return accessEnabled(narrow, "放大图表")
+	})
+	if narrow.HasText("拖拽平移 · 滚轮缩放") || narrow.HasText("拖拽平移 · 双指缩放") {
+		t.Fatalf("expected narrow Figra toolbar to hide stage hint; texts=%v", narrow.Texts())
+	}
+	for _, label := range []string{"缩小图表", "放大图表", "重置视角", "关闭图表预览"} {
+		r, ok := narrow.Find(label)
+		if !ok || r.X+r.W > 401 {
+			t.Fatalf("expected narrow Figra toolbar button %q within 400px: ok=%v rect=%+v", label, ok, r)
+		}
 	}
 }

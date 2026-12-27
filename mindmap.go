@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 )
 
 type mapNode struct {
@@ -18,6 +19,7 @@ type mapNode struct {
 	active      bool
 	hasKids     bool
 	expanded    bool
+	truncated   bool // true when max layout depth prevents in-place expansion; click navigates into scope
 	inGroup     bool // true when card lives inside a 2D leaf-grid group box (single trunk edge instead of spaghetti)
 	isHeading   bool
 	isFrameHead bool // true when rendered as the embedded header/intro inside a framework section
@@ -662,7 +664,14 @@ func (a *workspace) hasCollapsedBranches() bool {
 func (a *workspace) toggleBranch(id string) {
 	trail := a.currentTrail()
 	a.ensureExpanded(trail)
-	a.setExpanded(id, !a.expanded[id])
+	wantExpand := !a.expanded[id]
+	if !wantExpand {
+		if idx := slices.Index(trail, id); idx >= 0 && idx < len(trail)-1 {
+			a.setNoteAt(id, trail[:idx+1], false)
+			a.cardMenuOpen = false
+		}
+	}
+	a.setExpanded(id, wantExpand)
 	a.notify()
 }
 
@@ -1443,13 +1452,14 @@ type cardChildBlock struct {
 }
 
 type cardTreeNode struct {
-	id       string
-	path     []string
-	m        cardMeasure
-	subH     float32
-	hasKids  bool
-	expanded bool
-	blocks   []cardChildBlock
+	id        string
+	path      []string
+	m         cardMeasure
+	subH      float32
+	hasKids   bool
+	expanded  bool
+	truncated bool
+	blocks    []cardChildBlock
 }
 
 func (a *workspace) cardMapNodes() ([]mapNode, []boardSection, int) {
@@ -1479,7 +1489,8 @@ func (a *workspace) cardMapNodes() ([]mapNode, []boardSection, int) {
 		hasKids := len(filtered) > 0
 		m := a.measureCardCached(n, 0, depth, hasKids, false)
 		exp := a.expanded[id] && hasKids && depth < 10
-		tn := &cardTreeNode{id: id, path: path, m: m, hasKids: hasKids, expanded: exp}
+		truncated := hasKids && depth >= 10
+		tn := &cardTreeNode{id: id, path: path, m: m, hasKids: hasKids, expanded: exp, truncated: truncated}
 		if !exp {
 			tn.subH = m.h
 			return tn
@@ -1569,7 +1580,7 @@ func (a *workspace) cardMapNodes() ([]mapNode, []boardSection, int) {
 		nodes = append(nodes, mapNode{
 			id: tn.id, x: x, y: cy, w: tn.m.w, h: tn.m.h,
 			parent: parentIdx, depth: depth,
-			active: active, hasKids: tn.hasKids, expanded: tn.expanded,
+			active: active, hasKids: tn.hasKids, expanded: tn.expanded, truncated: tn.truncated,
 			isHeading: tn.m.isHeading, imageHeight: tn.m.imageHeight,
 		})
 		if slices.Equal(tn.path, trail) {
@@ -1621,7 +1632,7 @@ func (a *workspace) cardMapNodes() ([]mapNode, []boardSection, int) {
 					nodes = append(nodes, mapNode{
 						id: leaf.id, x: lx, y: ly, w: leaf.m.w, h: leaf.m.h,
 						parent: idx, depth: depth + 1,
-						active: leafActive, hasKids: leaf.hasKids, expanded: false, inGroup: true,
+						active: leafActive, hasKids: leaf.hasKids, expanded: false, truncated: leaf.truncated, inGroup: true,
 						isHeading: leaf.m.isHeading, imageHeight: leaf.m.imageHeight,
 					})
 					if slices.Equal(leaf.path, trail) {
@@ -1688,15 +1699,16 @@ func (a *workspace) boardMapNodes() ([]mapNode, []boardSection, int) {
 	}
 
 	type frameBox struct {
-		id      string
-		note    notebook.Note
-		title   string
-		depth   int
-		isLeaf  bool
-		hasKids bool
-		m       cardMeasure
-		w, h    float32
-		count   int
+		id        string
+		note      notebook.Note
+		title     string
+		depth     int
+		isLeaf    bool
+		hasKids   bool
+		truncated bool
+		m         cardMeasure
+		w, h      float32
+		count     int
 
 		// Embedded horizontal mini-tree when sub-branch explicitly uses tree layoutMode (0 or 1).
 		tree *miniTreeNode
@@ -1790,12 +1802,13 @@ func (a *workspace) boardMapNodes() ([]mapNode, []boardSection, int) {
 		}
 		hasKids := len(unseenKids) > 0
 		exp := hasKids && a.expanded[id] && depth < 6
+		truncated := hasKids && depth >= 6
 
 		if !exp {
 			m := a.measureCardCached(n, boardCardWidth, depth+1, hasKids, false)
 			return &frameBox{
 				id: id, note: n, title: noteTitle(n), depth: depth,
-				isLeaf: true, hasKids: hasKids,
+				isLeaf: true, hasKids: hasKids, truncated: truncated,
 				m: m, w: m.w, h: m.h, count: 1,
 			}
 		}
@@ -1950,11 +1963,14 @@ func (a *workspace) boardMapNodes() ([]mapNode, []boardSection, int) {
 		}
 	}
 
+	if len(looseLeaves) == 0 && len(topFrames) == 0 && len(a.tree.book.Notes) == 0 {
+		return nil, nil, 0
+	}
 	if len(looseLeaves) > 0 || len(topFrames) == 0 {
 		rootNote := a.tree.notes[rootID]
 		title := noteTitle(rootNote)
 		if len(topFrames) > 0 {
-			title = "核心卡片"
+			title = "未归类卡片"
 		}
 		if len(looseLeaves) == 0 && rootID != "" {
 			m := a.measureCardCached(rootNote, boardCardWidth, 1, false, false)
@@ -2016,7 +2032,7 @@ func (a *workspace) boardMapNodes() ([]mapNode, []boardSection, int) {
 			nodes = append(nodes, mapNode{
 				id: fb.id, x: ox, y: oy + fb.h/2, w: fb.w, h: fb.h,
 				parent: -1, depth: fb.depth + 1, active: trailSet[fb.id],
-				hasKids: fb.hasKids, expanded: false,
+				hasKids: fb.hasKids, expanded: false, truncated: fb.truncated,
 				isHeading: fb.m.isHeading, imageHeight: fb.m.imageHeight,
 			})
 			if fb.id == a.selected {
@@ -2121,20 +2137,38 @@ func mapNodeTrail(nodes []mapNode, idx int) []string {
 }
 
 func (a *workspace) selectGraphNode(id string, trail []string) {
+	a.selectGraphNodeAt(id, trail, time.Now())
+}
+
+func (a *workspace) selectGraphNodeAt(id string, trail []string, now time.Time) {
 	if !a.tree.validTrail(trail, id) {
 		trail = a.tree.trail(id)
 	}
-	wasSelected := id == a.selected && slices.Equal(trail, a.currentTrail())
-	// Select in place without jerking the camera; only a second click opens the detail focus modal.
-	a.setNoteAt(id, trail, false)
-	if wasSelected {
-		a.cardMenuOpen = false
-		a.page = detail
+	if now.IsZero() {
+		now = time.Now()
+	}
+	sameNode := id == a.selected && slices.Equal(trail, a.currentTrail())
+	// Single-click selects and opens the action bar without jumping to detail;
+	// a quick double-click opens detail, while a slow re-click closes the bar.
+	if !sameNode || !a.cardMenuOpen {
+		a.setNoteAt(id, trail, false)
+		a.page = browse
+		a.cardMenuOpen = true
+		a.lastCardClickID = id
+		a.lastCardClickTrail = slices.Clone(trail)
+		a.lastCardClickAt = now
+		hapticLight()
 		a.notify()
 		return
 	}
-	a.page = browse
-	a.cardMenuOpen = true
-	hapticLight()
+	isDouble := a.lastCardClickID == id &&
+		slices.Equal(a.lastCardClickTrail, trail) &&
+		!a.lastCardClickAt.IsZero() &&
+		now.Sub(a.lastCardClickAt) <= cardDoubleClickWindow
+	a.lastCardClickAt = time.Time{}
+	a.cardMenuOpen = false
+	if isDouble {
+		a.page = detail
+	}
 	a.notify()
 }

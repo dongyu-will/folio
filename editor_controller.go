@@ -9,7 +9,23 @@ import (
 
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
+
+func (a *workspace) editorHeading() (heading string, icon *ui.SVG, parentTitle string) {
+	if a.editMode == editNewChild {
+		if a.selected != "" && a.selected != a.tree.root {
+			if parent, ok := a.tree.notes[a.selected]; ok {
+				parentTitle = noteTitle(parent)
+			}
+		}
+		if parentTitle != "" {
+			return "新建子笔记", icNotePlus, parentTitle
+		}
+		return "新建笔记", icNotePlus, ""
+	}
+	return "编辑笔记", icEdit, ""
+}
 
 func parseTagsInput(raw string) []string {
 	fields := strings.FieldsFunc(raw, func(r rune) bool {
@@ -77,6 +93,7 @@ func (a *workspace) startEditNote() {
 	a.draftParent, a.origParent = parent, parent
 	a.discardPrompt = false
 	a.pendingExit = exitNone
+	a.pendingCloseDetail = false
 	a.notify()
 }
 
@@ -96,33 +113,71 @@ func (a *workspace) startAddChild() {
 	a.draftParent, a.origParent = parent, parent
 	a.discardPrompt = false
 	a.pendingExit = exitNone
+	a.pendingCloseDetail = false
 	a.notify()
 }
 
 func (a *workspace) editorDirty() bool {
 	return a.draftTitle != a.origTitle || a.draftBody != a.origBody ||
 		a.draftColorSet != a.origColorSet || (a.draftColorSet && a.draftColor != a.origColor) ||
-		a.draftTags != a.origTags || a.draftParent != a.origParent
+		a.draftTags != a.origTags || strings.TrimSpace(a.draftTagQuery) != "" ||
+		a.draftParent != a.origParent
 }
 
 func (a *workspace) canSaveEditor() bool {
-	return strings.TrimSpace(a.draftTitle) != "" || strings.TrimSpace(a.draftBody) != ""
+	if strings.TrimSpace(a.draftTitle) != "" || strings.TrimSpace(a.draftBody) != "" {
+		return true
+	}
+	return a.editMode == editNote && noteHasImage(a.tree.notes[a.selected])
 }
 
 func (a *workspace) requestCancelEdit() {
 	if !a.editing() {
 		return
 	}
-	if !a.editorDirty() || a.discardPrompt {
+	if !a.editorDirty() {
 		a.editMode = editNone
 		a.draftTagQuery = ""
 		a.discardPrompt = false
 		a.pendingExit = exitNone
+		a.pendingCloseDetail = false
 		a.flushImports()
 		return
 	}
 	a.discardPrompt = true
 	a.discardShakeRun++
+}
+
+func (a *workspace) requestCloseNoteCard() {
+	if !a.editing() {
+		a.page = browse
+		return
+	}
+	if !a.editorDirty() {
+		a.editMode = editNone
+		a.draftTagQuery = ""
+		a.discardPrompt = false
+		a.pendingExit = exitNone
+		a.pendingCloseDetail = false
+		a.page = browse
+		a.flushImports()
+		return
+	}
+	a.pendingCloseDetail = true
+	a.discardPrompt = true
+	a.discardShakeRun++
+}
+
+func (a *workspace) handleEditEscape() {
+	if !a.editing() {
+		return
+	}
+	if a.discardPrompt {
+		a.continueEditing()
+		return
+	}
+	a.requestCancelEdit()
+	a.notify()
 }
 
 func (a *workspace) saveEditor() {
@@ -132,12 +187,17 @@ func (a *workspace) saveEditor() {
 	}
 	mode := a.editMode
 	id, bookID, title, body := a.selected, a.bookID, a.draftTitle, a.draftBody
+	bodyChanged := a.draftBody != a.origBody
+	isChild := id != "" && id != a.tree.root
 	var colorPtr *int
 	if a.draftColorSet {
 		v := a.draftColor
 		colorPtr = &v
 	}
 	tags := parseTagsInput(a.draftTags)
+	if pending := parseTagsInput(a.draftTagQuery); len(pending) > 0 {
+		tags = notebook.NormalizeTags(append(tags, pending...))
+	}
 	var moveParent *string
 	if mode == editNote && a.draftParent != a.origParent {
 		p := a.draftParent
@@ -160,13 +220,25 @@ func (a *workspace) saveEditor() {
 				a.draftTagQuery = ""
 				a.discardPrompt = false
 				a.pendingExit = exitNone
+				a.pendingCloseDetail = false
 				nextTrail := append(prevTrail, newID)
 				a.setNoteWithTrail(newID, nextTrail)
 				a.page = detail
-				a.showMessage("已新建子笔记", false)
+				if isChild {
+					a.showMessage("已新建子笔记", false)
+				} else {
+					a.showMessage("已新建笔记", false)
+				}
 			}
 		}
-		book, err := a.store.SaveNoteWithMeta(bookID, id, title, body, colorPtr, tags, moveParent)
+		book, err := a.store.SaveNoteEdit(bookID, id, notebook.NoteEdit{
+			Title:       title,
+			Body:        body,
+			BodyChanged: bodyChanged,
+			Color:       colorPtr,
+			Tags:        tags,
+			NewParentID: moveParent,
+		})
 		return func() {
 			if err != nil {
 				a.showError(err)
@@ -177,6 +249,7 @@ func (a *workspace) saveEditor() {
 			a.draftTagQuery = ""
 			a.discardPrompt = false
 			a.pendingExit = exitNone
+			a.pendingCloseDetail = false
 			if moveParent != nil {
 				a.setNote(id)
 			} else {
@@ -189,32 +262,43 @@ func (a *workspace) saveEditor() {
 }
 
 func (a *workspace) exportMarkdown() {
-	if a.bookID == "" {
+	if a.busy || a.store == nil || a.bookID == "" {
 		return
 	}
 	book := a.tree.book
 	fileName := notebook.SanitizeName(book.Title) + ".zip"
+	a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.showProgress("正在导出 Markdown…")
 	a.work(func() func() {
+		if err := notebook.CheckAvailableSpace(os.TempDir(), a.store.StorageBytes()); err != nil {
+			return func() { a.showError(err) }
+		}
 		tmp, err := os.CreateTemp("", "mgnote-export-*.zip")
 		if err != nil {
 			return func() { a.showError(err) }
 		}
 		tmpPath := tmp.Name()
 		defer os.Remove(tmpPath)
-		missingImages, writeErr := a.store.ExportMarkdownZIPWithStats(book.ID, tmp)
+		exportedImages, missingImages, writeErr := a.store.ExportMarkdownZIPWithImageStats(book.ID, tmp)
 		if err := errors.Join(writeErr, tmp.Close()); err != nil {
 			return func() { a.showError(err) }
 		}
+		a.updateUI(func() {
+			a.clearWorkProgress()
+			a.clearPendingMessage()
+		})
 		saved, err := mygo.Dialog.SaveCopy(tmpPath, fileName)
 		return func() {
 			if err != nil {
 				a.showError(err)
 			} else if saved != "" {
-				if missingImages > 0 {
+				switch {
+				case missingImages > 0:
 					a.showMessage(fmt.Sprintf("已导出 Markdown（跳过 %d 张缺失图片）", missingImages), false)
-				} else {
-					a.showMessage("已导出 Markdown 和图片", false)
+				case exportedImages > 0:
+					a.showMessage(fmt.Sprintf("已导出 Markdown 和 %d 张图片", exportedImages), false)
+				default:
+					a.showMessage("已导出 Markdown", false)
 				}
 			} else {
 				a.clearPendingMessage()
@@ -230,6 +314,11 @@ func (a *workspace) confirmDeleteNote() {
 	}
 	title := noteTitle(a.tree.notes[id])
 	parentID := a.tree.parent[id]
+	kidCount := len(a.tree.kids[id])
+	detailText := "删除后无法撤销。"
+	if kidCount > 0 {
+		detailText = fmt.Sprintf("其 %d 条子笔记将保留并移到上一级，删除后无法撤销。", kidCount)
+	}
 	var fallbackID string
 	if kids := a.tree.kids[parentID]; len(kids) > 1 {
 		for idx, k := range kids {
@@ -251,7 +340,7 @@ func (a *workspace) confirmDeleteNote() {
 	a.work(func() func() {
 		res, err := mygo.Dialog.Message(mygo.MessageOptions{
 			Parent: win, Type: mygo.MessageWarning, Title: "删除笔记",
-			Message: "确定要删除「" + title + "」吗？", Detail: "下级笔记将保留并移到上一级，删除后无法撤销。",
+			Message: "确定要删除「" + title + "」吗？", Detail: detailText,
 			Buttons: []string{"取消", "删除"}, CancelButton: 0, DestructiveButtons: []int{1},
 		})
 		if err != nil {

@@ -293,7 +293,7 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 
 	// No customizable Folio menu items should hardcode accelerators (let ShortcutRecorder stay conflict-free).
 	for _, it := range []*mygo.MenuItem{
-		refs.checkUpdate, refs.prefs, refs.commandPalette, refs.importItem, refs.exportMD, refs.exportBackup,
+		refs.checkUpdate, refs.prefs, refs.commandPalette, refs.importItem, refs.exportMD, refs.exportBackup, refs.restoreBackup,
 		refs.modeCanvas, refs.modeSplit, refs.modePDF, refs.sidebar, refs.recite,
 	} {
 		if it.Accelerator != "" {
@@ -302,11 +302,14 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 		if it.Icon == nil {
 			t.Fatalf("missing native menu icon for %q", it.Label)
 		}
+		if strings.TrimSpace(it.ToolTip) == "" {
+			t.Fatalf("missing tooltip for menu item %q", it.Label)
+		}
 	}
 
 	// Initial state: bookNoDocs has notes, no docs, sidebar visible, canvas mode.
-	if !refs.importItem.IsEnabled() || !refs.exportMD.IsEnabled() || !refs.exportBackup.IsEnabled() {
-		t.Fatal("expected import/export menu items enabled")
+	if !refs.importItem.IsEnabled() || !refs.exportMD.IsEnabled() || !refs.exportBackup.IsEnabled() || !refs.restoreBackup.IsEnabled() {
+		t.Fatal("expected import/export/restore menu items enabled")
 	}
 	if !refs.modeCanvas.IsEnabled() || !refs.modeCanvas.IsChecked() || refs.modeSplit.IsEnabled() || refs.modePDF.IsEnabled() {
 		t.Fatalf("unexpected initial mode menu states: canvas=(%v,%v) split=(%v,%v) pdf=(%v,%v)",

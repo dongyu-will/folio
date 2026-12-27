@@ -118,6 +118,8 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 			filterTag      string
 			filterHasImage bool
 			filterHasPage  bool
+			recite         bool
+			revealRev      uint64
 			editing        bool
 		}
 		rowsKeyMemo := ui.NewMemo(func() sidebarRowsKey {
@@ -129,6 +131,8 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 				filterTag:      a.filterTag,
 				filterHasImage: a.filterHasImage,
 				filterHasPage:  a.filterHasPage,
+				recite:         a.reciteMode,
+				revealRev:      a.revealRev,
 				editing:        a.editing(),
 			}
 			if a.filterColorSet {
@@ -162,7 +166,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 						isSearch: true,
 						treeID:   k.treeID,
 						query:    k.query,
-						label:    noteTitle(a.tree.notes[id]),
+						label:    a.reciteDisplayTitle(id, nil, a.tree.notes[id]),
 						editing:  k.editing,
 					})
 				}
@@ -189,7 +193,7 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 					key:      "kid-" + id,
 					targetID: id,
 					treeID:   k.treeID,
-					label:    noteTitle(n),
+					label:    a.reciteDisplayTitle(id, nil, n),
 					icon:     icFolder,
 					count:    countLabel,
 					editing:  k.editing,
@@ -294,8 +298,12 @@ func (a *workspace) sidebar(p palette, width float32, showBrandBar bool) {
 			list := ui.List(rowsMemo, func(it sidebarRowItem) string { return it.key }, func(it sidebarRowItem, _ ui.ListRow) {
 				subtitle := ""
 				if it.isSearch {
-					subtitle = a.searchResultSubtitleWords(it.targetID, subtitleWords(it.query))
 					n := a.tree.notes[it.targetID]
+					if a.reciteMode && !a.revealedNotes[it.targetID] && isNoteMaskable(n) {
+						subtitle = "背诵遮罩中"
+					} else {
+						subtitle = a.searchResultSubtitleWords(it.targetID, subtitleWords(it.query))
+					}
 					switch {
 					case noteHasImage(n):
 						it.icon = icImage
@@ -518,6 +526,12 @@ func (a *workspace) buildNoteContextMenu(m *ui.Menu, p palette, id string, trail
 			a.startAddChild()
 		})
 	}
+	if fromTree && len(a.visibleKids(id)) > 0 && a.scope != id {
+		m.Item("聚焦此分支").Icon(miTarget).OnClick(func() {
+			a.cardMenuOpen = false
+			a.selectScope(id)
+		})
+	}
 	if fromTree && canFold && len(a.visibleKids(id)) > 0 {
 		label, icon := "展开子节点", miExpand
 		if expanded {
@@ -563,17 +577,37 @@ func selectablePill(p palette, key, text, label string, h, padX, fontSize float3
 	})
 }
 
-func (a *workspace) applyTagFilter(tag string) {
+func (a *workspace) toggleTagFilterInPopover(tag string) {
 	if a.filterTag == tag {
 		a.filterTag = ""
 	} else {
 		a.filterTag = tag
 	}
+	a.invalidateSearch()
+	hapticSelection()
+	a.notify()
+}
+
+func (a *workspace) applyTagFilter(tag string) {
+	activated := a.filterTag != tag
+	if activated {
+		a.filterTag = tag
+	} else {
+		a.filterTag = ""
+	}
 	a.filterPopoverOpen = false
 	if a.sigFilterPopover != nil {
 		a.sigFilterPopover.Set(false)
 	}
+	if a.page == detail {
+		a.page = browse
+	}
 	a.invalidateSearch()
+	if activated {
+		a.showMessage("已按 #"+tag+" 筛选", false)
+	} else {
+		a.showMessage("已取消标签筛选", false)
+	}
 	hapticSelection()
 	a.notify()
 }
@@ -676,27 +710,35 @@ func (a *workspace) filterButton(p palette) {
 						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 							for _, tag := range usedTags {
 								selectablePill(p, "ftag-"+tag, "#"+tag, "#"+tag, 24, 8, 11, a.filterTag == tag, p.accent, p.secondary, p.shell, p.rule, func() {
-									a.applyTagFilter(tag)
+									a.toggleTagFilterInPopover(tag)
 								})
 							}
 						})
 					})
 				}
-				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-					sectionLabel(p, icLayers, "包含内容")
-					ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
-						pillButton(p, "有附图", icImage, a.filterHasImage, false, func() {
-							a.filterHasImage = !a.filterHasImage
-							a.invalidateSearch()
-							a.notify()
-						}).Style(s.Height(26))
-						pillButton(p, "有页码", icWorkspacePDF, a.filterHasPage, false, func() {
-							a.filterHasPage = !a.filterHasPage
-							a.invalidateSearch()
-							a.notify()
-						}).Style(s.Height(26))
+				hasImgs := a.bookHasImages()
+				hasPages := a.bookHasPages()
+				if hasImgs || hasPages {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+						sectionLabel(p, icLayers, "包含内容")
+						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
+							if hasImgs {
+								pillButton(p, "有附图", icImage, a.filterHasImage, false, func() {
+									a.filterHasImage = !a.filterHasImage
+									a.invalidateSearch()
+									a.notify()
+								}).Style(s.Height(26))
+							}
+							if hasPages {
+								pillButton(p, "有页码", icWorkspacePDF, a.filterHasPage, false, func() {
+									a.filterHasPage = !a.filterHasPage
+									a.invalidateSearch()
+									a.notify()
+								}).Style(s.Height(26))
+							}
+						})
 					})
-				})
+				}
 			})
 		})
 	})

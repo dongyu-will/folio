@@ -8,7 +8,7 @@ import (
 
 const minFreeSpaceReserve int64 = 64 << 20
 
-var errNoDiskSpace = errors.New("设备存储空间不足，无法导入该文件")
+var errNoDiskSpace = errors.New("设备存储空间不足")
 
 var availableSpaceFn = availableSpace
 

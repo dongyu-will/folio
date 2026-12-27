@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"runtime"
 	"sync"
 	"time"
@@ -229,12 +230,18 @@ func (a *workspace) stylusDrawsOnPDF() bool {
 }
 
 func (a *workspace) dockBottomReserve() float32 {
-	dockVisible := a.drawing.dockOpen || a.mode == pdfMode || a.mode == splitMode
+	dockVisible := a.drawing.dockOpen
+	if a.mode == pdfMode || a.mode == splitMode {
+		dockVisible = !(a.drawing.pdfDockCollapsed && a.drawing.tool == panTool)
+	}
 	if a.touchUI() {
 		if !dockVisible {
 			return 84
 		}
 		if a.drawing.toolPrefs {
+			if a.mode == splitMode || (a.lastViewW > 0 && a.lastViewW < 430) {
+				return 176
+			}
 			return 156
 		}
 		return 108
@@ -249,7 +256,9 @@ func (a *workspace) dockBottomReserve() float32 {
 }
 
 func (a *workspace) penZonesBlocked() bool {
-	return a.bookID == "" || a.editing() || a.page != browse || a.preferencesOpen || a.commandPaletteOpen || a.preview != "" || a.figraPreview != "" || a.pdfTOCOpen || a.cardMenuOpen || a.activeOverlayDepth > 0
+	narrowThumbs := a.pdf.thumbsOpen && a.lastViewW > 0 && ((a.mode == pdfMode && a.lastViewW < 300) || (a.mode != pdfMode && a.lastViewW < pdfThumbRailMinW))
+	actionableToast := a.message != "" && (a.messageError || a.toastActionLabel != "")
+	return a.bookID == "" || a.editing() || a.page != browse || a.preferencesOpen || a.commandPaletteOpen || a.preview != "" || a.figraPreview != "" || a.pdfTOCOpen || a.cardMenuOpen || a.activeOverlayDepth > 0 || narrowThumbs || actionableToast
 }
 
 func (a *workspace) disablePenZones() {
@@ -317,7 +326,7 @@ func (a *workspace) publishPenZones() {
 			zones = append(zones, map[string]any{"name": zone.name, "x": r.X, "y": r.Y, "w": r.W, "h": r.H})
 		}
 	}
-	b.sent, b.updating = next, true
+	b.updating = true
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -325,9 +334,10 @@ func (a *workspace) publishPenZones() {
 		win.Update(func() {
 			a.androidInk.updating = false
 			if err == nil {
+				a.androidInk.sent = next
 				a.publishPenZones()
 			} else {
-				a.showError(err)
+				log.Printf("folio: update pen zones failed: %v", err)
 			}
 		})
 	}()
@@ -349,9 +359,14 @@ func (a *workspace) onAndroidStylus(raw []byte) {
 				zone = a.androidInk.pdf
 			}
 			if zone.scale <= 0 || zone.name != event.Zone || event.Phase == "cancel" {
+				a.cancelShapeCheck()
 				a.drawing.gesture = inkGesture{}
+				a.drawing.gestureLockHold = false
+				a.drawing.shapeSnapAt, a.drawing.shapeSnapPoints = time.Time{}, nil
+				a.notifyInk()
 				return
 			}
+			a.drawing.stylusDetected = true
 			kind := ui.PointerMove
 			switch event.Phase {
 			case "down":

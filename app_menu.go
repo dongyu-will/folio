@@ -14,6 +14,7 @@ type appMenuRefs struct {
 	importItem     *mygo.MenuItem
 	exportMD       *mygo.MenuItem
 	exportBackup   *mygo.MenuItem
+	restoreBackup  *mygo.MenuItem
 	commandPalette *mygo.MenuItem
 	modeCanvas     *mygo.MenuItem
 	modeSplit      *mygo.MenuItem
@@ -48,8 +49,9 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 
 	refs := &appMenuRefs{}
 	refs.checkUpdate = &mygo.MenuItem{
-		Label: "检查更新…",
-		Icon:  mustMenuIcon("updates", icUpdateRefresh),
+		Label:   "检查更新…",
+		ToolTip: "检查 GitHub 最新版本并下载安装",
+		Icon:    mustMenuIcon("updates", icUpdateRefresh),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openPreferencesAtUpdate()
@@ -60,8 +62,9 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.prefs = &mygo.MenuItem{
-		Label: "设置…",
-		Icon:  mustMenuIcon("settings", icSettings),
+		Label:   "设置…",
+		ToolTip: "打开外观、快捷键、存储备份与更新设置",
+		Icon:    mustMenuIcon("settings", icSettings),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openPreferences()
@@ -71,8 +74,9 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.importItem = &mygo.MenuItem{
-		Label: "导入笔记或 PDF…",
-		Icon:  miImport,
+		Label:   "导入笔记或 PDF…",
+		ToolTip: "增量导入 .marginpkg、.marginnotes 或 PDF 文档",
+		Icon:    miImport,
 		Click: runUI(func() {
 			if !a.editing() && !a.busy {
 				a.chooseImport()
@@ -83,8 +87,9 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.exportMD = &mygo.MenuItem{
-		Label: "导出 Markdown（.zip）…",
-		Icon:  miExport,
+		Label:   "导出 Markdown（.zip）…",
+		ToolTip: "将当前笔记本与附图打包为 Markdown 压缩包",
+		Icon:    miExport,
 		Click: runUI(func() {
 			if !a.editing() && !a.busy && a.bookID != "" && len(a.tree.book.Notes) > 0 {
 				a.exportMarkdown()
@@ -95,8 +100,9 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.exportBackup = &mygo.MenuItem{
-		Label: "导出整库备份…",
-		Icon:  mustMenuIcon("backup", icStorage),
+		Label:   "导出整库备份…",
+		ToolTip: "打包全部笔记本、手写批注、PDF 与设置",
+		Icon:    mustMenuIcon("backup", icStorage),
 		Click: runUI(func() {
 			if !a.editing() && !a.busy && a.store != nil {
 				a.exportBackup()
@@ -106,9 +112,23 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 			}
 		}),
 	}
+	refs.restoreBackup = &mygo.MenuItem{
+		Label:   "从备份恢复…",
+		ToolTip: "从 Folio 备份压缩包恢复整个笔记库",
+		Icon:    mustMenuIcon("restore", icSettingImport),
+		Click: runUI(func() {
+			if !a.editing() && !a.busy && a.store != nil {
+				a.restoreBackup()
+				a.notify()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
 	refs.commandPalette = &mygo.MenuItem{
-		Label: "命令面板…",
-		Icon:  mustMenuIcon("commands", icShortcut),
+		Label:   "命令面板…",
+		ToolTip: "打开命令面板快速跳转笔记与操作",
+		Icon:    mustMenuIcon("commands", icShortcut),
 		Click: runUI(func() {
 			if !a.editing() {
 				a.openCommandPalette()
@@ -118,9 +138,10 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.modeCanvas = &mygo.MenuItem{
-		Label: "画布",
-		Icon:  mustMenuIcon("canvas", icCanvas),
-		Type:  mygo.MenuItemRadio,
+		Label:   "画布",
+		ToolTip: "切换至画布工作区",
+		Icon:    mustMenuIcon("canvas", icCanvas),
+		Type:    mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {
 				prev := a.mode
@@ -134,9 +155,10 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.modeSplit = &mygo.MenuItem{
-		Label: "分屏",
-		Icon:  mustMenuIcon("split", icSplitColumns),
-		Type:  mygo.MenuItemRadio,
+		Label:   "分屏",
+		ToolTip: "切换至 PDF 与笔记分屏对照模式",
+		Icon:    mustMenuIcon("split", icSplitColumns),
+		Type:    mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" && a.pdf.document != "" {
 				prev := a.mode
@@ -150,9 +172,10 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.modePDF = &mygo.MenuItem{
-		Label: "PDF",
-		Icon:  miPDF,
-		Type:  mygo.MenuItemRadio,
+		Label:   "PDF",
+		ToolTip: "切换至 PDF 阅读模式",
+		Icon:    miPDF,
+		Type:    mygo.MenuItemRadio,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" && a.pdf.document != "" {
 				prev := a.mode
@@ -166,9 +189,10 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.sidebar = &mygo.MenuItem{
-		Label: "显示侧边栏",
-		Icon:  mustMenuIcon("sidebar", icSidebar),
-		Type:  mygo.MenuItemCheckbox,
+		Label:   "显示侧边栏",
+		ToolTip: "展开或折叠笔记本与分组侧边栏",
+		Icon:    mustMenuIcon("sidebar", icSidebar),
+		Type:    mygo.MenuItemCheckbox,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {
 				a.toggleSidebar()
@@ -177,9 +201,10 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		}),
 	}
 	refs.recite = &mygo.MenuItem{
-		Label: "背诵模式",
-		Icon:  mustMenuIcon("recite", icBook),
-		Type:  mygo.MenuItemCheckbox,
+		Label:   "背诵模式",
+		ToolTip: "开启或退出背诵遮罩模式",
+		Icon:    mustMenuIcon("recite", icBook),
+		Type:    mygo.MenuItemCheckbox,
 		Click: runUI(func() {
 			if !a.editing() && a.bookID != "" {
 				a.toggleReciteMode()
@@ -213,6 +238,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 				mygo.Separator(),
 				refs.exportMD,
 				refs.exportBackup,
+				refs.restoreBackup,
 				mygo.Separator(),
 				{Role: mygo.RoleClose},
 			},
@@ -288,6 +314,7 @@ func (a *workspace) syncAppMenuInternal(force bool) {
 	refs.importItem.SetEnabled(idle && next.hasStore)
 	refs.exportMD.SetEnabled(idle && next.canExportMD)
 	refs.exportBackup.SetEnabled(idle && next.hasStore)
+	refs.restoreBackup.SetEnabled(idle && next.hasStore)
 
 	refs.modeCanvas.SetEnabled(!next.editing && next.hasBook)
 	refs.modeSplit.SetEnabled(!next.editing && next.hasDocs)
