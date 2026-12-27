@@ -1265,9 +1265,6 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 				ui.Dynamic(func() {
 					st := sheetKey.Get()
 					ref, page, ready := curRef, curPage, curReady
-					sw, sh := calcSheetW(), calcSheetH()
-					renderSide := 0
-					_, renderSide = a.pdfResolution(ref, sw, sh)
 					if ready && page.err == nil {
 						a.pdfSheet(p, calcSheetW, calcSheetH, ref, page, false, st.excerptLock)
 						return
@@ -1286,6 +1283,7 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 							ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Padding(16)).Children(func() {
 								ui.Text(msg).Style(s.TextColor(p.danger), s.FontSize(13), s.LineHeight(1.5), s.Align(s.Center), s.Justify(s.Center))
 								pillButton(p, "重新加载", icUpdateRefresh, true, false, func() {
+									_, renderSide := a.pdfResolution(ref, calcSheetW(), calcSheetH())
 									delete(a.pdf.cache, ref)
 									a.cancelPDFForeground()
 									_ = a.loadPDFPage(ref, pdfVisible, p.dark && a.settings.PDFNight, renderSide)
@@ -1299,6 +1297,13 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 							})
 						}
 					})
+				})
+				showPDFDockMemo := ui.NewMemo(func() bool {
+					a.trackUI()
+					return a.mode == pdfMode || (a.mode == splitMode && a.settings.LayoutMode() == notebook.LayoutOutline)
+				})
+				ui.Show(func() bool { return showPDFDockMemo.Get() }, func() {
+					a.inkDock(p, pdfMode, calcSheetW)
 				})
 			})
 		})
@@ -2468,15 +2473,30 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 				})
 			}
 		})
-		ui.Dynamic(func() {
+		pdfHintKey := ui.NewMemo(func() struct {
+			showHint   bool
+			stylusDraw bool
+		} {
 			a.trackUI()
 			a.trackPDF()
+			if pending || a.mode == pdfMode || (a.mode == splitMode && a.settings.LayoutMode() == notebook.LayoutOutline) {
+				return struct {
+					showHint   bool
+					stylusDraw bool
+				}{}
+			}
 			w := widthFn()
-			if a.mode == pdfMode || (a.mode == splitMode && a.settings.LayoutMode() == notebook.LayoutOutline) {
-				a.inkDock(p, pdfMode, func() float32 { return w })
-			} else if !pending && w > 235 && a.touchUI() {
+			showHint := w > 235 && a.touchUI()
+			return struct {
+				showHint   bool
+				stylusDraw bool
+			}{showHint: showHint, stylusDraw: showHint && a.stylusDrawsOnPDF()}
+		})
+		ui.Dynamic(func() {
+			hk := pdfHintKey.Get()
+			if hk.showHint {
 				hint := "手指导航 · 触控笔书写"
-				if !a.stylusDrawsOnPDF() {
+				if !hk.stylusDraw {
 					hint = "手指导航 · 触控笔选择"
 				}
 				ui.Row().Style(s.Position(s.Absolute), s.Bottom(16), s.Left(16), s.Height(26), s.Padding(0, 10, 0, 10), s.Align(s.Center), s.Radius(13), s.Background(p.elevated), s.BorderWidth(1), s.BorderColor(p.rule)).IgnoreInput(true).Children(func() {
