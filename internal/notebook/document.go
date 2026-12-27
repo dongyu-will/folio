@@ -123,43 +123,15 @@ func syncFilePath(path string) error {
 }
 
 func (s *Store) addInFlightDocument(id string) {
-	if id == "" {
-		return
-	}
-	s.inFlightMu.Lock()
-	if s.inFlightDocuments == nil {
-		s.inFlightDocuments = make(map[string]int)
-	}
-	s.inFlightDocuments[id]++
-	s.inFlightMu.Unlock()
+	s.inFlightDocuments.add(id)
 }
 
 func (s *Store) releaseInFlightDocument(id string) int {
-	if id == "" {
-		return 0
-	}
-	s.inFlightMu.Lock()
-	defer s.inFlightMu.Unlock()
-	if s.inFlightDocuments == nil {
-		return 0
-	}
-	n := s.inFlightDocuments[id] - 1
-	if n <= 0 {
-		delete(s.inFlightDocuments, id)
-		return 0
-	}
-	s.inFlightDocuments[id] = n
-	return n
+	return s.inFlightDocuments.release(id)
 }
 
 func (s *Store) isInFlightDocument(id string) bool {
-	if id == "" {
-		return false
-	}
-	s.inFlightMu.Lock()
-	n := s.inFlightDocuments[id]
-	s.inFlightMu.Unlock()
-	return n > 0
+	return s.inFlightDocuments.has(id)
 }
 
 func (s *Store) saveDocument(ctx context.Context, source io.Reader, title string, expectedSize int64, onProgress func(done, total int64)) (Document, string, bool, error) {

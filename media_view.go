@@ -626,7 +626,7 @@ func (a *workspace) paintMediaThumbnail(p *ui.Painter, rect ui.Rect, ref string,
 			bmp, pth := bitmap, entry.path
 			a.uiCtx.Post(func() { releaseMediaThumbnailPixels(bmp, pth) })
 		}
-		if !decodedAt.IsZero() {
+		if !decodedAt.IsZero() && !p.Preferences().ReduceMotion {
 			fadeDur := animFade.Duration
 			elapsed := p.Now().Sub(decodedAt)
 			if elapsed >= 0 && elapsed < fadeDur {
@@ -838,9 +838,4 @@ func decodeMediaBitmapMeta(path string, maxSide int) (*ui.Bitmap, mediaFailKind,
 func decodeMediaBitmapWithKind(path string, maxSide int) (*ui.Bitmap, mediaFailKind) {
 	bitmap, fail, _ := decodeMediaBitmapMeta(path, maxSide)
 	return bitmap, fail
-}
-
-func decodeMediaBitmap(path string, maxSide int) *ui.Bitmap {
-	bitmap, _ := decodeMediaBitmapWithKind(path, maxSide)
-	return bitmap
 }
