@@ -205,6 +205,8 @@ func (a *workspace) richGraphNode(
 	ct := cardThemeFor(p, n)
 	count := len(a.visibleKids(node.id))
 	hasPage := n.Page != nil && *n.Page > 0
+	linkCount := a.tree.totalLinkCount(node.id)
+	hasLinks := linkCount > 0
 	canFold := node.hasKids && node.depth > 0
 	hasMaskContent := !node.isHeading && (bodyText != "" || noteHasImage(n))
 
@@ -364,6 +366,28 @@ func (a *workspace) richGraphNode(
 			})
 		}
 
+		renderLinkBadge := func() {
+			if !hasLinks {
+				return
+			}
+			ui.Show(showPageMemo, func() {
+				badgeHAttr := style.Height(float32(17))
+				badgePadAttr := style.Padding(0, float32(5.5), 0, float32(5.5))
+				if a.touchUI() {
+					badgeHAttr = style.Height(func() style.Length { return style.Px(22 * touchScaleInvMemo.Get()) })
+					badgePadAttr = style.Padding(func() style.Edges { return style.Pad(0, 7*touchScaleInvMemo.Get()) })
+				}
+				ui.Row().Key("link-badge").Label(fmt.Sprintf("%d 条关联", linkCount)).Style(
+					badgeHAttr, badgePadAttr, style.Radius(99), style.Gap(2.5),
+					style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true),
+					style.Background(p.badgeBg), style.BorderWidth(1), style.BorderColor(p.rule),
+				).Children(func() {
+					ui.Icon(icLink).Style(style.Width(9.5), style.Height(9.5), style.TextColor(p.quiet), style.NoShrink(true))
+					ui.Text(fmt.Sprint(linkCount)).Style(style.FontSize(9.5), style.FontWeight(600), style.FontFeatures("tnum"), style.TextColor(p.quiet), style.SingleLine(true))
+				})
+			})
+		}
+
 		btn.Children(func() {
 			if node.isHeading {
 				ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center)).Children(func() {
@@ -392,13 +416,14 @@ func (a *workspace) richGraphNode(
 							style.MaxLines(2), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
 						)
 						renderPageBadge()
+						renderLinkBadge()
 					})
 				})
 				return
 			}
 
 			// Full MarginNote Content Card: Colored Header + Body + Inline Images (scaled cleanly via cards-layer Pose).
-			if !node.isFrameHead && (rawTitle != "" || hasPage) {
+			if !node.isFrameHead && (rawTitle != "" || hasPage || hasLinks) {
 				padR := float32(11)
 				if canFold {
 					padR = 46
@@ -418,6 +443,7 @@ func (a *workspace) richGraphNode(
 						style.MaxLines(2), style.Ellipsis("…"), style.Grow(1), style.MinWidth(0),
 					)
 					renderPageBadge()
+					renderLinkBadge()
 				})
 				ui.Box().Style(style.Width(style.Fill), style.Height(1), style.NoShrink(true), style.Background(ct.border.Alpha(.5)))
 			} else if !node.isFrameHead {
@@ -507,7 +533,7 @@ func (a *workspace) richGraphNode(
 					style.Padding(padY, padX), style.Background(p.tint.Alpha(.7)),
 					trCrossfadePress,
 				).Children(func() {
-					if rawTitle == "" && !hasPage {
+					if rawTitle == "" && !hasPage && !hasLinks {
 						cue := a.untitledReciteCue(node.id, trail, n)
 						ui.Column().Style(
 							style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Gap(3),

@@ -91,6 +91,8 @@ func (a *workspace) startEditNote() {
 		parent = ""
 	}
 	a.draftParent, a.origParent = parent, parent
+	a.draftLinks = slices.Clone(a.tree.outgoingLinks(n.ID))
+	a.origLinks = slices.Clone(a.draftLinks)
 	a.discardPrompt = false
 	a.pendingExit = exitNone
 	a.pendingCloseDetail = false
@@ -111,6 +113,7 @@ func (a *workspace) startAddChild() {
 		parent = ""
 	}
 	a.draftParent, a.origParent = parent, parent
+	a.draftLinks, a.origLinks = nil, nil
 	a.discardPrompt = false
 	a.pendingExit = exitNone
 	a.pendingCloseDetail = false
@@ -121,7 +124,7 @@ func (a *workspace) editorDirty() bool {
 	return a.draftTitle != a.origTitle || a.draftBody != a.origBody ||
 		a.draftColorSet != a.origColorSet || (a.draftColorSet && a.draftColor != a.origColor) ||
 		a.draftTags != a.origTags || strings.TrimSpace(a.draftTagQuery) != "" ||
-		a.draftParent != a.origParent
+		a.draftParent != a.origParent || !slices.Equal(a.draftLinks, a.origLinks)
 }
 
 func (a *workspace) canSaveEditor() bool {
@@ -206,10 +209,11 @@ func (a *workspace) saveEditor() {
 		}
 		moveParent = &p
 	}
+	links := slices.Clone(a.draftLinks)
 	prevTrail := slices.Clone(a.currentTrail())
 	a.work(func() func() {
 		if mode == editNewChild {
-			book, newID, err := a.store.AddNoteWithMeta(bookID, id, title, body, colorPtr, tags)
+			book, newID, err := a.store.AddNoteWithMeta(bookID, id, title, body, colorPtr, tags, links...)
 			return func() {
 				if err != nil {
 					a.showError(err)
@@ -237,6 +241,7 @@ func (a *workspace) saveEditor() {
 			BodyChanged: bodyChanged,
 			Color:       colorPtr,
 			Tags:        tags,
+			Links:       &links,
 			NewParentID: moveParent,
 		})
 		return func() {
@@ -259,6 +264,74 @@ func (a *workspace) saveEditor() {
 			a.showMessage("已保存", false)
 		}
 	})
+}
+
+func (a *workspace) linkCandidates(excludeID string) []string {
+	var out []string
+	seen := map[string]bool{"": true}
+	if excludeID != "" {
+		seen[excludeID] = true
+	}
+	if a.tree.root != "" && !seen[a.tree.root] {
+		seen[a.tree.root] = true
+		out = append(out, a.tree.root)
+	}
+	for _, id := range a.tree.order {
+		if seen[id] {
+			continue
+		}
+		if _, ok := a.tree.notes[id]; ok {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (a *workspace) addNoteLink(sourceID, targetID string) {
+	if a.store == nil || a.bookID == "" || sourceID == "" || targetID == "" || sourceID == targetID {
+		return
+	}
+	bookID := a.bookID
+	a.work(func() func() {
+		book, err := a.store.AddNoteLink(bookID, sourceID, targetID)
+		return func() {
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			a.replaceBook(book)
+			a.notify()
+			a.notifyCanvas()
+		}
+	})
+}
+
+func (a *workspace) removeNoteLink(sourceID, targetID string) {
+	if a.store == nil || a.bookID == "" || sourceID == "" || targetID == "" {
+		return
+	}
+	bookID := a.bookID
+	a.work(func() func() {
+		book, err := a.store.RemoveNoteLink(bookID, sourceID, targetID)
+		return func() {
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			a.replaceBook(book)
+			a.notify()
+			a.notifyCanvas()
+		}
+	})
+}
+
+func (a *workspace) toggleNoteLink(sourceID, targetID string) {
+	if slices.Contains(a.tree.outgoingLinks(sourceID), targetID) {
+		a.removeNoteLink(sourceID, targetID)
+		return
+	}
+	a.addNoteLink(sourceID, targetID)
 }
 
 func (a *workspace) exportMarkdown() {
