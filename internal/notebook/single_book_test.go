@@ -1088,3 +1088,107 @@ func TestDeleteBookPrunesReadingStateAndConcurrentSave(t *testing.T) {
 		t.Fatalf("expected reading_state.json removed after deleting all books, stat err=%v content=%s", err, raw)
 	}
 }
+
+func TestIndexFailureReportsCommittedNote(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if err := s.writeAllShards(Library{Books: []Book{{ID: "a", Title: "A"}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	diskErr := errors.New("index write failed")
+	s.writeIndexFn = func(string, []byte) error { return diskErr }
+	checkWarning := func(err error) {
+		t.Helper()
+		if !errors.Is(err, ErrIndexAfterCommit) || !errors.Is(err, diskErr) || !s.indexSummariesDirty {
+			t.Fatalf("expected committed write with stale summary, got %v", err)
+		}
+	}
+	book, id, err := s.AddNote("a", "", "one", "test")
+	checkWarning(err)
+	if id == "" || indexNote(&book, id) < 0 {
+		t.Fatal("missing committed note ID")
+	}
+	startup, err := NewStore(s.dir).ReadStartup("a")
+	if err != nil || startup.Active == nil || startup.Books[0].NoteCount != 1 || indexNote(startup.Active, id) < 0 {
+		t.Fatalf("reopened note or count missing: %+v %v", startup, err)
+	}
+	book, excerpt, err := s.AddExcerptNote("a", ExcerptNoteInput{ClipPNG: makePNG(t, 12, 12, 1)})
+	checkWarning(err)
+	pos := indexNote(&book, excerpt)
+	if excerpt == "" || pos < 0 {
+		t.Fatal("missing committed excerpt")
+	}
+	if _, err := os.Stat(s.MediaPath(book.Notes[pos].Clip)); err != nil {
+		t.Fatal(err)
+	}
+	book, err = s.DeleteNote("a", id)
+	checkWarning(err)
+	if indexNote(&book, id) >= 0 {
+		t.Fatal("deleted note still present in returned book")
+	}
+	s.writeIndexFn = nil
+	if _, err := s.RenameBook("a", "updated"); err != nil {
+		t.Fatal(err)
+	}
+	idx, _, err := s.readIndex()
+	if err != nil || idx.Books[0].NoteCount != 1 || len(idx.Books[0].MediaRefs) != 1 {
+		t.Fatalf("summary not repaired on next write: %+v %v", idx, err)
+	}
+	if _, _, err := s.AddNote("missing", "", "test", ""); err == nil || errors.Is(err, ErrIndexAfterCommit) {
+		t.Fatalf("uncommitted write misreported: %v", err)
+	}
+}
+
+func TestLegacyShardFilenameSurvivesSummaryRebuild(t *testing.T) {
+	files := map[string][]byte{
+		"index.json":        []byte(`{"version":1,"books":[{"id":"a","file":"legacy.json"}]}`),
+		"books/legacy.json": []byte(`{"id":"a","title":"Legacy"}`),
+	}
+	for _, source := range []string{"startup", "restore"} {
+		t.Run(source, func(t *testing.T) {
+			s := NewStore(t.TempDir())
+			if source == "restore" {
+				if _, _, err := s.RestoreBackupZIP(makeBackupZip(t, files)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.MkdirAll(s.booksDir(), 0700); err != nil {
+					t.Fatal(err)
+				}
+				for name, data := range files {
+					if err := WriteFile(filepath.Join(s.dir, name), data); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for range 2 {
+				if _, err := NewStore(s.dir).ReadStartup("a"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, id, err := s.AddNote("a", "", "one", "text")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.SaveNote("a", id, "edited", "text"); err != nil {
+				t.Fatal(err)
+			}
+			other := filepath.Join(t.TempDir(), "other.pdf")
+			if err := os.WriteFile(other, []byte("%PDF-1.7\n%%EOF\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			result, err := s.Import(other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.DeleteBook(result.BookID); err != nil {
+				t.Fatal(err)
+			}
+			idx, lib, err := validateStoreDirectory(s.dir)
+			if err != nil || len(idx.Books) != 1 || idx.Books[0].File != "legacy.json" ||
+				idx.Books[0].ShardSize == 0 || idx.Books[0].NoteCount != 1 ||
+				len(lib.Books[0].Notes) != 1 || lib.Books[0].Notes[0].Title != "edited" {
+				t.Fatalf("lost validated shard binding or edits: %+v %v", idx, err)
+			}
+		})
+	}
+}

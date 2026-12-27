@@ -814,12 +814,9 @@ func (a *workspace) renameBook(title string) {
 	a.work(func() func() {
 		book, err := a.store.RenameBook(bookID, trimmed)
 		return func() {
-			if err != nil {
-				a.showError(err)
-				return
+			if a.acceptBookWrite(book, err) && err == nil {
+				a.showMessage("已重命名笔记本", false)
 			}
-			a.replaceBook(book)
-			a.showMessage("已重命名笔记本", false)
 		}
 	})
 }

@@ -12,6 +12,18 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// A stale summary must not leave a committed draft open for resubmission.
+func (a *workspace) acceptBookWrite(book notebook.Book, err error) bool {
+	if err != nil {
+		a.showError(err)
+		if !errors.Is(err, notebook.ErrIndexAfterCommit) {
+			return false
+		}
+	}
+	a.replaceBook(book)
+	return true
+}
+
 func (a *workspace) editorHeading() (heading string, icon *ui.SVG, parentTitle string) {
 	if a.editMode == editNewChild {
 		if a.draftParent != "" && a.draftParent != a.tree.root {
@@ -318,11 +330,9 @@ func (a *workspace) saveEditor() {
 		if mode == editNewChild {
 			book, newID, err := a.store.AddNoteWithMeta(bookID, storeParent, title, body, colorPtr, tags, links...)
 			return func() {
-				if err != nil {
-					a.showError(err)
+				if !a.acceptBookWrite(book, err) {
 					return
 				}
-				a.replaceBook(book)
 				a.editMode = editNone
 				a.editReturnPage = browse
 				a.draftTagQuery = ""
@@ -339,6 +349,9 @@ func (a *workspace) saveEditor() {
 					a.scope = ""
 				}
 				a.page = detail
+				if err != nil {
+					return
+				}
 				if isChild {
 					a.showMessage("已新建子笔记", false)
 				} else {
@@ -542,11 +555,9 @@ func (a *workspace) confirmDeleteNote() {
 		}
 		book, err := a.store.DeleteNote(bookID, id)
 		return func() {
-			if err != nil {
-				a.showError(err)
+			if !a.acceptBookWrite(book, err) {
 				return
 			}
-			a.replaceBook(book)
 			if a.scope == id {
 				a.scope = ""
 			}
@@ -556,7 +567,9 @@ func (a *workspace) confirmDeleteNote() {
 				a.setNote(a.firstNote())
 			}
 			a.page = browse
-			a.showMessage("已删除笔记", false)
+			if err == nil {
+				a.showMessage("已删除笔记", false)
+			}
 		}
 	})
 }

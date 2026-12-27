@@ -1327,12 +1327,10 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 		})
 	}
 	finish := func(book notebook.Book, newID string, err error) {
-		if err != nil {
-			a.showError(err)
+		if !a.acceptBookWrite(book, err) {
 			a.notify()
 			return
 		}
-		a.replaceBook(book)
 		if parentID != "" {
 			a.setExpanded(parentID, true)
 		}
@@ -1344,6 +1342,10 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 		}
 		a.focusSelected = true
 		a.pdfHighlightNoteID = newID
+		if err != nil {
+			a.notifyAll()
+			return
+		}
 		hapticSuccess()
 		toastMsg := "已摘录为笔记卡片"
 		if parentTitle != "" {

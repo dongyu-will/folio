@@ -670,7 +670,18 @@ func TestAsyncBookSwitchGenerationTokenSingleErrorAndReadingState(t *testing.T) 
 		store:  store,
 		postUI: func(fn func()) { uiCh <- fn },
 	}
+	// Keep drawing loads on the in-memory path so each queued callback below
+	// belongs to a book switch, even when disk-backed ink loads are async.
+	app.drawingWrites.waiting = make(map[string]drawingSave)
+	for _, b := range startup.Books {
+		app.drawingWrites.waiting[drawingKey(b.ID)] = drawingSave{bookID: b.ID}
+	}
 	app.setStartupLibrary(startup)
+	t.Cleanup(func() {
+		if err := app.flushPendingWrites(); err != nil {
+			t.Error(err)
+		}
+	})
 	tt := ui.NewTester(app.view, 1280, 800)
 	defer tt.Close()
 	tt.Frame()
@@ -766,5 +777,22 @@ func TestAsyncBookSwitchGenerationTokenSingleErrorAndReadingState(t *testing.T) 
 		fn()
 		t.Fatal("unexpected duplicate postUI callback after single failed book switch")
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestCommittedBookWriteAppliesDespiteIndexWarning(t *testing.T) {
+	book := notebook.Book{ID: "a", Title: "A"}
+	app := &workspace{}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	book.Notes = []notebook.Note{{ID: "new", Title: "New"}}
+	if app.acceptBookWrite(book, os.ErrPermission) || len(app.tree.book.Notes) != 0 {
+		t.Fatal("uncommitted write changed the active book")
+	}
+	warning := errors.Join(notebook.ErrIndexAfterCommit, os.ErrPermission)
+	if !app.acceptBookWrite(book, warning) || len(app.tree.book.Notes) != 1 || app.books[0].NoteCount != 1 {
+		t.Fatal("committed write was rejected")
+	}
+	if !app.messageError || app.message != notebook.ErrIndexAfterCommit.Error() {
+		t.Fatalf("expected non-retry warning, got %q", app.message)
 	}
 }

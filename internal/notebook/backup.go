@@ -647,7 +647,7 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	if manifestFound && manifest.BookCount != len(idx.Books) {
 		return Library{}, Settings{}, fmt.Errorf("备份清单记录 %d 本笔记本，但索引包含 %d 本，已取消恢复", manifest.BookCount, len(idx.Books))
 	}
-	rebuiltIdx := makeIndexForDir(filepath.Join(stageDir, "books"), stageLib.Books)
+	rebuiltIdx := idx.withSummaries(filepath.Join(stageDir, "books"), stageLib.Books)
 	rebuiltIdxData, err := json.Marshal(rebuiltIdx)
 	if err != nil {
 		return Library{}, Settings{}, err
