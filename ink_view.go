@@ -37,20 +37,53 @@ type inkGesture struct {
 	regularized []inkPoint
 }
 
-type inkFrame struct {
+const inkTileSize = 256
+
+type inkTileKey struct {
+	tx, ty int
+}
+
+type inkTile struct {
+	canvas   *ui.Canvas
+	empty    bool
+	dirty    bool
+	lastUsed uint64
+}
+
+type inkLayerFrame struct {
 	key           string
-	revision      uint64
-	ox, oy, scale float32
-	dpi           float32
-	width, height int
+	rev           uint64
+	resetRev      uint64
+	sliceResetRev uint64
+	drawnIndex    int
+	scale, dpi    float32
 	dark          bool
 }
 
+type inkTileLayer struct {
+	tiles  map[inkTileKey]*inkTile
+	frame  inkLayerFrame
+	useSeq uint64
+}
+
+type inkPaintStats struct {
+	markerStrokes     int
+	penStrokes        int
+	liveMarkerStrokes int
+	markerFull        int
+	markerAppend      int
+	markerTileDraws   int
+	penFull           int
+	penAppend         int
+	penTileDraws      int
+}
+
 type inkLayers struct {
-	markers, pens *ui.Canvas
-	frame         inkFrame
-	bounds        strokeBoundsCache
-	hadLiveMarker bool
+	markers     inkTileLayer
+	liveMarkers *ui.Canvas
+	pens        inkTileLayer
+	bounds      strokeBoundsCache
+	stats       inkPaintStats
 }
 
 type drawingState struct {
@@ -742,65 +775,293 @@ func (d *drawingState) drawInk(paint *ui.Painter, rect ui.Rect, p palette, key s
 	}
 }
 
+func ensureCanvasSize(cv **ui.Canvas, w, h int) {
+	if *cv == nil {
+		*cv = ui.NewCanvas(w, h)
+		return
+	}
+	if cw, ch := (*cv).Size(); cw != w || ch != h {
+		*cv = ui.NewCanvas(w, h)
+	}
+}
+
+func floorDiv(a, b int) int {
+	q := a / b
+	if a < 0 && a%b != 0 {
+		q--
+	}
+	return q
+}
+
+func evictInkTiles(layer *inkTileLayer, maxTiles int) {
+	if len(layer.tiles) <= maxTiles {
+		return
+	}
+	for len(layer.tiles) > maxTiles {
+		var oldestKey inkTileKey
+		var oldestSeq uint64
+		found := false
+		for k, t := range layer.tiles {
+			if t.lastUsed == layer.useSeq {
+				continue
+			}
+			if !found || t.lastUsed < oldestSeq {
+				oldestKey, oldestSeq, found = k, t.lastUsed, true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(layer.tiles, oldestKey)
+	}
+}
+
 func paintStrokes(paint *ui.Painter, rect ui.Rect, p palette, strokes []inkStroke, active inkStroke, liveMarker bool, key string, ox, oy, scale float32, layers *inkLayers) {
 	if rect.W <= 0 || rect.H <= 0 {
 		return
 	}
 	dpi := min(paint.Scale(), 2, 3000/max(rect.W, rect.H))
-	x, y := (ox-rect.X)*dpi, (oy-rect.Y)*dpi
-	frame := inkFrame{key: key, revision: layers.bounds.revision, ox: x, oy: y, scale: scale * dpi, dpi: dpi, dark: p.dark,
-		width: int(math.Ceil(float64(rect.W * dpi))), height: int(math.Ceil(float64(rect.H * dpi)))}
-	updated := frame != layers.frame
-	hasMarker, hasPen := liveMarker, false
-	if updated {
-		for _, stroke := range strokes {
-			hasMarker = hasMarker || stroke.Marker
-			hasPen = hasPen || !stroke.Marker
+	visPlaneX, visPlaneY := (rect.X-ox)*dpi, (rect.Y-oy)*dpi
+	baseX, baseY := int(math.Floor(float64(visPlaneX))), int(math.Floor(float64(visPlaneY)))
+	fx, fy := visPlaneX-float32(baseX), visPlaneY-float32(baseY)
+	visW, visH := rect.W*dpi, rect.H*dpi
+	scaled := scale * dpi
+
+	visCeilW := max(1, int(math.Ceil(float64(visW))))
+	visCeilH := max(1, int(math.Ceil(float64(visH))))
+	minTX := floorDiv(baseX, inkTileSize)
+	maxTX := floorDiv(baseX+visCeilW-1, inkTileSize)
+	minTY := floorDiv(baseY, inkTileSize)
+	maxTY := floorDiv(baseY+visCeilH-1, inkTileSize)
+	visibleTiles := (maxTX - minTX + 1) * (maxTY - minTY + 1)
+
+	tileCanvasSide := inkTileSize + 2
+	tileLocalRect := ui.Rect{W: float32(tileCanvasSide), H: float32(tileCanvasSide)}
+
+	updateTileLayer := func(layer *inkTileLayer, marker bool, rev, resetRev uint64, count int) {
+		if count == 0 {
+			layer.tiles = nil
+			layer.frame = inkLayerFrame{}
+			return
 		}
-		if !hasMarker {
-			layers.markers = nil
+		target := inkLayerFrame{
+			key:           key,
+			rev:           rev,
+			resetRev:      resetRev,
+			sliceResetRev: layers.bounds.sliceResetRev,
+			drawnIndex:    len(strokes),
+			scale:         scaled,
+			dpi:           dpi,
+			dark:          p.dark,
 		}
-		if !hasPen {
-			layers.pens = nil
-		}
-	} else {
-		hasMarker, hasPen = liveMarker || layers.markers != nil, layers.pens != nil
-	}
-	drawLayer := func(layer **ui.Canvas, marker, live bool) {
-		repaint := updated || live
-		if *layer == nil {
-			*layer = ui.NewCanvas(frame.width, frame.height)
-			repaint = true
-		} else if w, h := (*layer).Size(); w != frame.width || h != frame.height {
-			*layer = ui.NewCanvas(frame.width, frame.height)
-			repaint = true
-		}
-		if repaint {
-			(*layer).Draw(paint, func(cp *ui.Painter) {
-				for i, stroke := range strokes {
-					if stroke.Marker == marker {
-						paintBoundedStroke(cp, stroke, layers.bounds.boxes[i], x, y, frame.scale, strokeColor(stroke, p))
+		prev := layer.frame
+		sameView := layer.tiles != nil &&
+			prev.key == target.key &&
+			prev.scale == target.scale &&
+			prev.dpi == target.dpi &&
+			prev.dark == target.dark
+
+		if !sameView || prev.resetRev != target.resetRev || prev.sliceResetRev != target.sliceResetRev || prev.drawnIndex > len(strokes) {
+			layer.tiles = make(map[inkTileKey]*inkTile, visibleTiles)
+			if marker {
+				layers.stats.markerFull++
+			} else {
+				layers.stats.penFull++
+			}
+		} else if prev.rev != target.rev {
+			// Pure tail append: invalidate only cached tiles overlapped by newly appended strokes.
+			for i := prev.drawnIndex; i < len(strokes); i++ {
+				stroke := strokes[i]
+				if stroke.Marker != marker || len(stroke.Points) == 0 {
+					continue
+				}
+				b := layers.bounds.boxes[i]
+				margin := stroke.Width * scaled
+				sMinX := int(math.Floor(float64(b.X*scaled-margin))) - 1
+				sMaxX := int(math.Ceil(float64((b.X+b.W)*scaled+margin))) + 1
+				sMinY := int(math.Floor(float64(b.Y*scaled-margin))) - 1
+				sMaxY := int(math.Ceil(float64((b.Y+b.H)*scaled+margin))) + 1
+				tMinX, tMaxX := floorDiv(sMinX, inkTileSize), floorDiv(sMaxX, inkTileSize)
+				tMinY, tMaxY := floorDiv(sMinY, inkTileSize), floorDiv(sMaxY, inkTileSize)
+				for ty := tMinY; ty <= tMaxY; ty++ {
+					for tx := tMinX; tx <= tMaxX; tx++ {
+						if tile, ok := layer.tiles[inkTileKey{tx, ty}]; ok {
+							tile.dirty = true
+						}
 					}
 				}
-				if marker && liveMarker {
-					paintStroke(cp, active, x, y, frame.scale, strokeColor(active, p))
+			}
+			if marker {
+				layers.stats.markerAppend++
+			} else {
+				layers.stats.penAppend++
+			}
+		}
+
+		layer.frame = target
+		layer.useSeq++
+		seq := layer.useSeq
+
+		for ty := minTY; ty <= maxTY; ty++ {
+			for tx := minTX; tx <= maxTX; tx++ {
+				tk := inkTileKey{tx, ty}
+				tile := layer.tiles[tk]
+				if tile != nil && !tile.dirty {
+					tile.lastUsed = seq
+					continue
 				}
-			})
+				tileDrawX := float32(1 - tx*inkTileSize)
+				tileDrawY := float32(1 - ty*inkTileSize)
+				hasOverlap := false
+				for i, stroke := range strokes {
+					if stroke.Marker == marker && strokeOverlapsRect(stroke, layers.bounds.boxes[i], tileDrawX, tileDrawY, scaled, tileLocalRect) {
+						hasOverlap = true
+						break
+					}
+				}
+				if !hasOverlap {
+					if tile == nil {
+						tile = &inkTile{}
+						layer.tiles[tk] = tile
+					}
+					tile.canvas = nil
+					tile.empty = true
+					tile.dirty = false
+					tile.lastUsed = seq
+					continue
+				}
+				if tile == nil {
+					tile = &inkTile{}
+					layer.tiles[tk] = tile
+				}
+				ensureCanvasSize(&tile.canvas, tileCanvasSide, tileCanvasSide)
+				painted := 0
+				// Each committed tile paints only direct stroke geometry (never another Canvas),
+				// guaranteeing an acyclic retained Scene that survives GPU texture eviction.
+				tile.canvas.Draw(paint, func(cp *ui.Painter) {
+					for i, stroke := range strokes {
+						if stroke.Marker == marker && strokeOverlapsRect(stroke, layers.bounds.boxes[i], tileDrawX, tileDrawY, scaled, tileLocalRect) {
+							paintBoundedStroke(cp, stroke, layers.bounds.boxes[i], tileDrawX, tileDrawY, scaled, strokeColor(stroke, p))
+							painted++
+						}
+					}
+				})
+				tile.empty = false
+				tile.dirty = false
+				tile.lastUsed = seq
+				if marker {
+					layers.stats.markerStrokes += painted
+					layers.stats.markerTileDraws++
+				} else {
+					layers.stats.penStrokes += painted
+					layers.stats.penTileDraws++
+				}
+			}
 		}
-		options := ui.ImageOptions{}
-		if marker {
-			// Composite the opaque marker layer once so overlaps keep their opacity.
-			options.Tint = p.mediaPaper.Alpha(.37)
+		evictInkTiles(layer, max(48, visibleTiles+16))
+	}
+
+	compositeTiles := func(layer *inkTileLayer, opts ...ui.ImageOptions) {
+		if len(layer.tiles) == 0 {
+			return
 		}
-		paint.ImageRegion((*layer).Bitmap(), ui.Rect{}, rect, options)
+		visEndX := float32(baseX) + visW
+		visEndY := float32(baseY) + visH
+		for ty := minTY; ty <= maxTY; ty++ {
+			tileTop := float32(ty * inkTileSize)
+			startY := max(tileTop, float32(baseY))
+			endY := min(tileTop+float32(inkTileSize), visEndY)
+			if endY <= startY {
+				continue
+			}
+			for tx := minTX; tx <= maxTX; tx++ {
+				tile := layer.tiles[inkTileKey{tx, ty}]
+				if tile == nil || tile.empty || tile.canvas == nil {
+					continue
+				}
+				tileLeft := float32(tx * inkTileSize)
+				startX := max(tileLeft, float32(baseX))
+				endX := min(tileLeft+float32(inkTileSize), visEndX)
+				if endX <= startX {
+					continue
+				}
+				srcW, srcH := endX-startX, endY-startY
+				tileSrc := ui.Rect{
+					X: (startX - tileLeft) + fx + 1,
+					Y: (startY - tileTop) + fy + 1,
+					W: srcW,
+					H: srcH,
+				}
+				tileDst := ui.Rect{
+					X: rect.X + (startX-float32(baseX))/dpi,
+					Y: rect.Y + (startY-float32(baseY))/dpi,
+					W: srcW / dpi,
+					H: srcH / dpi,
+				}
+				paint.ImageRegion(tile.canvas.Bitmap(), tileSrc, tileDst, opts...)
+			}
+		}
 	}
-	if hasMarker {
-		drawLayer(&layers.markers, true, liveMarker || layers.hadLiveMarker)
+
+	updateTileLayer(&layers.markers, true, layers.bounds.markerRev, layers.bounds.markerResetRev, layers.bounds.markerCount)
+	if liveMarker {
+		liveW, liveH := visCeilW+2, visCeilH+2
+		ensureCanvasSize(&layers.liveMarkers, liveW, liveH)
+		liveDrawX, liveDrawY := float32(1-baseX), float32(1-baseY)
+		liveMinX, liveMaxX := baseX-1, baseX-1+liveW
+		liveMinY, liveMaxY := baseY-1, baseY-1+liveH
+		layers.liveMarkers.Draw(paint, func(cp *ui.Painter) {
+			// One-way DAG edge: ephemeral liveMarkers reads committed marker tiles, never vice versa.
+			for ty := minTY; ty <= maxTY; ty++ {
+				ty0, ty1 := ty*inkTileSize, (ty+1)*inkTileSize
+				if ty == maxTY {
+					ty1++
+				}
+				iy0, iy1 := max(ty0, liveMinY), min(ty1, liveMaxY)
+				if iy1 <= iy0 {
+					continue
+				}
+				for tx := minTX; tx <= maxTX; tx++ {
+					tile := layers.markers.tiles[inkTileKey{tx, ty}]
+					if tile == nil || tile.empty || tile.canvas == nil {
+						continue
+					}
+					tx0, tx1 := tx*inkTileSize, (tx+1)*inkTileSize
+					if tx == maxTX {
+						tx1++
+					}
+					ix0, ix1 := max(tx0, liveMinX), min(tx1, liveMaxX)
+					if ix1 <= ix0 {
+						continue
+					}
+					tileSrc := ui.Rect{
+						X: float32(ix0 - tx*inkTileSize + 1),
+						Y: float32(iy0 - ty*inkTileSize + 1),
+						W: float32(ix1 - ix0),
+						H: float32(iy1 - iy0),
+					}
+					liveDst := ui.Rect{
+						X: float32(ix0 - liveMinX),
+						Y: float32(iy0 - liveMinY),
+						W: float32(ix1 - ix0),
+						H: float32(iy1 - iy0),
+					}
+					cp.ImageRegion(tile.canvas.Bitmap(), tileSrc, liveDst)
+				}
+			}
+			paintStroke(cp, active, liveDrawX, liveDrawY, scaled, strokeColor(active, p))
+		})
+		layers.stats.liveMarkerStrokes++
+		// Composite the opaque marker layer once so overlaps keep their opacity.
+		paint.ImageRegion(layers.liveMarkers.Bitmap(), ui.Rect{X: 1 + fx, Y: 1 + fy, W: visW, H: visH}, rect, ui.ImageOptions{Tint: p.mediaPaper.Alpha(.37)})
+	} else {
+		layers.liveMarkers = nil
+		// Composite non-overlapping opaque marker tiles once each so overlaps keep their opacity.
+		compositeTiles(&layers.markers, ui.ImageOptions{Tint: p.mediaPaper.Alpha(.37)})
 	}
-	if hasPen {
-		drawLayer(&layers.pens, false, false)
-	}
-	layers.frame, layers.hadLiveMarker = frame, liveMarker
+
+	updateTileLayer(&layers.pens, false, layers.bounds.penRev, layers.bounds.penResetRev, layers.bounds.penCount)
+	compositeTiles(&layers.pens)
 }
 
 func (a *workspace) renderInkRetryPills(p palette) {

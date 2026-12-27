@@ -831,9 +831,9 @@ func TestMyGoUpgradeLifecycleMemorySessionAndBars(t *testing.T) {
 	app.pdf.thumbs = map[pageRef]renderedPDFPage{{"doc-2", 3}: {count: 10}}
 	app.media.thumbnails.put(mediaThumbnailKey{"x.png", 256}, ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 10, 10))), thumbnailBudget)
 	app.mediaDims = map[string]image.Point{"x.png": {X: 10, Y: 10}}
-	app.drawing.canvas.hadLiveMarker = true
+	app.drawing.canvas.liveMarkers = ui.NewCanvas(8, 8)
 	app.releaseMemoryCaches()
-	if app.pdf.cache != nil || app.pdf.thumbs != nil || app.media.thumbnails.bytes != 0 || len(app.media.thumbnails.entries) != 0 || app.drawing.canvas.hadLiveMarker {
+	if app.pdf.cache != nil || app.pdf.thumbs != nil || app.media.thumbnails.bytes != 0 || len(app.media.thumbnails.entries) != 0 || app.drawing.canvas.liveMarkers != nil {
 		t.Fatal("expected releaseMemoryCaches to clear cached PDF, thumbnail, and drawing buffers")
 	}
 	if got := app.mediaDims["x.png"]; got != image.Pt(10, 10) {

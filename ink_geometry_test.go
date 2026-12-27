@@ -718,3 +718,97 @@ func FuzzAnalyticEraseAndLasso(f *testing.F) {
 		}
 	})
 }
+
+func TestStrokeBoundsCachePerLayerAndAppend(t *testing.T) {
+	var cache strokeBoundsCache
+	p1Pts := []inkPoint{{X: 10, Y: 10}, {X: 50, Y: 20}}
+	m1Pts := []inkPoint{{X: 20, Y: 30}, {X: 80, Y: 30}}
+	p2Pts := []inkPoint{{X: 40, Y: 50}, {X: 90, Y: 60}}
+
+	s1 := []inkStroke{{Color: "", Width: 3.5, Points: p1Pts}}
+	cache.update(s1)
+	if cache.revision != 1 || cache.penRev != 1 || cache.markerRev != 0 || !cache.penAppended || cache.markerAppended || cache.penCount != 1 || cache.markerCount != 0 {
+		t.Fatalf("unexpected cache state after first pen: %+v", cache)
+	}
+
+	// Appending a marker advances only markerRev and sets markerAppended.
+	s2 := append(slices.Clone(s1), inkStroke{Color: "#F4C545", Width: 14, Marker: true, Points: m1Pts})
+	cache.update(s2)
+	if cache.revision != 2 || cache.penRev != 1 || cache.markerRev != 1 || cache.penAppended || !cache.markerAppended || cache.penCount != 1 || cache.markerCount != 1 || cache.penResetRev != 0 || cache.markerResetRev != 0 {
+		t.Fatalf("unexpected cache state after marker append: %+v", cache)
+	}
+
+	// Appending a pen advances only penRev and keeps penResetRev and sliceResetRev unchanged.
+	s3 := append(slices.Clone(s2), inkStroke{Color: "#0A66FF", Width: 3.5, Points: p2Pts})
+	cache.update(s3)
+	if cache.revision != 3 || cache.penRev != 2 || cache.markerRev != 1 || !cache.penAppended || cache.markerAppended || cache.penCount != 2 || cache.markerCount != 1 || cache.penResetRev != 0 || cache.sliceResetRev != 0 {
+		t.Fatalf("unexpected cache state after second pen append: %+v", cache)
+	}
+
+	// Undoing the trailing pen stroke shrinks len(strokes): markerResetRev stays 0,
+	// but sliceResetRev MUST advance so marker layer invalidates its drawnIndex cursor.
+	sUndo := slices.Clone(s2)
+	cache.update(sUndo)
+	if cache.penResetRev != 1 || cache.markerResetRev != 0 || cache.sliceResetRev != 1 || cache.penAppended || cache.markerAppended {
+		t.Fatalf("tail undo did not advance sliceResetRev properly: %+v", cache)
+	}
+	// Restore s3 via pure tail append: sliceResetRev stays 1.
+	cache.update(s3)
+	if cache.sliceResetRev != 1 || !cache.penAppended {
+		t.Fatalf("re-appending pen after undo should keep sliceResetRev=1: %+v", cache)
+	}
+
+	// Same-point-slice lasso recolor of pen stroke must advance penRev, penResetRev, and sliceResetRev without touching markerRev.
+	s4 := slices.Clone(s3)
+	s4[0].Color = "#DF343B"
+	cache.update(s4)
+	if cache.penRev != 5 || cache.penResetRev != 2 || cache.sliceResetRev != 2 || cache.penAppended || cache.markerRev != 1 || cache.markerResetRev != 0 {
+		t.Fatalf("same-slice pen recolor not detected as non-append pen change: %+v", cache)
+	}
+
+	// Same-point-slice lasso recolor of marker stroke must advance markerRev, markerResetRev, and sliceResetRev without touching penRev.
+	s5 := slices.Clone(s4)
+	s5[1].Color = "#56B4FF"
+	cache.update(s5)
+	if cache.markerRev != 2 || cache.markerResetRev != 1 || cache.sliceResetRev != 3 || cache.markerAppended || cache.penRev != 5 || cache.penResetRev != 2 {
+		t.Fatalf("same-slice marker recolor not detected as non-append marker change: %+v", cache)
+	}
+
+	// Deleting the marker stroke removes only the marker layer and bumps markerResetRev and sliceResetRev.
+	s6 := []inkStroke{s5[0], s5[2]}
+	cache.update(s6)
+	if cache.markerCount != 0 || cache.penCount != 2 || cache.markerRev != 3 || cache.markerResetRev != 2 || cache.sliceResetRev != 4 || cache.markerAppended {
+		t.Fatalf("deleting marker stroke did not update marker layer properly: %+v", cache)
+	}
+
+	// Width change on pen stroke with same Points slice is detected as non-append.
+	s7 := slices.Clone(s6)
+	s7[0].Width = 6
+	penRevBefore, penResetBefore, sliceResetBefore := cache.penRev, cache.penResetRev, cache.sliceResetRev
+	cache.update(s7)
+	if cache.penRev != penRevBefore+1 || cache.penResetRev != penResetBefore+1 || cache.sliceResetRev != sliceResetBefore+1 || cache.penAppended {
+		t.Fatalf("width change not detected as non-append: %+v", cache)
+	}
+}
+
+func TestStrokeOverlapsRect(t *testing.T) {
+	st := inkStroke{Width: 4, Points: []inkPoint{{X: 10, Y: 20}, {X: 30, Y: 40}}}
+	b := inkBounds(st.Points)
+	if !strokeOverlapsRect(st, b, 0, 0, 1, ui.Rect{X: 15, Y: 25, W: 10, H: 10}) {
+		t.Fatal("expected interior rect to overlap stroke")
+	}
+	// Margin is stroke.Width * scale = 4, so rect at X=33 (3px right of 30) overlaps.
+	if !strokeOverlapsRect(st, b, 0, 0, 1, ui.Rect{X: 33, Y: 25, W: 10, H: 10}) {
+		t.Fatal("expected rect within stroke width margin to overlap")
+	}
+	// Rect at X=35 (5px right of 30) is outside margin 4.
+	if strokeOverlapsRect(st, b, 0, 0, 1, ui.Rect{X: 35, Y: 25, W: 10, H: 10}) {
+		t.Fatal("expected rect outside stroke width margin not to overlap")
+	}
+	if strokeOverlapsRect(inkStroke{}, b, 0, 0, 1, ui.Rect{X: 0, Y: 0, W: 100, H: 100}) {
+		t.Fatal("expected empty stroke not to overlap")
+	}
+	if strokeOverlapsRect(st, b, 0, 0, 1, ui.Rect{X: 15, Y: 25, W: 0, H: 10}) {
+		t.Fatal("expected zero-width rect not to overlap")
+	}
+}
