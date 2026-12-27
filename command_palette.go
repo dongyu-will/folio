@@ -369,25 +369,25 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			},
 		)
 	}
-	if hasBook && a.page == browse && (a.mode == pdfMode || layout != notebook.LayoutOutline) {
-		items = append(items, command.Item{
-			ID:       "cmd:zoom-fit",
-			Title:    "适应视图缩放",
-			Detail:   "自动缩放以适应当前画布全图或 PDF 页宽",
-			Keywords: "zoom fit reset scale 适应 缩放 全览",
-			Shortcut: a.shortcutFor(scZoomFit),
-			Disabled: editing,
-		})
-	}
-	if hasBook && a.page == browse && a.mode != pdfMode && layout != notebook.LayoutOutline {
-		items = append(items, command.Item{
-			ID:       "cmd:zoom-reset",
-			Title:    "重置 100% 画布缩放",
-			Detail:   "将画布恢复至 1:1 原始比例",
-			Keywords: "zoom 100 reset actual 重置 缩放 比例",
-			Shortcut: a.shortcutFor(scZoomReset),
-			Disabled: editing,
-		})
+	if hasBook && a.page == browse && a.zoomShortcutTarget() != zoomTargetNone {
+		items = append(items,
+			command.Item{
+				ID:       "cmd:zoom-fit",
+				Title:    "适应视图缩放",
+				Detail:   "自动缩放以适应当前画布全图或 PDF 页宽",
+				Keywords: "zoom fit reset scale pdf 适应 缩放 全览",
+				Shortcut: a.shortcutFor(scZoomFit),
+				Disabled: editing,
+			},
+			command.Item{
+				ID:       "cmd:zoom-reset",
+				Title:    "重置 100% 视图缩放",
+				Detail:   "将当前画布或 PDF 页面恢复至 100% 原始比例",
+				Keywords: "zoom 100 reset actual pdf 重置 缩放 比例",
+				Shortcut: a.shortcutFor(scZoomReset),
+				Disabled: editing,
+			},
+		)
 	}
 	if a.settings.Appearance != "light" {
 		items = append(items, command.Item{
@@ -675,15 +675,21 @@ func (a *workspace) runCommandPaletteItem(id string) {
 		}
 	case "cmd:zoom-fit":
 		if a.bookID != "" {
-			if a.mode == pdfMode {
+			switch a.zoomShortcutTarget() {
+			case zoomTargetPDF:
 				a.zoomPDF(0)
-			} else if a.settings.LayoutMode() != notebook.LayoutOutline {
+			case zoomTargetCanvas:
 				a.zoom(0)
 			}
 		}
 	case "cmd:zoom-reset":
-		if a.bookID != "" && a.mode != pdfMode && a.settings.LayoutMode() != notebook.LayoutOutline {
-			a.zoomAt(1, a.canvasWidth/2, a.canvasHeight/2)
+		if a.bookID != "" {
+			switch a.zoomShortcutTarget() {
+			case zoomTargetPDF:
+				a.zoomPDF(-1)
+			case zoomTargetCanvas:
+				a.zoomAt(1, a.canvasWidth/2, a.canvasHeight/2)
+			}
 		}
 	case "cmd:theme-light", "cmd:theme-dark", "cmd:theme-system":
 		next := a.settings

@@ -63,6 +63,9 @@ func (a *workspace) toggleSidebar() {
 }
 
 func (a *workspace) openPreferences() {
+	if a.editing() || a.preview != "" || a.figraPreview != "" {
+		return
+	}
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
@@ -78,6 +81,9 @@ func (a *workspace) openPreferences() {
 }
 
 func (a *workspace) openPreferencesAtStorage() {
+	if a.editing() || a.preview != "" || a.figraPreview != "" {
+		return
+	}
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
@@ -102,6 +108,9 @@ func (a *workspace) openPreferencesAtBook() {
 }
 
 func (a *workspace) openPreferencesAtUpdate() {
+	if a.editing() || a.preview != "" || a.figraPreview != "" {
+		return
+	}
 	if !a.lastViewWide && a.page == libraryScreen {
 		a.page = browse
 	}
@@ -403,10 +412,10 @@ func (a *workspace) settingsCard(p palette, width, height float32) {
 		a.preferencesOpen = false
 		a.notify()
 	}
-	ui.ButtonBase().Key("settings-scrim").Style(
+	ui.Box().Key("settings-scrim").Style(
 		style.Position(style.Absolute), style.Left(0), style.Right(0), style.Top(0), style.Bottom(0),
 		style.ZIndex(20), style.Background(p.scrim), trScrim,
-	).Label("关闭设置").OnClick(closeCard)
+	).OnClick(closeCard)
 	ui.Column().Key("settings-card").Style(
 		style.Position(style.Absolute), style.Left(0), style.Right(0), style.Top(0), style.Bottom(0),
 		style.Margin(style.AutoMargin), style.Width(cardW), style.Height(cardH), style.ZIndex(21),
