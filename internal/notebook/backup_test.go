@@ -3,15 +3,21 @@ package notebook
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func seedStoreForBackupTest(t *testing.T, dir string) (*Store, Book, string, string) {
@@ -899,6 +905,556 @@ func TestInspectBackupZIP(t *testing.T) {
 	}
 }
 
+type throttledDiscardWriter struct {
+	delayPerMiB time.Duration
+	startedOnce sync.Once
+	started     chan struct{}
+	written     int64
+	lastDelayAt int64
+}
+
+func (w *throttledDiscardWriter) Write(p []byte) (int, error) {
+	w.startedOnce.Do(func() {
+		if w.started != nil {
+			close(w.started)
+		}
+	})
+	w.written += int64(len(p))
+	const chunk = 1 << 20
+	for w.written-w.lastDelayAt >= chunk {
+		w.lastDelayAt += chunk
+		if w.delayPerMiB > 0 {
+			time.Sleep(w.delayPerMiB)
+		}
+	}
+	return len(p), nil
+}
+
+func seedLargeStoreForExportBench(tb testing.TB, mediaBytes, docBytes int) (*Store, Book, string, string) {
+	tb.Helper()
+	dir := tb.TempDir()
+	store := NewStore(dir)
+
+	mediaPayload := bytes.Repeat([]byte("M"), mediaBytes)
+	mediaSum := sha256.Sum256(mediaPayload)
+	mediaFile := hex.EncodeToString(mediaSum[:]) + ".png"
+	if err := os.MkdirAll(store.mediaDir(), 0700); err != nil {
+		tb.Fatal(err)
+	}
+	if err := os.WriteFile(store.MediaPath(mediaFile), mediaPayload, 0600); err != nil {
+		tb.Fatal(err)
+	}
+
+	docPayload := append([]byte("%PDF-1.4\n"), bytes.Repeat([]byte("P"), max(0, docBytes-9))...)
+	docSum := sha256.Sum256(docPayload)
+	docID := hex.EncodeToString(docSum[:])
+	if err := os.MkdirAll(filepath.Join(dir, "documents"), 0700); err != nil {
+		tb.Fatal(err)
+	}
+	if err := os.WriteFile(store.DocumentPath(docID), docPayload, 0600); err != nil {
+		tb.Fatal(err)
+	}
+
+	book := Book{
+		ID:     "bench-book-1",
+		Title:  "并发导出基准测试",
+		Source: "bench",
+		Roots:  []string{"n1"},
+		Documents: []Document{{
+			ID:       docID,
+			Title:    "large.pdf",
+			LastPage: 1,
+		}},
+		Notes: []Note{{
+			ID:    "n1",
+			Title: "节点一",
+			Body:  "正文",
+			Clip:  mediaFile,
+		}},
+	}
+	store.mu.Lock()
+	err := store.writeAllShards(Library{Books: []Book{book}}, nil)
+	store.mu.Unlock()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if err := store.SaveSettings(Settings{Appearance: "light", LastBookID: book.ID}); err != nil {
+		tb.Fatal(err)
+	}
+	if err := store.SaveDrawing(book.ID, Drawing{}); err != nil {
+		tb.Fatal(err)
+	}
+	return store, book, mediaFile, docID
+}
+
+func percentileDuration(samples []time.Duration, p float64) time.Duration {
+	if len(samples) == 0 {
+		return 0
+	}
+	cp := slices.Clone(samples)
+	slices.Sort(cp)
+	idx := int(float64(len(cp)-1) * p)
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(cp) {
+		idx = len(cp) - 1
+	}
+	return cp[idx]
+}
+
+func BenchmarkConcurrentStoreOpsDuringExport(b *testing.B) {
+	runConcurrentBench := func(b *testing.B, exportFn func(*Store, Book, io.Writer) error, mediaBytes, docBytes int, opFn func(*Store, Book, string, int) error) {
+		store, book, _, docID := seedLargeStoreForExportBench(b, mediaBytes, docBytes)
+		var samples []time.Duration
+		var totalExport time.Duration
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w := &throttledDiscardWriter{
+				delayPerMiB: 4 * time.Millisecond,
+				started:     make(chan struct{}),
+			}
+			var exportDone atomic.Bool
+			exportErrCh := make(chan error, 1)
+			exportStart := time.Now()
+			go func() {
+				err := exportFn(store, book, w)
+				exportDone.Store(true)
+				exportErrCh <- err
+			}()
+			<-w.started
+			opIdx := 0
+			for !exportDone.Load() {
+				t0 := time.Now()
+				if err := opFn(store, book, docID, i*1000+opIdx); err != nil {
+					b.Fatalf("concurrent op failed: %v", err)
+				}
+				samples = append(samples, time.Since(t0))
+				opIdx++
+				if opIdx >= 50 {
+					time.Sleep(2 * time.Millisecond)
+				}
+			}
+			if err := <-exportErrCh; err != nil {
+				b.Fatalf("export failed: %v", err)
+			}
+			totalExport += time.Since(exportStart)
+		}
+		b.StopTimer()
+		p99 := percentileDuration(samples, 0.99)
+		maxDur := percentileDuration(samples, 1.0)
+		b.ReportMetric(float64(p99)/float64(time.Millisecond), "p99-ms")
+		b.ReportMetric(float64(maxDur)/float64(time.Millisecond), "max-ms")
+		b.ReportMetric(float64(totalExport)/float64(b.N)/float64(time.Millisecond), "export-ms")
+		b.ReportMetric(float64(len(samples))/float64(b.N), "ops/export")
+	}
+
+	b.Run("BackupZIP_50MiB/SaveSettings", func(b *testing.B) {
+		runConcurrentBench(b, func(s *Store, _ Book, w io.Writer) error {
+			return s.ExportBackupZIP(w)
+		}, 25<<20, 25<<20, func(s *Store, book Book, _ string, n int) error {
+			appearance := "dark"
+			if n%2 == 0 {
+				appearance = "light"
+			}
+			return s.SaveSettings(Settings{Appearance: appearance, LastBookID: book.ID})
+		})
+	})
+
+	b.Run("BackupZIP_50MiB/SaveDocumentPage", func(b *testing.B) {
+		runConcurrentBench(b, func(s *Store, _ Book, w io.Writer) error {
+			return s.ExportBackupZIP(w)
+		}, 25<<20, 25<<20, func(s *Store, book Book, docID string, n int) error {
+			return s.SaveDocumentPage(book.ID, docID, (n%50)+1)
+		})
+	})
+
+	b.Run("BackupZIP_50MiB/ReadDrawingWithRecovery", func(b *testing.B) {
+		runConcurrentBench(b, func(s *Store, _ Book, w io.Writer) error {
+			return s.ExportBackupZIP(w)
+		}, 25<<20, 25<<20, func(s *Store, book Book, _ string, _ int) error {
+			_, _, err := s.ReadDrawingWithRecovery(book.ID)
+			return err
+		})
+	})
+
+	b.Run("BackupZIP_50MiB/SaveDrawingChange", func(b *testing.B) {
+		var prev Drawing
+		runConcurrentBench(b, func(s *Store, _ Book, w io.Writer) error {
+			return s.ExportBackupZIP(w)
+		}, 25<<20, 25<<20, func(s *Store, book Book, _ string, n int) error {
+			next := Drawing{
+				Ink: []Stroke{{
+					Color:  "#0a66ff",
+					Width:  2,
+					Points: []InkPoint{{X: float32(n), Y: 1}, {X: float32(n + 1), Y: 2}},
+				}},
+			}
+			err := s.SaveDrawingChange(book.ID, prev, next)
+			if err == nil {
+				prev = next
+			}
+			return err
+		})
+	})
+
+	b.Run("MarkdownZIP_50MiB/SaveDocumentPage", func(b *testing.B) {
+		runConcurrentBench(b, func(s *Store, book Book, w io.Writer) error {
+			_, err := s.ExportMarkdownZIPWithStats(book.ID, w)
+			return err
+		}, 50<<20, 1<<10, func(s *Store, book Book, docID string, n int) error {
+			return s.SaveDocumentPage(book.ID, docID, (n%50)+1)
+		})
+	})
+}
+
+type blockingZipWriter struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	pauseAt   int
+	pauseOnce sync.Once
+	paused    chan struct{}
+	release   chan struct{}
+	failAfter int
+}
+
+func (w *blockingZipWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.failAfter > 0 && w.buf.Len()+len(p) >= w.failAfter {
+		w.mu.Unlock()
+		return 0, errors.New("injected writer error")
+	}
+	n, err := w.buf.Write(p)
+	total := w.buf.Len()
+	w.mu.Unlock()
+	if err != nil {
+		return n, err
+	}
+	threshold := w.pauseAt
+	if threshold <= 0 {
+		threshold = 1
+	}
+	if total >= threshold {
+		w.pauseOnce.Do(func() {
+			if w.paused != nil {
+				close(w.paused)
+			}
+			if w.release != nil {
+				<-w.release
+			}
+		})
+	}
+	return n, nil
+}
+
+func (w *blockingZipWriter) Bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.buf.Bytes())
+}
+
+func TestExportBackupZIPAllowsConcurrentStoreOperations(t *testing.T) {
+	store, book, _, docID := seedStoreForBackupTest(t, t.TempDir())
+	w := &blockingZipWriter{
+		pauseAt: 1,
+		paused:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	exportErrCh := make(chan error, 1)
+	go func() {
+		exportErrCh <- store.ExportBackupZIP(w)
+	}()
+
+	select {
+	case <-w.paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ExportBackupZIP to start streaming")
+	}
+
+	// All four concurrent store operations must complete before the ZIP writer unblocks.
+	opsDone := make(chan error, 1)
+	go func() {
+		if err := store.SaveSettings(Settings{Appearance: "light", LastBookID: book.ID}); err != nil {
+			opsDone <- fmt.Errorf("SaveSettings: %w", err)
+			return
+		}
+		if err := store.SaveDocumentPage(book.ID, docID, 7); err != nil {
+			opsDone <- fmt.Errorf("SaveDocumentPage: %w", err)
+			return
+		}
+		before, _, err := store.ReadDrawingWithRecovery(book.ID)
+		if err != nil {
+			opsDone <- fmt.Errorf("ReadDrawingWithRecovery: %w", err)
+			return
+		}
+		after := Drawing{
+			Ink: append(slices.Clone(before.Ink), Stroke{
+				Color:  "#00aa44",
+				Width:  3,
+				Points: []InkPoint{{X: 1, Y: 2}, {X: 3, Y: 4}},
+			}),
+		}
+		if err := store.SaveDrawingChange(book.ID, before, after); err != nil {
+			opsDone <- fmt.Errorf("SaveDrawingChange: %w", err)
+			return
+		}
+		opsDone <- nil
+	}()
+
+	select {
+	case err := <-opsDone:
+		if err != nil {
+			close(w.release)
+			<-exportErrCh
+			t.Fatalf("concurrent store op failed while export was paused: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(w.release)
+		<-exportErrCh
+		t.Fatal("concurrent store operations blocked on paused ExportBackupZIP")
+	}
+
+	close(w.release)
+	if err := <-exportErrCh; err != nil {
+		t.Fatalf("ExportBackupZIP failed: %v", err)
+	}
+
+	data := w.Bytes()
+	if _, err := zip.NewReader(bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatalf("exported ZIP is invalid: %v", err)
+	}
+}
+
+func TestExportBackupZIPSurvivesConcurrentDeleteBookAndReleasesPins(t *testing.T) {
+	store, book, mediaFile, docID := seedStoreForBackupTest(t, t.TempDir())
+	w := &blockingZipWriter{
+		pauseAt: 1,
+		paused:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	exportErrCh := make(chan error, 1)
+	go func() {
+		exportErrCh <- store.ExportBackupZIP(w)
+	}()
+
+	select {
+	case <-w.paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ExportBackupZIP to pause mid-stream")
+	}
+
+	if !store.isInFlightMedia(mediaFile) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("expected media %s to be pinned during active ExportBackupZIP", mediaFile)
+	}
+	if !store.isInFlightDocument(docID) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("expected document %s to be pinned during active ExportBackupZIP", docID)
+	}
+
+	// DeleteBook triggers gcMedia and gcDocuments; pinned blobs must survive until export finishes.
+	if _, err := store.DeleteBook(book.ID); err != nil {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("concurrent DeleteBook failed: %v", err)
+	}
+	if _, err := os.Stat(store.MediaPath(mediaFile)); err != nil {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("pinned media %s was deleted by concurrent DeleteBook: %v", mediaFile, err)
+	}
+	if _, err := os.Stat(store.DocumentPath(docID)); err != nil {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("pinned document %s was deleted by concurrent DeleteBook: %v", docID, err)
+	}
+
+	close(w.release)
+	if err := <-exportErrCh; err != nil {
+		t.Fatalf("ExportBackupZIP failed after concurrent DeleteBook: %v", err)
+	}
+
+	if store.isInFlightMedia(mediaFile) {
+		t.Fatalf("media pin %s leaked after ExportBackupZIP", mediaFile)
+	}
+	if store.isInFlightDocument(docID) {
+		t.Fatalf("document pin %s leaked after ExportBackupZIP", docID)
+	}
+
+	// Verify the exported archive contains both the pinned media and PDF with intact payloads.
+	data := w.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("failed to open exported ZIP: %v", err)
+	}
+	foundMedia := false
+	foundDoc := false
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, readErr := io.ReadAll(rc)
+		_ = rc.Close()
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		switch f.Name {
+		case "media/" + mediaFile:
+			foundMedia = true
+			if string(body) != "png-payload" {
+				t.Fatalf("unexpected media payload: %q", body)
+			}
+		case "documents/" + docID + ".pdf":
+			foundDoc = true
+			if string(body) != "%PDF-1.4\n%fake" {
+				t.Fatalf("unexpected document payload: %q", body)
+			}
+		}
+	}
+	if !foundMedia || !foundDoc {
+		t.Fatalf("expected pinned blobs in exported ZIP, foundMedia=%v foundDoc=%v", foundMedia, foundDoc)
+	}
+
+	// Error paths (writer failure and budget limit) must also release all pins.
+	t.Run("writer-error-releases-pins", func(t *testing.T) {
+		s2, _, m2, d2 := seedStoreForBackupTest(t, t.TempDir())
+		errW := &blockingZipWriter{failAfter: 16}
+		if err := s2.ExportBackupZIP(errW); err == nil {
+			t.Fatal("expected writer error")
+		}
+		if s2.isInFlightMedia(m2) || s2.isInFlightDocument(d2) {
+			t.Fatalf("pins leaked on writer error: media=%v doc=%v", s2.isInFlightMedia(m2), s2.isInFlightDocument(d2))
+		}
+	})
+
+	t.Run("budget-error-releases-pins", func(t *testing.T) {
+		s3, _, m3, d3 := seedStoreForBackupTest(t, t.TempDir())
+		origTotal := backupMaxTotalBytes
+		backupMaxTotalBytes = 10
+		t.Cleanup(func() { backupMaxTotalBytes = origTotal })
+		var out bytes.Buffer
+		if err := s3.ExportBackupZIP(&out); err == nil {
+			t.Fatal("expected budget limit error")
+		}
+		if s3.isInFlightMedia(m3) || s3.isInFlightDocument(d3) {
+			t.Fatalf("pins leaked on budget error: media=%v doc=%v", s3.isInFlightMedia(m3), s3.isInFlightDocument(d3))
+		}
+	})
+}
+
+func TestRestoreBackupZIPWaitsForActiveExport(t *testing.T) {
+	store, _, mediaFile, docID := seedStoreForBackupTest(t, t.TempDir())
+
+	// Build a second backup archive with a distinct book to restore into store.
+	altStore := NewStore(t.TempDir())
+	altStore.mu.Lock()
+	err := altStore.writeAllShards(Library{Books: []Book{{ID: "restored-book", Title: "恢复后的笔记本"}}}, nil)
+	altStore.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreZipPath := filepath.Join(t.TempDir(), "restore.zip")
+	rf, err := os.Create(restoreZipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := altStore.ExportBackupZIP(rf); err != nil {
+		_ = rf.Close()
+		t.Fatal(err)
+	}
+	if err := rf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var swapReached atomic.Bool
+	origHook := backupPostSwapHook
+	t.Cleanup(func() { backupPostSwapHook = origHook })
+	backupPostSwapHook = func() error {
+		swapReached.Store(true)
+		return nil
+	}
+
+	w := &blockingZipWriter{
+		pauseAt: 1,
+		paused:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	exportErrCh := make(chan error, 1)
+	go func() {
+		exportErrCh <- store.ExportBackupZIP(w)
+	}()
+
+	select {
+	case <-w.paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ExportBackupZIP to pause")
+	}
+
+	restoreDone := make(chan error, 1)
+	go func() {
+		_, _, err := store.RestoreBackupZIP(restoreZipPath)
+		restoreDone <- err
+	}()
+
+	// RestoreBackupZIP must wait for the active export to finish streaming before swapping directories.
+	select {
+	case err := <-restoreDone:
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("RestoreBackupZIP finished while ExportBackupZIP was still streaming (err=%v)", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+	if swapReached.Load() {
+		close(w.release)
+		<-exportErrCh
+		t.Fatal("RestoreBackupZIP swapped directories while ExportBackupZIP was still streaming")
+	}
+
+	// Unblock export; both export and restore should then succeed cleanly.
+	close(w.release)
+	if err := <-exportErrCh; err != nil {
+		t.Fatalf("ExportBackupZIP failed: %v", err)
+	}
+	select {
+	case err := <-restoreDone:
+		if err != nil {
+			t.Fatalf("RestoreBackupZIP failed after export finished: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for RestoreBackupZIP to finish after export unblocked")
+	}
+
+	// Exported archive must still contain the pre-restore media and PDF blobs.
+	data := w.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("invalid exported ZIP: %v", err)
+	}
+	hasMedia, hasDoc := false, false
+	for _, f := range zr.File {
+		if f.Name == "media/"+mediaFile {
+			hasMedia = true
+		}
+		if f.Name == "documents/"+docID+".pdf" {
+			hasDoc = true
+		}
+	}
+	if !hasMedia || !hasDoc {
+		t.Fatalf("expected original blobs in exported ZIP, hasMedia=%v hasDoc=%v", hasMedia, hasDoc)
+	}
+
+	// Store now reflects the restored backup.
+	lib, err := store.Read()
+	if err != nil || len(lib.Books) != 1 || lib.Books[0].ID != "restored-book" {
+		t.Fatalf("expected restored-book after restore, got %+v err=%v", lib.Books, err)
+	}
+}
+
 func TestBackupZIPPreservesSidecarReadingPositionsAndRollback(t *testing.T) {
 	srcDir := t.TempDir()
 	src, book, _, docID := seedStoreForBackupTest(t, srcDir)
@@ -979,5 +1535,132 @@ func TestBackupZIPPreservesSidecarReadingPositionsAndRollback(t *testing.T) {
 	reloaded, err := dst.Book(book.ID)
 	if err != nil || len(reloaded.Documents) != 1 || reloaded.Documents[0].LastPage != 42 {
 		t.Fatalf("expected dst.Book LastPage=42 after restore, got=%+v err=%v", reloaded.Documents, err)
+	}
+}
+
+func TestExportBackupZIPIgnoresUncommittedImportBlobsAndAllowsCancelCleanup(t *testing.T) {
+	store, _, committedMedia, committedDocID := seedStoreForBackupTest(t, t.TempDir())
+
+	// Simulate a concurrent import staging uncommitted media and PDF blobs on disk
+	// before acquiring s.mu (as Import / RecoverMedia do).
+	uncommittedMediaSum := sha256.Sum256([]byte("uncommitted-png-payload"))
+	uncommittedMedia := hex.EncodeToString(uncommittedMediaSum[:]) + ".png"
+	sink := store.newMediaSink()
+	if err := sink.save(uncommittedMedia, []byte("uncommitted-png-payload")); err != nil {
+		t.Fatalf("stage uncommitted media: %v", err)
+	}
+
+	uncommittedPDFPayload := []byte("%PDF-1.4\n%uncommitted-import")
+	uncommittedDoc, _, created, err := store.saveDocument(
+		context.Background(),
+		bytes.NewReader(uncommittedPDFPayload),
+		"未提交讲义.pdf",
+		int64(len(uncommittedPDFPayload)),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("stage uncommitted PDF: %v", err)
+	}
+	if !created {
+		t.Fatal("expected uncommitted PDF to be newly created")
+	}
+
+	// Also place unreferenced orphan files on disk; backup must ignore them as well.
+	orphanMediaSum := sha256.Sum256([]byte("orphan-png-payload"))
+	orphanMedia := hex.EncodeToString(orphanMediaSum[:]) + ".png"
+	if err := os.WriteFile(store.MediaPath(orphanMedia), []byte("orphan-png-payload"), 0600); err != nil {
+		t.Fatalf("write orphan media: %v", err)
+	}
+	orphanDocSum := sha256.Sum256([]byte("%PDF-1.4\n%orphan"))
+	orphanDocID := hex.EncodeToString(orphanDocSum[:])
+	if err := os.WriteFile(store.DocumentPath(orphanDocID), []byte("%PDF-1.4\n%orphan"), 0600); err != nil {
+		t.Fatalf("write orphan PDF: %v", err)
+	}
+
+	w := &blockingZipWriter{
+		pauseAt: 1,
+		paused:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	exportErrCh := make(chan error, 1)
+	go func() {
+		exportErrCh <- store.ExportBackupZIP(w)
+	}()
+
+	select {
+	case <-w.paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ExportBackupZIP to pause mid-stream")
+	}
+
+	// Cancel the concurrent import while ExportBackupZIP is still streaming.
+	// Because ExportBackupZIP must not pin uncommitted blobs, cancel cleanup must
+	// immediately remove both uncommitted files without leaking orphans.
+	sink.cleanup()
+	store.releaseInFlightDocument(uncommittedDoc.ID)
+	lib, err := store.Read()
+	if err != nil {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("store.Read failed: %v", err)
+	}
+	store.cleanupCreatedDocuments([]string{uncommittedDoc.ID}, lib.Books)
+
+	if store.isInFlightMedia(uncommittedMedia) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("ExportBackupZIP pinned uncommitted media %s", uncommittedMedia)
+	}
+	if store.isInFlightDocument(uncommittedDoc.ID) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("ExportBackupZIP pinned uncommitted document %s", uncommittedDoc.ID)
+	}
+	if _, err := os.Stat(store.MediaPath(uncommittedMedia)); !errors.Is(err, os.ErrNotExist) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("uncommitted media %s was not cleaned up during active export, stat err=%v", uncommittedMedia, err)
+	}
+	if _, err := os.Stat(store.DocumentPath(uncommittedDoc.ID)); !errors.Is(err, os.ErrNotExist) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("uncommitted document %s was not cleaned up during active export, stat err=%v", uncommittedDoc.ID, err)
+	}
+
+	// Unblock export; it must succeed without ENOENT and pack only committed blobs.
+	close(w.release)
+	if err := <-exportErrCh; err != nil {
+		t.Fatalf("ExportBackupZIP failed after concurrent import cleanup: %v", err)
+	}
+
+	if store.isInFlightMedia(committedMedia) || store.isInFlightDocument(committedDocID) {
+		t.Fatalf("committed pins leaked after ExportBackupZIP: media=%v doc=%v",
+			store.isInFlightMedia(committedMedia), store.isInFlightDocument(committedDocID))
+	}
+
+	data := w.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("exported ZIP is invalid: %v", err)
+	}
+	entries := make(map[string]bool, len(zr.File))
+	for _, f := range zr.File {
+		entries[f.Name] = true
+	}
+	if !entries["media/"+committedMedia] {
+		t.Fatalf("missing committed media %s in backup ZIP", committedMedia)
+	}
+	if !entries["documents/"+committedDocID+".pdf"] {
+		t.Fatalf("missing committed document %s in backup ZIP", committedDocID)
+	}
+	for _, forbidden := range []string{
+		"media/" + uncommittedMedia,
+		"documents/" + uncommittedDoc.ID + ".pdf",
+		"media/" + orphanMedia,
+		"documents/" + orphanDocID + ".pdf",
+	} {
+		if entries[forbidden] {
+			t.Fatalf("backup ZIP must not contain uncommitted or orphan blob %s", forbidden)
+		}
 	}
 }

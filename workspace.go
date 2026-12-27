@@ -124,6 +124,8 @@ type workspace struct {
 	settingsScroll         *ui.ScrollState
 	settingsStorageReq     int
 	settingsStorageHandled int
+	settingsBookReq        int
+	settingsBookHandled    int
 	settingsUpdateReq      int
 	settingsUpdateHandled  int
 
@@ -179,30 +181,31 @@ type workspace struct {
 
 	busy bool
 
-	importMu            sync.Mutex
-	postUI              func(func())
-	downloadsPending    bool
-	downloadsPolling    bool
-	importPaths         []queuedImport
-	importingPath       string
-	importCancel        context.CancelFunc
-	importCanceled      bool
-	importBatchActive   bool
-	importBatchTotal    int
-	importBatchDone     int
-	importBatchFailed   int
-	importBatchBooks    int
-	importBatchFirstErr error
-	takeDownloadFn      func(context.Context) (*pendingAndroidDownload, error)
-	importFileFn        func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
-	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
-	saveBackupCopyFn    func(tmpPath, fileName string) (string, error)
-	confirmDialogFn     func(mygo.MessageOptions) (mygo.MessageResult, error)
-	writeClipboardFn    func(string)
-	onSearchSubtitle    func(id string)
-	onParentCandidates  func(noteID string)
-	renderPDFFn         func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
-	searchPDFFn         func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
+	importMu              sync.Mutex
+	postUI                func(func())
+	downloadsPending      bool
+	downloadsPolling      bool
+	importPaths           []queuedImport
+	importingPath         string
+	importCancel          context.CancelFunc
+	importCanceled        bool
+	importBatchActive     bool
+	importBatchTotal      int
+	importBatchDone       int
+	importBatchFailed     int
+	importBatchBooks      int
+	importBatchFirstErr   error
+	takeDownloadFn        func(context.Context) (*pendingAndroidDownload, error)
+	importFileFn          func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
+	openImportDialogFn    func(mygo.OpenDialogOptions) ([]string, error)
+	saveBackupDialogFn    func(string, string) (string, error)
+	openBackupDialogFn    func(mygo.OpenDialogOptions) ([]string, error)
+	messageBackupDialogFn func(mygo.MessageOptions) (mygo.MessageResult, error)
+	writeClipboardFn      func(string)
+	onSearchSubtitle      func(id string)
+	onParentCandidates    func(noteID string)
+	renderPDFFn           func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
+	searchPDFFn           func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
 
 	updateMu                    sync.Mutex
 	update                      updateUIState
@@ -1779,18 +1782,8 @@ func (a *workspace) clearPendingSaves() {
 	a.drawingWrites.reset()
 }
 
-func (a *workspace) flushWriters() error {
-	if a.store == nil || a.restoreInFlight.Load() {
-		return nil
-	}
-	return errors.Join(
-		a.pdfPageWrites.flush(a.store),
-		a.settingsWrites.flush(a.store),
-		a.drawingWrites.flush(a.store),
-	)
-}
-
-func (a *workspace) flushPendingWrites() error {
+// flushBackgroundWrites flushes background-safe pending writes without touching UI state or MyGo signals.
+func (a *workspace) flushBackgroundWrites() error {
 	if a.restoreInFlight.Load() {
 		return nil
 	}
@@ -1798,13 +1791,27 @@ func (a *workspace) flushPendingWrites() error {
 		release := mygo.Power.KeepRunning("正在保存手写与阅读进度")
 		defer release()
 	}
-	a.enqueuePendingPDFPageSave()
-	a.flushPendingSplitSave()
-	if err := a.flushWriters(); err != nil {
+	if a.store == nil {
+		return nil
+	}
+	if err := errors.Join(
+		a.pdfPageWrites.flush(a.store),
+		a.settingsWrites.flush(a.store),
+		a.drawingWrites.flush(a.store),
+	); err != nil {
 		log.Print(err)
 		return err
 	}
 	return nil
+}
+
+func (a *workspace) flushPendingWrites() error {
+	if a.restoreInFlight.Load() {
+		return nil
+	}
+	a.enqueuePendingPDFPageSave()
+	a.flushPendingSplitSave()
+	return a.flushBackgroundWrites()
 }
 
 func (a *workspace) handleExit(force bool, intent exitIntent) bool {

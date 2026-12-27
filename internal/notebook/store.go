@@ -69,7 +69,11 @@ type validatedShardBinding struct {
 }
 
 type Store struct {
-	dir               string
+	dir string
+	// Lock acquisition order: layoutMu -> mu -> settingsMu -> drawingMu -> readingMu -> inFlightMedia/inFlightDocuments.
+	// layoutMu coordinates unlocked export streaming (RLock) with RestoreBackupZIP
+	// directory swaps (Lock).
+	layoutMu          sync.RWMutex
 	mu                sync.Mutex
 	rev               uint64
 	shardCache        map[string]validatedShardBinding
@@ -461,6 +465,24 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if opts.Ctx != nil {
+		if err := opts.Ctx.Err(); err != nil {
+			releaseDocs()
+			if len(createdDocIDs) > 0 || sink.hasCreated() {
+				if _, lib, readErr := s.readIndexAndLibraryLocked(); readErr == nil {
+					s.cleanupCreatedDocuments(createdDocIDs, lib.Books)
+					sink.finalize(referencedMedia(lib.Books))
+				} else {
+					// Fail-closed: preserve written media when live shards cannot be read.
+					sink.release()
+				}
+			} else {
+				sink.release()
+			}
+			return ImportResult{}, err
+		}
+	}
+
 	_, library, err := s.readIndexAndLibraryLocked()
 	if err != nil {
 		releaseDocs()
@@ -552,6 +574,14 @@ func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (
 	}
 
 	if changed {
+		if opts.Ctx != nil {
+			if err := opts.Ctx.Err(); err != nil {
+				releaseDocs()
+				s.cleanupCreatedDocuments(createdDocIDs, persistedBooks)
+				sink.finalize(referencedMedia(persistedBooks))
+				return ImportResult{}, err
+			}
+		}
 		wroteMedia := sink.hasCreated()
 		if len(files) > 0 {
 			if err := os.MkdirAll(s.mediaDir(), 0700); err != nil {
@@ -2052,6 +2082,26 @@ func (w *storeMediaSink) cleanup() {
 	w.finalize(nil)
 }
 
+// release marks the sink finalized and releases all in-flight media pins
+// without removing any files (fail-closed when live shard references cannot
+// be determined).
+func (w *storeMediaSink) release() {
+	w.mu.Lock()
+	if w.finalized {
+		w.mu.Unlock()
+		return
+	}
+	w.finalized = true
+	seen := w.seen
+	w.seen = nil
+	w.created = nil
+	w.mu.Unlock()
+
+	for name := range seen {
+		w.store.releaseInFlightMedia(name)
+	}
+}
+
 func (s *Store) gcMedia(books []Book) {
 	referenced := referencedMedia(books)
 	entries, err := os.ReadDir(s.mediaDir())
@@ -2258,7 +2308,7 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 	if entries, err := os.ReadDir(drawingsDir); err == nil {
 		for _, entry := range entries {
 			name := entry.Name()
-			if entry.IsDir() && !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".journal") {
+			if entry.Type()&os.ModeSymlink == 0 && entry.IsDir() && !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".journal") {
 				dirs = append(dirs, filepath.Join(drawingsDir, name))
 			}
 		}
@@ -2270,10 +2320,19 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 			continue
 		}
 		for _, entry := range entries {
-			if entry.IsDir() {
+			if entry.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			name := entry.Name()
+			if entry.IsDir() {
+				if dir == s.dir && strings.HasPrefix(name, ".mgnote-restore-") {
+					info, err := entry.Info()
+					if err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 && !info.ModTime().After(cutoff) {
+						_ = os.RemoveAll(filepath.Join(dir, name))
+					}
+				}
+				continue
+			}
 			if !slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) }) {
 				continue
 			}
@@ -2286,7 +2345,7 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 			}
 		}
 	}
-	// Sweep legacy .marginnotes temp databases created in os.TempDir() by earlier versions.
+	// Sweep stale import/backup/export temp files created in os.TempDir().
 	if tmpDir := osTempDirFn(); tmpDir != "" {
 		if entries, err := os.ReadDir(tmpDir); err == nil {
 			for _, entry := range entries {
@@ -2294,7 +2353,10 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 					continue
 				}
 				name := entry.Name()
-				if !strings.HasPrefix(name, "mgnote-import-") || !strings.HasSuffix(name, ".sqlite") {
+				isStaleTmp := (strings.HasPrefix(name, "mgnote-import-") && strings.HasSuffix(name, ".sqlite")) ||
+					(strings.HasPrefix(name, "folio-backup-") && strings.HasSuffix(name, ".zip")) ||
+					(strings.HasPrefix(name, "mgnote-export-") && strings.HasSuffix(name, ".zip"))
+				if !isStaleTmp {
 					continue
 				}
 				info, err := entry.Info()

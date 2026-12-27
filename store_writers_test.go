@@ -181,7 +181,7 @@ func TestFlushOnCloseQuitSessionAndBackupExport(t *testing.T) {
 			name: "exportBackup",
 			flush: func(t *testing.T, app *workspace, uiCh chan func()) string {
 				outPath := filepath.Join(t.TempDir(), "exported.zip")
-				app.saveBackupCopyFn = func(tmpPath, _ string) (string, error) {
+				app.saveBackupDialogFn = func(tmpPath, _ string) (string, error) {
 					src, err := os.Open(tmpPath)
 					if err != nil {
 						return "", err
@@ -519,7 +519,7 @@ func TestRestoreBackupDiscardsQueuedSettingsPDFPageAndDrawingWrites(t *testing.T
 	uiCh := make(chan func(), 32)
 	app := &workspace{
 		store: dstStore,
-		confirmDialogFn: func(mygo.MessageOptions) (mygo.MessageResult, error) {
+		messageBackupDialogFn: func(mygo.MessageOptions) (mygo.MessageResult, error) {
 			return mygo.MessageResult{Button: 1}, nil
 		},
 	}
@@ -627,7 +627,7 @@ func TestRestoreBackupRejectsStaleTimerAndPausedEnqueue(t *testing.T) {
 	uiCh := make(chan func(), 32)
 	app := &workspace{
 		store: dstStore,
-		confirmDialogFn: func(mygo.MessageOptions) (mygo.MessageResult, error) {
+		messageBackupDialogFn: func(mygo.MessageOptions) (mygo.MessageResult, error) {
 			return mygo.MessageResult{Button: 1}, nil
 		},
 	}
