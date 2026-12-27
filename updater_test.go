@@ -1509,25 +1509,36 @@ func TestAndroidAPKStoragePreflight(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cacheDir := t.TempDir()
-	cachedAPK := filepath.Join(cacheDir, "folio-0.3.0.apk")
-	if err := os.WriteFile(cachedAPK, []byte("keep-me"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := savePendingAndroidUpdate(cacheDir, pendingAndroidUpdate{
-		Version: "0.3.0",
-		Path:    cachedAPK,
-		SHA256:  sha256HexBytes([]byte("keep-me")),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	assertCachedIntact := func(t *testing.T) {
+	seedStaleCache := func(t *testing.T, dir string) []string {
 		t.Helper()
-		if _, err := os.Stat(cachedAPK); err != nil {
-			t.Fatalf("cached APK deleted on storage preflight failure: %v", err)
+		staleAPK := filepath.Join(dir, "folio-0.3.0.apk")
+		staleTmp := filepath.Join(dir, ".folio-update-stale.tmp")
+		stalePendingTmp := filepath.Join(dir, ".pending-stale.tmp")
+		for _, p := range []string{staleAPK, staleTmp, stalePendingTmp} {
+			if err := os.WriteFile(p, []byte("stale-cache-bytes"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if _, err := os.Stat(filepath.Join(cacheDir, pendingAndroidUpdateFile)); err != nil {
-			t.Fatalf("pending.json deleted on storage preflight failure: %v", err)
+		if err := savePendingAndroidUpdate(dir, pendingAndroidUpdate{
+			Version: "0.3.0",
+			Path:    staleAPK,
+			SHA256:  sha256HexBytes([]byte("stale-cache-bytes")),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return []string{
+			staleAPK,
+			staleTmp,
+			stalePendingTmp,
+			filepath.Join(dir, pendingAndroidUpdateFile),
+		}
+	}
+	assertStalePruned := func(t *testing.T, paths []string) {
+		t.Helper()
+		for _, p := range paths {
+			if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected stale cache file %s to be pruned before preflight, stat err = %v", p, err)
+			}
 		}
 	}
 
@@ -1547,6 +1558,8 @@ func TestAndroidAPKStoragePreflight(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			hits.Store(0)
+			cacheDir := t.TempDir()
+			stalePaths := seedStaleCache(t, cacheDir)
 			info := &updateInfo{
 				Version: "0.4.0",
 				APKName: "folio-0.4.0.apk",
@@ -1554,7 +1567,9 @@ func TestAndroidAPKStoragePreflight(t *testing.T) {
 				APKSize: tc.apkSize,
 				SHA256:  apkHash,
 			}
+			var cacheCalls atomic.Int32
 			getCache := func(context.Context) (androidUpdateCacheInfo, error) {
+				cacheCalls.Add(1)
 				return androidUpdateCacheInfo{Dir: cacheDir, UsableSpace: tc.usableSpace}, nil
 			}
 			_, err := installAndroidAPK(context.Background(), srv.Client(), info, getCache, func(context.Context, string) (updateInstallResult, error) {
@@ -1567,12 +1582,131 @@ func TestAndroidAPKStoragePreflight(t *testing.T) {
 			if hits.Load() != tc.wantHits {
 				t.Fatalf("%s network hits = %d, want %d", tc.name, hits.Load(), tc.wantHits)
 			}
-			assertCachedIntact(t)
+			if cacheCalls.Load() != 2 {
+				t.Fatalf("%s getCacheInfo calls = %d, want 2 after stale cleanup", tc.name, cacheCalls.Load())
+			}
+			assertStalePruned(t, stalePaths)
 		})
 	}
 	if got := summarizeUpdateError(errInsufficientUpdateStorage); got != "设备存储空间不足，请清理空间后重试" {
 		t.Fatalf("unexpected friendly error for storage preflight: %q", got)
 	}
+}
+
+func TestAndroidAPKStoragePreflightReclaimsStaleCache(t *testing.T) {
+	apkBytes := bytes.Repeat([]byte("N"), 2048)
+	apkHash := sha256HexBytes(apkBytes)
+
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Length", strconv.Itoa(len(apkBytes)))
+		_, _ = w.Write(apkBytes)
+	}))
+	defer srv.Close()
+
+	t.Run("reclaiming-stale-files-unblocks-download", func(t *testing.T) {
+		hits.Store(0)
+		cacheDir := t.TempDir()
+		staleAPK := filepath.Join(cacheDir, "folio-0.3.0.apk")
+		staleTmp := filepath.Join(cacheDir, ".folio-update-old.tmp")
+		stalePendingTmp := filepath.Join(cacheDir, ".pending-old.tmp")
+		for _, p := range []string{staleAPK, staleTmp, stalePendingTmp} {
+			if err := os.WriteFile(p, bytes.Repeat([]byte("S"), 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := savePendingAndroidUpdate(cacheDir, pendingAndroidUpdate{
+			Version: "0.3.0",
+			Path:    staleAPK,
+			SHA256:  sha256HexBytes(bytes.Repeat([]byte("S"), 4096)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var cacheCalls atomic.Int32
+		getCache := func(context.Context) (androidUpdateCacheInfo, error) {
+			cacheCalls.Add(1)
+			// Simulate low free space while stale files remain on disk, and reclaimed
+			// space once clearPendingAndroidUpdateDir removes them.
+			for _, p := range []string{staleAPK, staleTmp, stalePendingTmp, filepath.Join(cacheDir, pendingAndroidUpdateFile)} {
+				if _, err := os.Stat(p); err == nil {
+					return androidUpdateCacheInfo{
+						Dir:         cacheDir,
+						UsableSpace: androidUpdateStorageReserveBytes + 512,
+					}, nil
+				}
+			}
+			return androidUpdateCacheInfo{
+				Dir:         cacheDir,
+				UsableSpace: androidUpdateStorageReserveBytes + 64<<10,
+			}, nil
+		}
+
+		var installedPath string
+		info := &updateInfo{
+			Version: "0.4.0",
+			APKName: "folio-0.4.0.apk",
+			APKURL:  srv.URL + "/folio-0.4.0.apk",
+			APKSize: int64(len(apkBytes)),
+			SHA256:  apkHash,
+		}
+		res, err := installAndroidAPK(context.Background(), srv.Client(), info, getCache, func(_ context.Context, apkPath string) (updateInstallResult, error) {
+			installedPath = apkPath
+			return updateInstallResult{}, nil
+		}, nil)
+		if err != nil {
+			t.Fatalf("installAndroidAPK failed after reclaiming stale cache: %v", err)
+		}
+		if cacheCalls.Load() != 2 {
+			t.Fatalf("expected 2 getCacheInfo calls, got %d", cacheCalls.Load())
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 APK download hit, got %d", hits.Load())
+		}
+		wantPath := filepath.Join(cacheDir, "folio-0.4.0.apk")
+		if installedPath != wantPath || res.PendingPath != wantPath {
+			t.Fatalf("installedPath=%q pendingPath=%q, want %q", installedPath, res.PendingPath, wantPath)
+		}
+		for _, p := range []string{staleAPK, staleTmp, stalePendingTmp} {
+			if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected stale file %s removed, stat err = %v", p, statErr)
+			}
+		}
+	})
+
+	t.Run("refresh-cache-info-error-returns-cleanly", func(t *testing.T) {
+		hits.Store(0)
+		cacheDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cacheDir, "folio-0.3.0.apk"), []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		refreshErr := errors.New("statfs failed after cleanup")
+		var cacheCalls atomic.Int32
+		getCache := func(context.Context) (androidUpdateCacheInfo, error) {
+			if cacheCalls.Add(1) == 1 {
+				return androidUpdateCacheInfo{Dir: cacheDir, UsableSpace: androidUpdateStorageReserveBytes + 512}, nil
+			}
+			return androidUpdateCacheInfo{}, refreshErr
+		}
+		info := &updateInfo{
+			Version: "0.4.0",
+			APKName: "folio-0.4.0.apk",
+			APKURL:  srv.URL + "/folio-0.4.0.apk",
+			APKSize: int64(len(apkBytes)),
+			SHA256:  apkHash,
+		}
+		_, err := installAndroidAPK(context.Background(), srv.Client(), info, getCache, func(context.Context, string) (updateInstallResult, error) {
+			t.Fatal("installer must not run when refreshed getCacheInfo fails")
+			return updateInstallResult{}, nil
+		}, nil)
+		if !errors.Is(err, refreshErr) {
+			t.Fatalf("err = %v, want %v", err, refreshErr)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 network hits when refreshed getCacheInfo fails, got %d", hits.Load())
+		}
+	})
 }
 
 func TestInstallAndroidAPKPropagatesPendingPathOnInstallerError(t *testing.T) {

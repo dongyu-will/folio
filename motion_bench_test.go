@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"image"
 	"testing"
 	"time"
 
@@ -210,4 +211,88 @@ func BenchmarkSidebarSearch1000NotesSelect(b *testing.B) {
 		app.notify()
 		tt.Frame()
 	}
+}
+
+func newBenchSplitWorkspace(b *testing.B, noteCount int, layout string) *workspace {
+	b.Helper()
+	src := newBenchWorkspace(b, noteCount)
+	book := src.tree.book
+	book.Documents = []notebook.Document{{ID: "doc1", Title: "基准测试教材"}}
+	app := &workspace{store: notebook.NewStore(b.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.settings.GraphLayout = layout
+	if layout == notebook.LayoutOutline {
+		app.setAllExpanded(true)
+	}
+	pageImg := image.NewRGBA(image.Rect(0, 0, 450, 600))
+	bmp := ui.NewBitmap(pageImg)
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {light: bmp, night: bmp, count: 2},
+	}
+	app.setMode(splitMode)
+	return app
+}
+
+func BenchmarkMindmapSelectedPan(b *testing.B) {
+	app := newBenchWorkspace(b, 200)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	if len(app.tree.order) > 0 {
+		id := app.tree.order[0]
+		app.selectGraphNodeAt(id, app.tree.trail(id), time.Now())
+		app.cancelCameraAnim()
+	}
+	tt.Frame()
+	baseX := app.panX
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		app.panX = baseX - float32(i%20)
+		app.notifyCanvas()
+		tt.Frame()
+	}
+}
+
+func BenchmarkSplitDragMindmap(b *testing.B) {
+	app := newBenchSplitWorkspace(b, 200, notebook.LayoutCards)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	grip, ok := tt.Find("Divider")
+	if !ok {
+		b.Fatal("expected Divider in split mode")
+	}
+	gx, gy := grip.X+grip.W/2, grip.Y+grip.H/2
+	tt.Press(ui.Point{X: gx, Y: gy}, 0)
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dx := float32((i%16)-8) * 6
+		tt.MoveTo(ui.Point{X: gx + dx, Y: gy})
+		tt.Frame()
+	}
+	b.StopTimer()
+	tt.Release(ui.Point{X: gx, Y: gy})
+}
+
+func BenchmarkSplitDragOutline(b *testing.B) {
+	app := newBenchSplitWorkspace(b, 200, notebook.LayoutOutline)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	grip, ok := tt.Find("Divider")
+	if !ok {
+		b.Fatal("expected Divider in split mode")
+	}
+	gx, gy := grip.X+grip.W/2, grip.Y+grip.H/2
+	tt.Press(ui.Point{X: gx, Y: gy}, 0)
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dx := float32((i%16)-8) * 6
+		tt.MoveTo(ui.Point{X: gx + dx, Y: gy})
+		tt.Frame()
+	}
+	b.StopTimer()
+	tt.Release(ui.Point{X: gx, Y: gy})
 }

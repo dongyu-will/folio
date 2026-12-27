@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -83,8 +84,139 @@ def cmd_check_macos_signing(_: argparse.Namespace) -> None:
     print(f"macOS signing mode: {mode}")
 
 
+def validate_https_url(raw: object, label: str, tag: str = "") -> tuple[str, str]:
+    if not isinstance(raw, str) or not raw.strip():
+        fail(f"{label} must be a non-empty HTTPS URL")
+    url_str = raw.strip()
+    parsed = urlparse(url_str)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        fail(f"{label} must use https:// with a valid host: {url_str!r}")
+    basename = unquote(os.path.basename(parsed.path))
+    if not basename:
+        fail(f"{label} must reference a filename in its URL path: {url_str!r}")
+    if tag:
+        segments = [unquote(seg) for seg in parsed.path.split("/") if seg]
+        if len(segments) < 2 or segments[-2] != tag:
+            fail(
+                f"{label} path does not match release tag {tag!r}: {url_str!r}"
+            )
+    return url_str, basename
+
+
+def validate_exact_int_size(raw: object, expected_size: int, label: str) -> None:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        fail(f"{label} must be a positive integer, got {raw!r}")
+    if raw != expected_size:
+        fail(f"{label} mismatch: got {raw}, want {expected_size}")
+
+
+def compute_file_sha256(file_path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def validate_plain_sha256_hex(raw: object, expected_hex: str, label: str) -> None:
+    if not isinstance(raw, str) or not raw.strip():
+        fail(f"{label} must be a 64-char hex SHA-256 digest")
+    value = raw.strip()
+    if not SHA256_PLAIN_RE.match(value):
+        fail(f"{label} is not a valid 64-char hex SHA-256 digest: {raw!r}")
+    if value.lower() != expected_hex.lower():
+        fail(f"{label} mismatch: got {value.lower()}, want {expected_hex.lower()}")
+
+
+def normalize_checksum_path(name: str) -> str:
+    cleaned = name.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def parse_sha256sums(content: str, filename: str) -> str | None:
+    target = normalize_checksum_path(filename)
+    if not target:
+        return None
+    target_base = target.rsplit("/", 1)[-1]
+    base_match: str | None = None
+
+    for raw_line in content.replace("\r\n", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^([^\s]+)[ \t]+(.*)$", line)
+        if not match:
+            continue
+        digest = match.group(1).lower()
+        if not SHA256_PLAIN_RE.match(digest):
+            continue
+        rest = match.group(2)
+        if rest.startswith("*"):
+            rest = rest[1:]
+        entry = normalize_checksum_path(rest)
+        if not entry:
+            continue
+        if entry == target:
+            return digest
+        if base_match is None and entry.rsplit("/", 1)[-1] == target_base:
+            base_match = digest
+    return base_match
+
+
+def verify_macos_manifest(base_dir: str, ver: str, tag: str = "") -> tuple[str, str, str]:
+    manifest_path = os.path.join(base_dir, "update-darwin-arm64.json")
+    if not os.path.isfile(manifest_path) or os.path.getsize(manifest_path) == 0:
+        fail(f"Missing or empty {manifest_path}")
+
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except Exception as exc:
+        fail(f"Invalid JSON in {manifest_path}: {exc}")
+        raise AssertionError("unreachable")
+
+    if not isinstance(manifest, dict):
+        fail(f"{manifest_path} must contain a JSON object")
+
+    got_version = manifest.get("version")
+    if got_version != ver:
+        fail(
+            f"{manifest_path} version mismatch: got {got_version!r}, want {ver!r}"
+        )
+
+    sig2 = manifest.get("signature2")
+    if not isinstance(sig2, str) or not sig2.strip():
+        fail(f"{manifest_path} missing non-empty 'signature2' field")
+
+    url_str, archive_name = validate_https_url(
+        manifest.get("url"), f"{manifest_path} 'url'", tag=tag
+    )
+    if not archive_name.endswith(".tar.gz"):
+        fail(
+            f"{manifest_path} url does not reference a .tar.gz archive: {url_str!r}"
+        )
+
+    archive_path = os.path.join(base_dir, archive_name)
+    if not os.path.isfile(archive_path) or os.path.getsize(archive_path) == 0:
+        fail(
+            f"Missing or empty macOS archive referenced by {manifest_path}: {archive_path}"
+        )
+
+    archive_size = os.path.getsize(archive_path)
+    validate_exact_int_size(
+        manifest.get("size"), archive_size, f"{manifest_path} 'size'"
+    )
+    return manifest_path, archive_name, archive_path
+
+
 def cmd_verify_macos_artifacts(args: argparse.Namespace) -> None:
     ver = os.environ.get("VERSION", "").strip()
+    tag = os.environ.get("TAG", "").strip()
     mode = os.environ.get("SIGNING_MODE", "signed").strip() or "signed"
     if mode not in ("signed", "rehearsal"):
         fail(f"Invalid macOS SIGNING_MODE: {mode!r}")
@@ -111,45 +243,11 @@ def cmd_verify_macos_artifacts(args: argparse.Namespace) -> None:
     if not ver:
         fail("VERSION is required to verify signed macOS release artifacts.")
 
-    manifest_path = os.path.join(args.dir, "update-darwin-arm64.json")
-    if not os.path.isfile(manifest_path) or os.path.getsize(manifest_path) == 0:
-        fail(f"Missing or empty {manifest_path}")
-
     tarballs = sorted(glob.glob(os.path.join(args.dir, "*.tar.gz")))
     if not tarballs:
         fail(f"Missing macOS .tar.gz update archive in {args.dir}/")
 
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as fh:
-            manifest = json.load(fh)
-    except Exception as exc:
-        fail(f"Invalid JSON in {manifest_path}: {exc}")
-        return
-
-    got_version = manifest.get("version")
-    if got_version != ver:
-        fail(
-            f"update-darwin-arm64.json version mismatch: got {got_version!r}, want {ver!r}"
-        )
-
-    url = manifest.get("url")
-    if not isinstance(url, str) or not url.strip():
-        fail("update-darwin-arm64.json missing non-empty 'url' field")
-
-    sig = manifest.get("signature")
-    if not isinstance(sig, str) or not sig.strip():
-        fail("update-darwin-arm64.json missing non-empty 'signature' field")
-
-    archive_name = unquote(os.path.basename(urlparse(url).path))
-    if not archive_name.endswith(".tar.gz"):
-        fail(
-            f"update-darwin-arm64.json url does not reference a .tar.gz archive: {url!r}"
-        )
-    archive_path = os.path.join(args.dir, archive_name)
-    if not os.path.isfile(archive_path) or os.path.getsize(archive_path) == 0:
-        fail(
-            f"Missing macOS archive referenced by update-darwin-arm64.json: {archive_path}"
-        )
+    manifest_path, archive_name, _ = verify_macos_manifest(args.dir, ver, tag=tag)
 
     print(
         f"Verified macOS release artifacts: manifest={manifest_path}, "
@@ -342,6 +440,7 @@ def cmd_verify_android_apk(args: argparse.Namespace) -> None:
 
 def cmd_verify_publish_artifacts(args: argparse.Namespace) -> None:
     ver = os.environ.get("VERSION", "").strip()
+    tag = os.environ.get("TAG", "").strip()
     is_rehearsal = env_bool("IS_REHEARSAL")
     dist_dir = args.dir
 
@@ -371,33 +470,9 @@ def cmd_verify_publish_artifacts(args: argparse.Namespace) -> None:
     if not ver:
         fail("VERSION is required to verify signed publish artifacts.")
 
-    darwin_manifest_path = os.path.join(dist_dir, "update-darwin-arm64.json")
-    if not os.path.isfile(darwin_manifest_path) or os.path.getsize(darwin_manifest_path) == 0:
-        fail(f"Missing or empty {darwin_manifest_path}")
-    try:
-        with open(darwin_manifest_path, "r", encoding="utf-8") as fh:
-            darwin_manifest = json.load(fh)
-    except Exception as exc:
-        fail(f"Invalid JSON in {darwin_manifest_path}: {exc}")
-        return
-    if darwin_manifest.get("version") != ver:
-        fail(
-            f"{darwin_manifest_path} version mismatch: got {darwin_manifest.get('version')!r}, want {ver!r}"
-        )
-    darwin_url = darwin_manifest.get("url")
-    if not isinstance(darwin_url, str) or not darwin_url.strip():
-        fail(f"{darwin_manifest_path} missing non-empty 'url' field")
-    darwin_sig = darwin_manifest.get("signature")
-    if not isinstance(darwin_sig, str) or not darwin_sig.strip():
-        fail(f"{darwin_manifest_path} missing non-empty 'signature' field")
-    darwin_archive = unquote(os.path.basename(urlparse(darwin_url).path))
-    if not darwin_archive.endswith(".tar.gz"):
-        fail(
-            f"{darwin_manifest_path} url does not reference a .tar.gz archive: {darwin_url!r}"
-        )
-    darwin_archive_path = os.path.join(dist_dir, darwin_archive)
-    if not os.path.isfile(darwin_archive_path) or os.path.getsize(darwin_archive_path) == 0:
-        fail(f"Missing or empty macOS update archive in {dist_dir}/: {darwin_archive}")
+    darwin_manifest_path, _, darwin_archive_path = verify_macos_manifest(
+        dist_dir, ver, tag=tag
+    )
 
     android_manifest_path = os.path.join(dist_dir, "update-android.json")
     if not os.path.isfile(android_manifest_path) or os.path.getsize(android_manifest_path) == 0:
@@ -408,20 +483,90 @@ def cmd_verify_publish_artifacts(args: argparse.Namespace) -> None:
     except Exception as exc:
         fail(f"Invalid JSON in {android_manifest_path}: {exc}")
         return
+    if not isinstance(android_manifest, dict):
+        fail(f"{android_manifest_path} must contain a JSON object")
     if android_manifest.get("version") != ver:
         fail(
             f"{android_manifest_path} version mismatch: got {android_manifest.get('version')!r}, want {ver!r}"
         )
     apk_name = android_manifest.get("apkName")
-    if not isinstance(apk_name, str) or not apk_name.endswith(".apk"):
+    if (
+        not isinstance(apk_name, str)
+        or not apk_name.strip()
+        or apk_name != apk_name.strip()
+        or os.path.basename(apk_name) != apk_name
+        or not apk_name.endswith(".apk")
+    ):
         fail(f"{android_manifest_path} missing valid 'apkName': {apk_name!r}")
     apk_path = os.path.join(dist_dir, apk_name)
     if not os.path.isfile(apk_path) or os.path.getsize(apk_path) == 0:
         fail(f"Missing or empty Android APK in {dist_dir}/: {apk_name}")
 
+    apk_size = os.path.getsize(apk_path)
+    apk_sha256 = compute_file_sha256(apk_path)
+
+    _, apk_url_name = validate_https_url(
+        android_manifest.get("apkUrl"), f"{android_manifest_path} 'apkUrl'", tag=tag
+    )
+    if apk_url_name != apk_name:
+        fail(
+            f"{android_manifest_path} 'apkUrl' filename mismatch: got {apk_url_name!r}, want {apk_name!r}"
+        )
+    validate_exact_int_size(
+        android_manifest.get("apkSize"), apk_size, f"{android_manifest_path} 'apkSize'"
+    )
+    validate_plain_sha256_hex(
+        android_manifest.get("sha256"), apk_sha256, f"{android_manifest_path} 'sha256'"
+    )
+
+    apks_map = android_manifest.get("apks")
+    if not isinstance(apks_map, dict):
+        fail(f"{android_manifest_path} missing 'apks' object")
+    arm64_entry = apks_map.get("arm64")
+    if not isinstance(arm64_entry, dict):
+        fail(f"{android_manifest_path} missing 'apks.arm64' object")
+    _, arm64_url_name = validate_https_url(
+        arm64_entry.get("url"), f"{android_manifest_path} 'apks.arm64.url'", tag=tag
+    )
+    if arm64_url_name != apk_name:
+        fail(
+            f"{android_manifest_path} 'apks.arm64.url' filename mismatch: "
+            f"got {arm64_url_name!r}, want {apk_name!r}"
+        )
+    if "name" in arm64_entry and arm64_entry.get("name") != apk_name:
+        fail(
+            f"{android_manifest_path} 'apks.arm64.name' mismatch: "
+            f"got {arm64_entry.get('name')!r}, want {apk_name!r}"
+        )
+    validate_exact_int_size(
+        arm64_entry.get("size"), apk_size, f"{android_manifest_path} 'apks.arm64.size'"
+    )
+    validate_plain_sha256_hex(
+        arm64_entry.get("sha256"),
+        apk_sha256,
+        f"{android_manifest_path} 'apks.arm64.sha256'",
+    )
+
+    sums_path = os.path.join(dist_dir, "SHA256SUMS")
+    if not os.path.isfile(sums_path) or os.path.getsize(sums_path) == 0:
+        fail(f"Missing or empty {sums_path}")
+    try:
+        with open(sums_path, "r", encoding="utf-8") as fh:
+            sums_content = fh.read()
+    except Exception as exc:
+        fail(f"Unable to read {sums_path}: {exc}")
+        return
+    sums_digest = parse_sha256sums(sums_content, apk_name)
+    if not sums_digest:
+        fail(f"{sums_path} missing valid SHA-256 entry for {apk_name}")
+    if sums_digest != apk_sha256:
+        fail(
+            f"{sums_path} SHA-256 mismatch for {apk_name}: got {sums_digest}, want {apk_sha256}"
+        )
+
     print(
         f"Verified dist/ artifacts: {darwin_manifest_path}, {darwin_archive_path}, "
-        f"{android_manifest_path}, {apk_path}"
+        f"{android_manifest_path}, {apk_path}, {sums_path}"
     )
 
 
