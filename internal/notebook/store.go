@@ -671,7 +671,7 @@ func mergeMedia(book *Book, source Book) {
 		n := &book.Notes[i]
 		original, ok := byID[n.ID]
 		if !ok {
-			if !strings.HasPrefix(n.ID, userNotePrefix) && !n.TitleEdited && !n.BodyEdited &&
+			if !strings.HasPrefix(n.ID, userNotePrefix) && !n.TitleEdited && !n.BodyEdited && !n.MetaEdited && !n.LinksEdited &&
 				strings.TrimSpace(n.Title) == "" && strings.TrimSpace(n.Body) == "" &&
 				strings.TrimSpace(n.Excerpt) == "" && n.Clip == "" && blocksHaveNoText(n.Blocks) && len(n.Children) == 0 {
 				dummyIDs = append(dummyIDs, n.ID)
@@ -688,14 +688,16 @@ func mergeMedia(book *Book, source Book) {
 		if original.CreatedAt > 0 && n.CreatedAt == 0 {
 			n.CreatedAt = original.CreatedAt
 		}
-		if !(n.TitleEdited || n.BodyEdited || n.MetaEdited) || original.UpdatedAt > n.UpdatedAt {
+		if !(n.TitleEdited || n.BodyEdited || n.MetaEdited || n.LinksEdited) || original.UpdatedAt > n.UpdatedAt {
 			n.UpdatedAt = original.UpdatedAt
 		}
 		if !n.MetaEdited {
 			n.Color = original.Color
 			n.Tags = original.Tags
 		}
-		n.Links = original.Links
+		if !n.LinksEdited {
+			n.Links = original.Links
+		}
 		if original.Page != nil {
 			p := *original.Page
 			n.Page = &p
@@ -714,6 +716,7 @@ func isLocallyOwnedNote(n Note) bool {
 		n.TitleEdited ||
 		n.BodyEdited ||
 		n.MetaEdited ||
+		n.LinksEdited ||
 		n.ParentUpdatedAt > 0
 }
 
@@ -832,10 +835,14 @@ func mergeBookUpdate(target *Book, incoming Book) {
 				n.Tags = slices.Clone(old.Tags)
 				n.MetaEdited = true
 			}
+			if old.LinksEdited {
+				n.Links = slices.Clone(old.Links)
+				n.LinksEdited = true
+			}
 			if old.CreatedAt > 0 && n.CreatedAt == 0 {
 				n.CreatedAt = old.CreatedAt
 			}
-			if (old.TitleEdited || old.BodyEdited || old.MetaEdited) && old.UpdatedAt > n.UpdatedAt {
+			if (old.TitleEdited || old.BodyEdited || old.MetaEdited || old.LinksEdited) && old.UpdatedAt > n.UpdatedAt {
 				n.UpdatedAt = old.UpdatedAt
 			}
 			if old.ParentUpdatedAt > 0 {
@@ -1102,6 +1109,12 @@ func removeNotes(book *Book, ids []string) {
 		if len(n.Children) > 0 {
 			n.Children = splice(n.Children, n.ID)
 		}
+		if len(n.Links) > 0 {
+			n.Links = slices.DeleteFunc(n.Links, func(id string) bool { return idsSet[id] })
+			if len(n.Links) == 0 {
+				n.Links = nil
+			}
+		}
 	}
 }
 
@@ -1168,6 +1181,7 @@ type NoteEdit struct {
 	BodyChanged bool
 	Color       *int
 	Tags        []string
+	Links       *[]string
 	NewParentID *string
 }
 
@@ -1507,6 +1521,29 @@ func NormalizeTags(tags []string) []string {
 	return out
 }
 
+func normalizeNoteLinks(book *Book, selfID string, links []string) []string {
+	if len(links) == 0 {
+		return nil
+	}
+	existing := make(map[string]bool, len(book.Notes))
+	for _, n := range book.Notes {
+		if n.ID != "" {
+			existing[n.ID] = true
+		}
+	}
+	seen := make(map[string]bool, len(links))
+	var out []string
+	for _, raw := range links {
+		id := strings.TrimSpace(raw)
+		if id == "" || id == selfID || seen[id] || !existing[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
 func cloneColorPtr(c *int) *int {
 	if c == nil {
 		return nil
@@ -1586,20 +1623,20 @@ func isDescendantNote(book Book, rootID, candidateID string) bool {
 
 // SaveNote persists edits by rewriting only the single target book shard.
 func (s *Store) SaveNote(bookID, noteID, title, body string) (Book, error) {
-	return s.saveNote(bookID, noteID, title, body, false, true, nil, nil, nil)
+	return s.saveNote(bookID, noteID, title, body, false, true, nil, nil, nil, nil)
 }
 
 // SaveNoteWithMeta persists title/body plus optional color, tags, and parent move.
 func (s *Store) SaveNoteWithMeta(bookID, noteID, title, body string, color *int, tags []string, newParentID *string) (Book, error) {
-	return s.saveNote(bookID, noteID, title, body, true, true, color, tags, newParentID)
+	return s.saveNote(bookID, noteID, title, body, true, true, color, tags, nil, newParentID)
 }
 
 // SaveNoteEdit persists title, metadata, parent moves, and body updates only when BodyChanged is true.
 func (s *Store) SaveNoteEdit(bookID, noteID string, edit NoteEdit) (Book, error) {
-	return s.saveNote(bookID, noteID, edit.Title, edit.Body, true, edit.BodyChanged, edit.Color, edit.Tags, edit.NewParentID)
+	return s.saveNote(bookID, noteID, edit.Title, edit.Body, true, edit.BodyChanged, edit.Color, edit.Tags, edit.Links, edit.NewParentID)
 }
 
-func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta, bodyChanged bool, color *int, tags []string, newParentID *string) (Book, error) {
+func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta, bodyChanged bool, color *int, tags []string, links *[]string, newParentID *string) (Book, error) {
 	title, err := validateNoteLengths(title, body)
 	if err != nil {
 		return Book{}, err
@@ -1666,6 +1703,85 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta, bodyCha
 		n.Tags = NormalizeTags(tags)
 		n.MetaEdited = true
 	}
+	if links != nil {
+		nextLinks := normalizeNoteLinks(&book, noteID, *links)
+		if !slices.Equal(n.Links, nextLinks) {
+			n.Links = nextLinks
+			n.LinksEdited = true
+		}
+	}
+	n.UpdatedAt = max(now, n.UpdatedAt)
+	book.UpdatedAt = max(now, book.UpdatedAt)
+	if err := s.writeBook(book); err != nil {
+		return Book{}, err
+	}
+	return book, nil
+}
+
+// AddNoteLink adds a single outgoing link from sourceID to targetID and persists the target book shard.
+func (s *Store) AddNoteLink(bookID, sourceID, targetID string) (Book, error) {
+	targetID = strings.TrimSpace(targetID)
+	if sourceID == "" || targetID == "" {
+		return Book{}, errors.New("找不到这条笔记")
+	}
+	if sourceID == targetID {
+		return Book{}, errors.New("不能将笔记关联到自身")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	book, found, err := s.readBookShard(bookID)
+	if err != nil {
+		return Book{}, err
+	}
+	if !found {
+		return Book{}, errors.New("找不到此笔记本")
+	}
+	srcIdx := indexNote(&book, sourceID)
+	if srcIdx < 0 {
+		return Book{}, errors.New("找不到这条笔记")
+	}
+	if indexNote(&book, targetID) < 0 {
+		return Book{}, errors.New("找不到目标关联笔记")
+	}
+	n := &book.Notes[srcIdx]
+	nextLinks := normalizeNoteLinks(&book, sourceID, append(slices.Clone(n.Links), targetID))
+	now := time.Now().Unix()
+	n.Links = nextLinks
+	n.LinksEdited = true
+	n.UpdatedAt = max(now, n.UpdatedAt)
+	book.UpdatedAt = max(now, book.UpdatedAt)
+	if err := s.writeBook(book); err != nil {
+		return Book{}, err
+	}
+	return book, nil
+}
+
+// RemoveNoteLink removes a single outgoing link from sourceID to targetID and persists the target book shard.
+func (s *Store) RemoveNoteLink(bookID, sourceID, targetID string) (Book, error) {
+	targetID = strings.TrimSpace(targetID)
+	if sourceID == "" {
+		return Book{}, errors.New("找不到这条笔记")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	book, found, err := s.readBookShard(bookID)
+	if err != nil {
+		return Book{}, err
+	}
+	if !found {
+		return Book{}, errors.New("找不到此笔记本")
+	}
+	srcIdx := indexNote(&book, sourceID)
+	if srcIdx < 0 {
+		return Book{}, errors.New("找不到这条笔记")
+	}
+	n := &book.Notes[srcIdx]
+	filtered := slices.DeleteFunc(slices.Clone(n.Links), func(id string) bool { return id == targetID })
+	now := time.Now().Unix()
+	n.Links = normalizeNoteLinks(&book, sourceID, filtered)
+	n.LinksEdited = true
 	n.UpdatedAt = max(now, n.UpdatedAt)
 	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
@@ -1680,8 +1796,8 @@ func (s *Store) AddNote(bookID, parentID, title, body string) (Book, string, err
 	return s.AddNoteWithMeta(bookID, parentID, title, body, nil, nil)
 }
 
-// AddNoteWithMeta appends a new child note with optional color and tags.
-func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int, tags []string) (Book, string, error) {
+// AddNoteWithMeta appends a new child note with optional color, tags, and outgoing links.
+func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int, tags []string, links ...string) (Book, string, error) {
 	title, err := validateNoteInput(title, body)
 	if err != nil {
 		return Book{}, "", err
@@ -1709,17 +1825,20 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 	} else {
 		book.Roots = append(book.Roots, noteID)
 	}
+	normLinks := normalizeNoteLinks(&book, noteID, links)
 	book.Notes = append(book.Notes, Note{
 		ID:              noteID,
 		Title:           title,
 		Body:            body,
 		Color:           cloneColorPtr(color),
 		Tags:            NormalizeTags(tags),
+		Links:           normLinks,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		TitleEdited:     true,
 		BodyEdited:      true,
 		MetaEdited:      true,
+		LinksEdited:     true,
 		ParentID:        actualParent,
 		ParentUpdatedAt: now,
 	})

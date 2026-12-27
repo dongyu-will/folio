@@ -226,9 +226,6 @@ func TestPhase1FiltersMetaEditingAndReciteReview(t *testing.T) {
 	if !tester.HasText("筛选结果 · 1") {
 		t.Fatalf("expected 筛选结果 · 1 after tag filter, texts=%v", tester.Texts())
 	}
-	if err := tester.Click("筛选 · 1"); err != nil {
-		t.Fatalf("reopen active filter popover: %v", err)
-	}
 	if err := tester.Click("清空筛选"); err != nil {
 		t.Fatalf("click 清空筛选: %v", err)
 	}

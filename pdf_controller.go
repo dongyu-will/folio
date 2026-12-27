@@ -1327,12 +1327,10 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 	if doc, ok := a.activePDFDocument(); ok {
 		docTitle = doc.Title
 	}
-	parentID := a.selected
-	if parentID == a.tree.root {
-		parentID = ""
-	}
-	if parentID == "" && a.scope != "" && a.scope != a.tree.root {
-		parentID = a.scope
+	parentID := a.resolvedExcerptParentID()
+	if !a.drawing.excerptTargetSet {
+		a.drawing.excerptTargetParent = parentID
+		a.drawing.excerptTargetSet = true
 	}
 	parentTitle := ""
 	if parentID != "" {
@@ -1378,12 +1376,17 @@ func (a *workspace) createExcerpt(box ui.Rect) {
 			a.setExpanded(parentID, true)
 		}
 		a.setNoteAt(newID, nil, false)
+		a.drawing.excerptLastNoteID = newID
+		if a.drawing.excerptChildMode {
+			a.drawing.excerptTargetParent = newID
+			a.drawing.excerptTargetSet = true
+		}
 		a.focusSelected = true
 		a.pdfHighlightNoteID = newID
 		hapticSuccess()
 		toastMsg := "已摘录为笔记卡片"
 		if parentTitle != "" {
-			toastMsg = fmt.Sprintf("已摘录到「%s」", parentTitle)
+			toastMsg = fmt.Sprintf("已摘录至「%s」", parentTitle)
 		}
 		if a.mode == pdfMode {
 			a.showActionMessage(toastMsg, "分屏查看", func() {

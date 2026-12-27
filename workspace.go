@@ -60,6 +60,7 @@ type workspace struct {
 	activeTrail                    []string
 	page                           screen
 	editMode                       editorMode
+	editReturnPage                 screen
 	draftTitle, draftBody          string
 	origTitle, origBody            string
 	draftColorSet, origColorSet    bool
@@ -67,6 +68,7 @@ type workspace struct {
 	draftTags, origTags            string
 	draftTagQuery                  string
 	draftParent, origParent        string
+	draftLinks, origLinks          []string
 	discardPrompt                  bool
 	pendingExit                    exitIntent
 	pendingCloseDetail             bool
@@ -118,6 +120,8 @@ type workspace struct {
 	cachedFilterSig  string
 	cachedQueryReady bool
 	cachedHits       []string
+	cachedHitSet     map[string]bool
+	cachedSearchGen  uint64
 
 	readerScroll           *ui.ScrollState
 	outlineScroll          *ui.ScrollState
@@ -204,6 +208,7 @@ type workspace struct {
 	writeClipboardFn      func(string)
 	onSearchSubtitle      func(id string)
 	onParentCandidates    func(noteID string)
+	onLinkCandidates      func(excludeID string)
 	renderPDFFn           func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
 	searchPDFFn           func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
 
@@ -257,24 +262,26 @@ type workspace struct {
 var nextTreeID atomic.Uint64
 
 type noteTree struct {
-	id     uint64
-	book   notebook.Book
-	root   string
-	notes  map[string]notebook.Note
-	kids   map[string][]string
-	parent map[string]string
-	search map[string]string
-	order  []string
+	id        uint64
+	book      notebook.Book
+	root      string
+	notes     map[string]notebook.Note
+	kids      map[string][]string
+	parent    map[string]string
+	backlinks map[string][]string
+	search    map[string]string
+	order     []string
 }
 
 func buildTree(book notebook.Book) noteTree {
 	tree := noteTree{
-		id:     nextTreeID.Add(1),
-		book:   book,
-		notes:  map[string]notebook.Note{},
-		kids:   map[string][]string{},
-		parent: map[string]string{},
-		search: map[string]string{},
+		id:        nextTreeID.Add(1),
+		book:      book,
+		notes:     map[string]notebook.Note{},
+		kids:      map[string][]string{},
+		parent:    map[string]string{},
+		backlinks: map[string][]string{},
+		search:    map[string]string{},
 	}
 	for _, n := range book.Notes {
 		tree.notes[n.ID] = n
@@ -323,7 +330,101 @@ func buildTree(book notebook.Book) noteTree {
 			push(n.id)
 		}
 	}
+	indexedSources := make(map[string]bool, len(tree.order)+1)
+	addBacklinks := func(srcID string) {
+		if srcID == "" || indexedSources[srcID] {
+			return
+		}
+		indexedSources[srcID] = true
+		src, ok := tree.notes[srcID]
+		if !ok || len(src.Links) == 0 {
+			return
+		}
+		var seenTargets map[string]bool
+		for _, targetID := range src.Links {
+			if targetID == "" || targetID == srcID {
+				continue
+			}
+			if _, exists := tree.notes[targetID]; !exists {
+				continue
+			}
+			if seenTargets == nil {
+				seenTargets = make(map[string]bool, len(src.Links))
+			}
+			if seenTargets[targetID] {
+				continue
+			}
+			seenTargets[targetID] = true
+			tree.backlinks[targetID] = append(tree.backlinks[targetID], srcID)
+		}
+	}
+	if tree.root != "" {
+		addBacklinks(tree.root)
+	}
+	for _, id := range tree.order {
+		addBacklinks(id)
+	}
+	for _, n := range book.Notes {
+		addBacklinks(n.ID)
+	}
 	return tree
+}
+
+func (t noteTree) outgoingLinks(id string) []string {
+	if id == "" {
+		return nil
+	}
+	n, ok := t.notes[id]
+	if !ok || len(n.Links) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(n.Links))
+	var out []string
+	for _, targetID := range n.Links {
+		if targetID == "" || targetID == id || seen[targetID] {
+			continue
+		}
+		if _, exists := t.notes[targetID]; !exists {
+			continue
+		}
+		seen[targetID] = true
+		out = append(out, targetID)
+	}
+	return out
+}
+
+func (t noteTree) incomingLinks(id string) []string {
+	if id == "" {
+		return nil
+	}
+	return t.backlinks[id]
+}
+
+func (t noteTree) totalLinkCount(id string) int {
+	if id == "" {
+		return 0
+	}
+	n, ok := t.notes[id]
+	in := t.backlinks[id]
+	if (!ok || len(n.Links) == 0) && len(in) == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(n.Links)+len(in))
+	if ok {
+		for _, targetID := range n.Links {
+			if targetID != "" && targetID != id {
+				if _, exists := t.notes[targetID]; exists {
+					seen[targetID] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, srcID := range in {
+		if srcID != "" && srcID != id {
+			seen[srcID] = struct{}{}
+		}
+	}
+	return len(seen)
 }
 
 func buildSearchText(n notebook.Note) string {
@@ -716,10 +817,24 @@ func (a *workspace) invalidateSearch() {
 	a.cachedQueryReady = false
 	a.cachedFilterSig = ""
 	a.cachedHits = nil
+	a.cachedHitSet = nil
+	a.cachedSearchGen++
 }
 
 func (a *workspace) hasActiveFilter() bool {
 	return a.filterColorSet || a.filterTag != "" || a.filterHasImage || a.filterHasPage
+}
+
+func (a *workspace) hasActiveLookup() bool {
+	return strings.TrimSpace(a.query) != "" || a.hasActiveFilter()
+}
+
+func (a *workspace) clearLookup() {
+	a.query = ""
+	if a.sigQuery != nil {
+		a.sigQuery.Set("")
+	}
+	a.clearFilters()
 }
 
 func (a *workspace) activeFilterCount() int {
@@ -841,8 +956,78 @@ func (a *workspace) searchNotesFor(query string) []string {
 	a.cachedQuery = query
 	a.cachedFilterSig = sig
 	a.cachedHits = ids
+	a.cachedHitSet = nil
+	a.cachedSearchGen++
 	a.cachedQueryReady = true
 	return ids
+}
+
+func (a *workspace) searchMatchSet() (active bool, hits []string, hitSet map[string]bool, gen uint64) {
+	if !a.hasActiveLookup() {
+		return false, nil, nil, a.cachedSearchGen
+	}
+	hits = a.searchNotes()
+	if a.cachedHitSet == nil {
+		a.cachedHitSet = make(map[string]bool, len(hits))
+		for _, id := range hits {
+			a.cachedHitSet[id] = true
+		}
+	}
+	return true, hits, a.cachedHitSet, a.cachedSearchGen
+}
+
+func (a *workspace) isLookupMatch(id string) bool {
+	active, _, hitSet, _ := a.searchMatchSet()
+	return active && hitSet[id]
+}
+
+func (a *workspace) focusMatchNote(id string) {
+	if a.editing() {
+		return
+	}
+	if _, ok := a.tree.notes[id]; !ok {
+		return
+	}
+	a.cardMenuOpen = false
+	trail := a.tree.trail(id)
+	a.ensureExpanded(trail)
+	for i := 0; i < len(trail)-1; i++ {
+		a.setExpanded(trail[i], true)
+	}
+	if a.scope != "" && !slices.Contains(trail, a.scope) {
+		a.scope = ""
+	}
+	a.setNoteAt(id, trail, false)
+	a.focusSelected = true
+	a.outlineFocusID = id
+	a.outlineFocusRev++
+	a.notify()
+	a.notifyCanvas()
+}
+
+func (a *workspace) stepLookupMatch(delta int) {
+	if a.editing() {
+		return
+	}
+	active, hits, _, _ := a.searchMatchSet()
+	if !active || len(hits) == 0 {
+		return
+	}
+	idx := slices.Index(hits, a.selected)
+	var next int
+	if idx < 0 {
+		if delta < 0 {
+			next = len(hits) - 1
+		} else {
+			next = 0
+		}
+	} else {
+		next = (idx + delta) % len(hits)
+		if next < 0 {
+			next += len(hits)
+		}
+	}
+	a.focusMatchNote(hits[next])
 }
 
 func (a *workspace) queryTerms() []string {
@@ -1829,6 +2014,7 @@ func (a *workspace) handleExit(force bool, intent exitIntent) bool {
 			return true
 		}
 		a.editMode = editNone
+		a.editReturnPage = browse
 		a.draftTagQuery = ""
 		a.discardPrompt = false
 		a.pendingExit = exitNone
@@ -1858,7 +2044,10 @@ func (a *workspace) continueEditing() {
 func (a *workspace) confirmDiscardEdit() {
 	intent := a.pendingExit
 	closeDetail := a.pendingCloseDetail
+	wasNew := a.editMode == editNewChild
+	returnPage := a.editReturnPage
 	a.editMode = editNone
+	a.editReturnPage = browse
 	a.draftTagQuery = ""
 	a.discardPrompt = false
 	a.pendingExit = exitNone
@@ -1883,8 +2072,10 @@ func (a *workspace) confirmDiscardEdit() {
 		}
 		return
 	}
-	if closeDetail {
+	if closeDetail || a.selected == "" {
 		a.page = browse
+	} else if wasNew && returnPage != detail {
+		a.page = returnPage
 	}
 	a.flushImports()
 	a.notify()
