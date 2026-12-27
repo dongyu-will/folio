@@ -3,6 +3,7 @@ package notebook
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1534,5 +1535,132 @@ func TestBackupZIPPreservesSidecarReadingPositionsAndRollback(t *testing.T) {
 	reloaded, err := dst.Book(book.ID)
 	if err != nil || len(reloaded.Documents) != 1 || reloaded.Documents[0].LastPage != 42 {
 		t.Fatalf("expected dst.Book LastPage=42 after restore, got=%+v err=%v", reloaded.Documents, err)
+	}
+}
+
+func TestExportBackupZIPIgnoresUncommittedImportBlobsAndAllowsCancelCleanup(t *testing.T) {
+	store, _, committedMedia, committedDocID := seedStoreForBackupTest(t, t.TempDir())
+
+	// Simulate a concurrent import staging uncommitted media and PDF blobs on disk
+	// before acquiring s.mu (as Import / RecoverMedia do).
+	uncommittedMediaSum := sha256.Sum256([]byte("uncommitted-png-payload"))
+	uncommittedMedia := hex.EncodeToString(uncommittedMediaSum[:]) + ".png"
+	sink := store.newMediaSink()
+	if err := sink.save(uncommittedMedia, []byte("uncommitted-png-payload")); err != nil {
+		t.Fatalf("stage uncommitted media: %v", err)
+	}
+
+	uncommittedPDFPayload := []byte("%PDF-1.4\n%uncommitted-import")
+	uncommittedDoc, _, created, err := store.saveDocument(
+		context.Background(),
+		bytes.NewReader(uncommittedPDFPayload),
+		"未提交讲义.pdf",
+		int64(len(uncommittedPDFPayload)),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("stage uncommitted PDF: %v", err)
+	}
+	if !created {
+		t.Fatal("expected uncommitted PDF to be newly created")
+	}
+
+	// Also place unreferenced orphan files on disk; backup must ignore them as well.
+	orphanMediaSum := sha256.Sum256([]byte("orphan-png-payload"))
+	orphanMedia := hex.EncodeToString(orphanMediaSum[:]) + ".png"
+	if err := os.WriteFile(store.MediaPath(orphanMedia), []byte("orphan-png-payload"), 0600); err != nil {
+		t.Fatalf("write orphan media: %v", err)
+	}
+	orphanDocSum := sha256.Sum256([]byte("%PDF-1.4\n%orphan"))
+	orphanDocID := hex.EncodeToString(orphanDocSum[:])
+	if err := os.WriteFile(store.DocumentPath(orphanDocID), []byte("%PDF-1.4\n%orphan"), 0600); err != nil {
+		t.Fatalf("write orphan PDF: %v", err)
+	}
+
+	w := &blockingZipWriter{
+		pauseAt: 1,
+		paused:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	exportErrCh := make(chan error, 1)
+	go func() {
+		exportErrCh <- store.ExportBackupZIP(w)
+	}()
+
+	select {
+	case <-w.paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ExportBackupZIP to pause mid-stream")
+	}
+
+	// Cancel the concurrent import while ExportBackupZIP is still streaming.
+	// Because ExportBackupZIP must not pin uncommitted blobs, cancel cleanup must
+	// immediately remove both uncommitted files without leaking orphans.
+	sink.cleanup()
+	store.releaseInFlightDocument(uncommittedDoc.ID)
+	lib, err := store.Read()
+	if err != nil {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("store.Read failed: %v", err)
+	}
+	store.cleanupCreatedDocuments([]string{uncommittedDoc.ID}, lib.Books)
+
+	if store.isInFlightMedia(uncommittedMedia) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("ExportBackupZIP pinned uncommitted media %s", uncommittedMedia)
+	}
+	if store.isInFlightDocument(uncommittedDoc.ID) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("ExportBackupZIP pinned uncommitted document %s", uncommittedDoc.ID)
+	}
+	if _, err := os.Stat(store.MediaPath(uncommittedMedia)); !errors.Is(err, os.ErrNotExist) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("uncommitted media %s was not cleaned up during active export, stat err=%v", uncommittedMedia, err)
+	}
+	if _, err := os.Stat(store.DocumentPath(uncommittedDoc.ID)); !errors.Is(err, os.ErrNotExist) {
+		close(w.release)
+		<-exportErrCh
+		t.Fatalf("uncommitted document %s was not cleaned up during active export, stat err=%v", uncommittedDoc.ID, err)
+	}
+
+	// Unblock export; it must succeed without ENOENT and pack only committed blobs.
+	close(w.release)
+	if err := <-exportErrCh; err != nil {
+		t.Fatalf("ExportBackupZIP failed after concurrent import cleanup: %v", err)
+	}
+
+	if store.isInFlightMedia(committedMedia) || store.isInFlightDocument(committedDocID) {
+		t.Fatalf("committed pins leaked after ExportBackupZIP: media=%v doc=%v",
+			store.isInFlightMedia(committedMedia), store.isInFlightDocument(committedDocID))
+	}
+
+	data := w.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("exported ZIP is invalid: %v", err)
+	}
+	entries := make(map[string]bool, len(zr.File))
+	for _, f := range zr.File {
+		entries[f.Name] = true
+	}
+	if !entries["media/"+committedMedia] {
+		t.Fatalf("missing committed media %s in backup ZIP", committedMedia)
+	}
+	if !entries["documents/"+committedDocID+".pdf"] {
+		t.Fatalf("missing committed document %s in backup ZIP", committedDocID)
+	}
+	for _, forbidden := range []string{
+		"media/" + uncommittedMedia,
+		"documents/" + uncommittedDoc.ID + ".pdf",
+		"media/" + orphanMedia,
+		"documents/" + orphanDocID + ".pdf",
+	} {
+		if entries[forbidden] {
+			t.Fatalf("backup ZIP must not contain uncommitted or orphan blob %s", forbidden)
+		}
 	}
 }

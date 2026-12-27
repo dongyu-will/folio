@@ -92,30 +92,33 @@ type backupBlobEntry struct {
 	modTime time.Time
 }
 
-func enumerateBlobDir(diskDir string) ([]backupBlobEntry, error) {
-	entries, err := os.ReadDir(diskDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	blobs := make([]backupBlobEntry, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+func statCommittedBlobs(names []string, resolve func(string) (diskPath, entryName string, ok bool)) ([]backupBlobEntry, []string, error) {
+	slices.Sort(names)
+	blobs := make([]backupBlobEntry, 0, len(names))
+	keys := make([]string, 0, len(names))
+	for _, key := range names {
+		diskPath, entryName, ok := resolve(key)
+		if !ok || diskPath == "" {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
+		info, err := os.Lstat(diskPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		blobs = append(blobs, backupBlobEntry{
-			name:    entry.Name(),
+			name:    entryName,
 			size:    info.Size(),
 			modTime: info.ModTime(),
 		})
+		keys = append(keys, key)
 	}
-	return blobs, nil
+	return blobs, keys, nil
 }
 
 // ExportBackupZIP writes a full self-contained archive of the library index,
@@ -152,16 +155,24 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 	)
 
 	// Short locked snapshot phase: capture validated metadata (including reading_state.json
-	// sidecar positions via readIndexAndLibraryLocked), sanitized settings, normalized
-	// drawings, and pin immutable media/PDF blobs before releasing locks.
+	// sidecar positions via readIndexAndLibraryWithReadingLocked), sanitized settings,
+	// normalized drawings, and pin only committed media/PDF blobs referenced by lib.Books
+	// before releasing locks.
 	if err := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		var err error
-		_, lib, err = s.readIndexAndLibraryLocked()
-		if err != nil {
-			return fmt.Errorf("读取笔记本库失败：%w", err)
+		if err := func() error {
+			s.readingMu.Lock()
+			defer s.readingMu.Unlock()
+			var readErr error
+			_, lib, readErr = s.readIndexAndLibraryWithReadingLocked()
+			if readErr != nil {
+				return fmt.Errorf("读取笔记本库失败：%w", readErr)
+			}
+			return nil
+		}(); err != nil {
+			return err
 		}
 
 		// Read and sanitize settings.json, releasing settingsMu immediately after.
@@ -232,25 +243,44 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 			return err
 		}
 
-		// Enumerate immutable blob directories and pin all files before releasing s.mu.
-		mediaFiles, err = enumerateBlobDir(s.mediaDir())
+		// Stat and pin only committed media and PDF blobs referenced by lib.Books
+		// before releasing s.mu so uncommitted or orphaned files from concurrent
+		// imports are neither pinned nor packed into the archive.
+		refMedia := referencedMedia(lib.Books)
+		mediaNames := make([]string, 0, len(refMedia))
+		for name := range refMedia {
+			mediaNames = append(mediaNames, name)
+		}
+		var mediaKeys []string
+		var err error
+		mediaFiles, mediaKeys, err = statCommittedBlobs(mediaNames, func(name string) (string, string, bool) {
+			p := s.MediaPath(name)
+			return p, name, p != ""
+		})
 		if err != nil {
 			return mapDiskSpaceError(err)
 		}
-		for _, f := range mediaFiles {
-			s.addInFlightMedia(f.name)
-			pinnedMedia = append(pinnedMedia, f.name)
+		for _, name := range mediaKeys {
+			s.addInFlightMedia(name)
+			pinnedMedia = append(pinnedMedia, name)
 		}
 
-		docFiles, err = enumerateBlobDir(filepath.Join(s.dir, "documents"))
+		refDocs := referencedDocuments(lib.Books)
+		docIDs := make([]string, 0, len(refDocs))
+		for id := range refDocs {
+			docIDs = append(docIDs, id)
+		}
+		var docKeys []string
+		docFiles, docKeys, err = statCommittedBlobs(docIDs, func(id string) (string, string, bool) {
+			p := s.DocumentPath(id)
+			return p, id + ".pdf", p != ""
+		})
 		if err != nil {
 			return mapDiskSpaceError(err)
 		}
-		for _, f := range docFiles {
-			if id, ok := strings.CutSuffix(f.name, ".pdf"); ok && pdfID.MatchString(id) {
-				s.addInFlightDocument(id)
-				pinnedDocs = append(pinnedDocs, id)
-			}
+		for _, id := range docKeys {
+			s.addInFlightDocument(id)
+			pinnedDocs = append(pinnedDocs, id)
 		}
 		return nil
 	}(); err != nil {
