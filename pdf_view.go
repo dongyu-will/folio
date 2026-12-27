@@ -45,10 +45,8 @@ func (a *workspace) toolbarLayout(width float32, verticalSplit bool) workspaceBa
 
 func (a *workspace) documentWorkspace(p palette, width, height float32) {
 	studyBarH := float32(36)
-	filterBarH := float32(34)
 	if a.touchUI() {
 		studyBarH = 44
-		filterBarH = 40
 	}
 	verticalSplit := width < 480 || (height > width*1.12 && width < 900)
 	bar := ui.NewMemo(func() workspaceBar {
@@ -67,9 +65,9 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		})
 		ui.Show(func() bool {
 			a.trackUI()
-			return a.hasActiveFilter() && a.mode != pdfMode
+			return a.mode != pdfMode && a.hasActiveLookup()
 		}, func() {
-			a.activeFilterBar(p, width, filterBarH)
+			a.activeFilterSubBar(p, width, studyBarH)
 		})
 		showNotesPane := func(wFn, hFn func() float32) {
 			if a.settings.LayoutMode() == notebook.LayoutOutline {
@@ -91,13 +89,14 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		}
 		bodyKey := ui.NewMemo(func() docBodyKey {
 			a.trackUI()
-			hasFilter := a.hasActiveFilter() && a.mode != pdfMode
-			bodyH := height - bar.Get().height - 1
+			b := bar.Get()
+			hasFilter := a.mode != pdfMode && a.hasActiveLookup()
+			bodyH := height - b.height - 1
 			if a.reciteMode {
 				bodyH -= studyBarH + 1
 			}
 			if hasFilter {
-				bodyH -= filterBarH + 1
+				bodyH -= studyBarH + 1
 			}
 			return docBodyKey{
 				mode:         a.mode,
@@ -384,77 +383,235 @@ func (a *workspace) reciteStudyBar(p palette, width, barH float32) {
 	})
 }
 
-func (a *workspace) activeFilterBar(p palette, width, barH float32) {
+type activeFilterBarKey struct {
+	active         bool
+	query          string
+	filterTag      string
+	filterColorSet bool
+	filterColor    int
+	filterHasImage bool
+	filterHasPage  bool
+	matchCount     int
+	totalCount     int
+	showNav        bool
+	editing        bool
+}
+
+func (a *workspace) activeFilterKey() activeFilterBarKey {
+	active, hits, _, _ := a.searchMatchSet()
+	if !active {
+		return activeFilterBarKey{}
+	}
+	col := 0
+	if a.filterColorSet {
+		col = a.filterColor
+	}
+	return activeFilterBarKey{
+		active:         true,
+		query:          strings.TrimSpace(a.query),
+		filterTag:      a.filterTag,
+		filterColorSet: a.filterColorSet,
+		filterColor:    col,
+		filterHasImage: a.filterHasImage,
+		filterHasPage:  a.filterHasPage,
+		matchCount:     len(hits),
+		totalCount:     len(a.tree.order),
+		showNav:        a.mode != pdfMode && a.settings.LayoutMode() != notebook.LayoutOutline,
+		editing:        a.editing(),
+	}
+}
+
+func truncateRunes(str string, maxRunes int) string {
+	r := []rune(str)
+	if len(r) <= maxRunes {
+		return str
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func (a *workspace) activeFilterStripContent(p palette, k activeFilterBarKey, compact bool) {
 	touch := a.touchUI()
-	padX := float32(14)
-	btnH := float32(22)
-	if width < 520 {
-		padX = 10
+	chipH := float32(22)
+	navSize := float32(22)
+	clearH := float32(22)
+	chipGap := float32(6)
+	ctrlGap := float32(5)
+	maxRunes := 12
+	if compact {
+		chipGap = 4
+		ctrlGap = 4
+		maxRunes = 8
 	}
 	if touch {
-		btnH = 28
+		chipH = 28
+		navSize = 28
+		clearH = 28
 	}
+	clearCriterion := func(fn func()) {
+		if a.editing() {
+			return
+		}
+		fn()
+		a.invalidateSearch()
+		a.notify()
+		a.notifyCanvas()
+	}
+	renderChip := func(key, text, a11yLabel string, accentFill bool, dotColor *s.Color, onRemove func()) {
+		bg, fg, bdr, closeFg := p.elevated, p.ink, p.tintBorder, p.secondary
+		hoverBg := p.hover
+		pressBg := p.pressed
+		if accentFill {
+			bg, fg, bdr, closeFg = p.accent, p.onAccent, p.accent, p.onAccent.Alpha(.85)
+			hoverBg = p.accentBot
+			pressBg = p.accentBot
+		}
+		if k.editing {
+			fg = p.quiet.Alpha(.45)
+			closeFg = p.quiet.Alpha(.45)
+		}
+		ui.ButtonBase().Key(key).Style(
+			s.Height(chipH), s.Padding(0, 7, 0, 8), s.Gap(4), s.Radius(99),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.Background(bg), s.BorderWidth(1), s.BorderColor(bdr),
+			s.Hover(s.Background(hoverBg)),
+			s.Pressed(s.Background(pressBg)),
+			touchHitSlop(touch, 44, chipH),
+			pressPoseAttr(k.editing),
+		).Label(a11yLabel).Tooltip(a11yLabel).Disabled(k.editing).FocusRingColor(p.accent).OnClick(onRemove).Children(func() {
+			if dotColor != nil {
+				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(99), s.Background(*dotColor), s.NoShrink(true))
+			}
+			ui.Text(text).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(fg), s.SingleLine(true))
+			ui.Icon(icClose).Style(s.Width(10.5), s.Height(10.5), s.TextColor(closeFg), s.NoShrink(true))
+		})
+	}
+
+	ui.Row().Style(s.Align(s.Center), s.Gap(chipGap), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip)).Children(func() {
+		if !compact {
+			ui.Icon(icFilter).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
+		}
+		if k.filterTag != "" {
+			renderChip("af-tag", "#"+truncateRunes(k.filterTag, maxRunes), "移除筛选：#"+k.filterTag, true, nil, func() {
+				clearCriterion(func() { a.filterTag = "" })
+			})
+		}
+		if k.query != "" {
+			renderChip("af-query", "“"+truncateRunes(k.query, maxRunes)+"”", "移除搜索："+k.query, k.filterTag == "", nil, func() {
+				clearCriterion(func() {
+					a.query = ""
+					if a.sigQuery != nil {
+						a.sigQuery.Set("")
+					}
+				})
+			})
+		}
+		if k.filterColorSet && k.filterColor >= 0 && k.filterColor < len(mnCardLight) {
+			ct := mnCardLight[k.filterColor]
+			if p.dark {
+				ct = mnCardDark[k.filterColor]
+			}
+			dot := ct.accent
+			colName := cardColorName(k.filterColor)
+			renderChip("af-color", colName, "移除筛选："+colName, false, &dot, func() {
+				clearCriterion(func() { a.filterColorSet, a.filterColor = false, 0 })
+			})
+		}
+		if k.filterHasImage {
+			renderChip("af-img", "有附图", "移除筛选：有附图", false, nil, func() {
+				clearCriterion(func() { a.filterHasImage = false })
+			})
+		}
+		if k.filterHasPage {
+			renderChip("af-page", "有页码", "移除筛选：有页码", false, nil, func() {
+				clearCriterion(func() { a.filterHasPage = false })
+			})
+		}
+	})
+
+	ui.Row().Style(s.Align(s.Center), s.Gap(ctrlGap), s.NoShrink(true)).Children(func() {
+		countTxt := fmt.Sprintf("命中 %d / %d 条", k.matchCount, k.totalCount)
+		if compact {
+			countTxt = fmt.Sprintf("%d / %d", k.matchCount, k.totalCount)
+		}
+		countFg := p.accent
+		if k.matchCount == 0 {
+			countFg = p.secondary
+		}
+		ui.Text(countTxt).Style(
+			s.FontSize(11.5), s.FontWeight(600), s.FontFeatures("tnum"),
+			s.TextColor(countFg), s.SingleLine(true), s.NoShrink(true), s.Padding(0, 2, 0, 2),
+		).ContentTransition(ctNumeric)
+
+		if k.showNav {
+			ui.Box().Style(s.Width(1), s.Height(14), s.Background(p.tintBorder), s.NoShrink(true))
+			navDisabled := k.editing || k.matchCount == 0
+			navFg := p.accent
+			if navDisabled {
+				navFg = p.quiet.Alpha(.45)
+			}
+			navBtn := func(key, label string, icon *ui.SVG, delta int) {
+				ui.ButtonBase().Key(key).Style(
+					s.Width(navSize), s.Height(navSize), s.Radius(6),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Hover(s.Background(p.hover)),
+					s.Pressed(s.Background(p.pressed)),
+					touchHitSlop(touch, 44, navSize),
+					pressPoseAttr(navDisabled),
+				).Label(label).Tooltip(label).Disabled(navDisabled).FocusRingColor(p.accent).OnClick(func() {
+					a.stepLookupMatch(delta)
+				}).Children(func() {
+					ui.Icon(icon).Style(s.Width(13), s.Height(13), s.TextColor(navFg), s.NoShrink(true))
+				})
+			}
+			navBtn("filter-prev-match", "上一个匹配", icChevronLeft, -1)
+			navBtn("filter-next-match", "下一个匹配", icChevronRight, 1)
+		}
+
+		clearFg := p.secondary
+		if k.editing {
+			clearFg = p.quiet.Alpha(.45)
+		}
+		ui.ButtonBase().Key("filter-clear-all").Style(
+			s.Height(clearH), s.Padding(0, 7, 0, 7), s.Radius(6),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.Hover(s.Background(p.hover)),
+			s.Pressed(s.Background(p.pressed)),
+			touchHitSlop(touch, 44, clearH),
+			pressPoseAttr(k.editing),
+		).Label("清空搜索与筛选").Tooltip("清空搜索与筛选").Disabled(k.editing).FocusRingColor(p.accent).OnClick(func() {
+			a.clearLookup()
+			a.notify()
+			a.notifyCanvas()
+		}).Children(func() {
+			ui.Text("清空").Style(s.FontSize(11.5), s.FontWeight(550), s.TextColor(clearFg), s.SingleLine(true))
+		})
+	})
+}
+
+func (a *workspace) activeFilterSubBar(p palette, width, barH float32) {
+	compact := width < 520
+	padX := float32(14)
+	if compact {
+		padX = 8
+	}
+	keyMemo := ui.NewMemo(func() activeFilterBarKey {
+		a.trackUI()
+		return a.activeFilterKey()
+	})
 	ui.Column().Key("active-filter-bar").Style(s.Width(s.Fill), s.NoShrink(true), trPanelSlideV).Children(func() {
 		ui.Row().Style(
 			s.Height(barH), s.Width(s.Fill), s.NoShrink(true),
-			s.Padding(0, padX), s.Gap(6), s.Align(s.Center),
-			s.Background(p.shell),
+			s.Padding(0, padX, 0, padX), s.Gap(6), s.Align(s.Center),
+			s.Background(p.tint.Alpha(.75)),
 		).Children(func() {
-			ui.Dynamic(func() {
-				a.trackUI()
-				ui.Icon(icFilter).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
-				chip := func(key, label string, onRemove func()) {
-					ui.ButtonBase().Key(key).Style(
-						s.Height(btnH), s.Padding(0, 8), s.Gap(4), s.Radius(99),
-						s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-						s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder),
-						s.Hover(s.Background(p.hover)),
-						touchHitSlop(touch, 44, btnH),
-						pressPoseAttr(false),
-					).Label("移除筛选：" + label).OnClick(onRemove).Children(func() {
-						ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(550), s.TextColor(p.accent), s.SingleLine(true))
-						ui.Icon(icClose).Style(s.Width(11), s.Height(11), s.TextColor(p.accent), s.NoShrink(true))
-					})
+			ui.DynamicOn(keyMemo.Get, func(k activeFilterBarKey) {
+				if !k.active {
+					return
 				}
-				if a.filterColorSet {
-					chip("af-color", cardColorName(a.filterColor), func() {
-						a.filterColorSet, a.filterColor = false, 0
-						a.invalidateSearch()
-						a.notify()
-					})
-				}
-				if a.filterTag != "" {
-					chip("af-tag", "#"+a.filterTag, func() {
-						a.filterTag = ""
-						a.invalidateSearch()
-						a.notify()
-					})
-				}
-				if a.filterHasImage {
-					chip("af-img", "有附图", func() {
-						a.filterHasImage = false
-						a.invalidateSearch()
-						a.notify()
-					})
-				}
-				if a.filterHasPage {
-					chip("af-page", "有页码", func() {
-						a.filterHasPage = false
-						a.invalidateSearch()
-						a.notify()
-					})
-				}
-				ui.Box().Style(s.Grow(1), s.MinWidth(0))
-				ui.Text(fmt.Sprintf("匹配 %d 条", len(a.searchNotes()))).Style(
-					s.FontSize(11.5), s.FontWeight(550), s.FontFeatures("tnum"), s.TextColor(p.quiet), s.SingleLine(true), s.NoShrink(true),
-				).ContentTransition(ctNumeric)
-				pillButton(p, "清空筛选", icClose, true, false, func() {
-					a.clearFilters()
-					a.notify()
-				}).Key("af-clear").Style(s.Height(btnH), s.MinHeight(btnH), touchHitSlop(touch, 44, btnH))
+				a.activeFilterStripContent(p, k, compact)
 			})
 		})
-		horizontalRule(p)
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(p.tintBorder.Alpha(.7)))
 	})
 }
 

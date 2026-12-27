@@ -118,6 +118,8 @@ type workspace struct {
 	cachedFilterSig  string
 	cachedQueryReady bool
 	cachedHits       []string
+	cachedHitSet     map[string]bool
+	cachedSearchGen  uint64
 
 	readerScroll           *ui.ScrollState
 	outlineScroll          *ui.ScrollState
@@ -714,10 +716,24 @@ func (a *workspace) invalidateSearch() {
 	a.cachedQueryReady = false
 	a.cachedFilterSig = ""
 	a.cachedHits = nil
+	a.cachedHitSet = nil
+	a.cachedSearchGen++
 }
 
 func (a *workspace) hasActiveFilter() bool {
 	return a.filterColorSet || a.filterTag != "" || a.filterHasImage || a.filterHasPage
+}
+
+func (a *workspace) hasActiveLookup() bool {
+	return strings.TrimSpace(a.query) != "" || a.hasActiveFilter()
+}
+
+func (a *workspace) clearLookup() {
+	a.query = ""
+	if a.sigQuery != nil {
+		a.sigQuery.Set("")
+	}
+	a.clearFilters()
 }
 
 func (a *workspace) activeFilterCount() int {
@@ -839,8 +855,78 @@ func (a *workspace) searchNotesFor(query string) []string {
 	a.cachedQuery = query
 	a.cachedFilterSig = sig
 	a.cachedHits = ids
+	a.cachedHitSet = nil
+	a.cachedSearchGen++
 	a.cachedQueryReady = true
 	return ids
+}
+
+func (a *workspace) searchMatchSet() (active bool, hits []string, hitSet map[string]bool, gen uint64) {
+	if !a.hasActiveLookup() {
+		return false, nil, nil, a.cachedSearchGen
+	}
+	hits = a.searchNotes()
+	if a.cachedHitSet == nil {
+		a.cachedHitSet = make(map[string]bool, len(hits))
+		for _, id := range hits {
+			a.cachedHitSet[id] = true
+		}
+	}
+	return true, hits, a.cachedHitSet, a.cachedSearchGen
+}
+
+func (a *workspace) isLookupMatch(id string) bool {
+	active, _, hitSet, _ := a.searchMatchSet()
+	return active && hitSet[id]
+}
+
+func (a *workspace) focusMatchNote(id string) {
+	if a.editing() {
+		return
+	}
+	if _, ok := a.tree.notes[id]; !ok {
+		return
+	}
+	a.cardMenuOpen = false
+	trail := a.tree.trail(id)
+	a.ensureExpanded(trail)
+	for i := 0; i < len(trail)-1; i++ {
+		a.setExpanded(trail[i], true)
+	}
+	if a.scope != "" && !slices.Contains(trail, a.scope) {
+		a.scope = ""
+	}
+	a.setNoteAt(id, trail, false)
+	a.focusSelected = true
+	a.outlineFocusID = id
+	a.outlineFocusRev++
+	a.notify()
+	a.notifyCanvas()
+}
+
+func (a *workspace) stepLookupMatch(delta int) {
+	if a.editing() {
+		return
+	}
+	active, hits, _, _ := a.searchMatchSet()
+	if !active || len(hits) == 0 {
+		return
+	}
+	idx := slices.Index(hits, a.selected)
+	var next int
+	if idx < 0 {
+		if delta < 0 {
+			next = len(hits) - 1
+		} else {
+			next = 0
+		}
+	} else {
+		next = (idx + delta) % len(hits)
+		if next < 0 {
+			next += len(hits)
+		}
+	}
+	a.focusMatchNote(hits[next])
 }
 
 func (a *workspace) queryTerms() []string {
