@@ -239,10 +239,6 @@ type mediaImport struct {
 
 const largeCanvasPixels = 2_000_000
 
-func newMediaImport(ink string, sink mediaSink) *mediaImport {
-	return newMediaImportWithCtx(context.Background(), ink, sink)
-}
-
 func newMediaImportWithCtx(ctx context.Context, ink string, sink mediaSink) *mediaImport {
 	if ctx == nil {
 		ctx = context.Background()

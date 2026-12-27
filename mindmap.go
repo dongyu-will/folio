@@ -651,16 +651,6 @@ func (a *workspace) branchState() (hasExpand, hasCollapsed bool) {
 	return hasExpand, hasCollapsed
 }
 
-func (a *workspace) hasExpandableBranches() bool {
-	hasExpand, _ := a.branchState()
-	return hasExpand
-}
-
-func (a *workspace) hasCollapsedBranches() bool {
-	_, hasCollapsed := a.branchState()
-	return hasCollapsed
-}
-
 func (a *workspace) toggleBranch(id string) {
 	trail := a.currentTrail()
 	a.ensureExpanded(trail)
@@ -1082,9 +1072,9 @@ type packedCell struct {
 	x, y float32
 }
 
-// packBalancedColumns uses exact sequential Painter's Partition DP to split `n`
-// items into `cols` non-empty columns minimizing the tallest column while
-// preserving top-to-bottom, left-to-right sequential reading order.
+// packBalancedColumns uses parametric binary search over the maximum column
+// height to split `n` items into `cols` non-empty columns minimizing the tallest
+// column while preserving top-to-bottom, left-to-right sequential reading order.
 func packBalancedColumns(widths, heights []float32, cols int, gapX, gapY float32) ([]packedCell, float32, float32) {
 	n := len(heights)
 	if n == 0 {
@@ -1092,81 +1082,85 @@ func packBalancedColumns(widths, heights []float32, cols int, gapX, gapY float32
 	}
 	cols = clampInt(cols, 1, n)
 
-	// prefix[i] = sum of heights[0..i-1]
-	prefix := make([]float32, n+1)
-	for i := range n {
-		prefix[i+1] = prefix[i] + heights[i]
-	}
-	spanHeight := func(l, r int) float32 {
-		if r <= l {
-			return 0
+	gapY64 := float64(gapY)
+	lo := float64(heights[0])
+	hi := float64(heights[0])
+	for i := 1; i < n; i++ {
+		h := float64(heights[i])
+		if h > lo {
+			lo = h
 		}
-		return (prefix[r] - prefix[l]) + float32(r-l-1)*gapY
+		hi += gapY64 + h
 	}
 
-	// dp[c][i] = minimal max column height partitioning items [0..i-1] into c columns.
-	const inf = float32(1e18)
-	dp := make([][]float32, cols+1)
-	split := make([][]int, cols+1)
-	for c := 0; c <= cols; c++ {
-		dp[c] = make([]float32, n+1)
-		split[c] = make([]int, n+1)
-		for i := range dp[c] {
-			dp[c][i] = inf
-		}
-	}
-	for i := 1; i <= n; i++ {
-		dp[1][i] = spanHeight(0, i)
-	}
-	for c := 2; c <= cols; c++ {
-		for i := c; i <= n; i++ {
-			best := inf
-			bestK := c - 1
-			for k := c - 1; k < i; k++ {
-				cost := max(dp[c-1][k], spanHeight(k, i))
-				if cost < best {
-					best = cost
-					bestK = k
+	canPack := func(limit float64) bool {
+		used := 1
+		curH := float64(heights[0])
+		for i := 1; i < n; i++ {
+			h := float64(heights[i])
+			if curH+gapY64+h <= limit {
+				curH += gapY64 + h
+			} else {
+				used++
+				if used > cols {
+					return false
 				}
+				curH = h
 			}
-			dp[c][i] = best
-			split[c][i] = bestK
 		}
+		return true
 	}
 
-	// Reconstruct column ranges [starts[c], ends[c]).
-	ranges := make([][2]int, cols)
-	end := n
-	for c := cols; c >= 1; c-- {
-		start := 0
-		if c > 1 {
-			start = split[c][end]
+	limit := hi
+	if cols == n {
+		limit = lo
+	} else if cols > 1 && lo < hi {
+		for range 32 {
+			mid := lo + (hi-lo)*0.5
+			if canPack(mid) {
+				hi = mid
+			} else {
+				lo = mid
+			}
 		}
-		ranges[c-1] = [2]int{start, end}
-		end = start
+		limit = hi
 	}
 
+	// Partition items in a single O(n) pass using the optimal height limit,
+	// reserving at least one item per remaining column to keep `cols` non-empty.
 	cells := make([]packedCell, 0, n)
 	var x, maxH float32
-	for c, rg := range ranges {
-		if rg[1] <= rg[0] {
-			continue
-		}
-		if c > 0 && x > 0 {
-			x += gapX
-		}
-		var colW, y float32
-		for idx := rg[0]; idx < rg[1]; idx++ {
-			if idx > rg[0] {
-				y += gapY
+	col := 0
+	curH := float64(heights[0])
+	cells = append(cells, packedCell{idx: 0, x: 0, y: 0})
+	y := heights[0]
+	colW := widths[0]
+
+	for i := 1; i < n; i++ {
+		h := float64(heights[i])
+		remCols := cols - 1 - col
+		remItems := n - i
+		if col < cols-1 && (remItems == remCols || curH+gapY64+h > limit) {
+			maxH = max(maxH, y)
+			x += colW
+			if x > 0 {
+				x += gapX
 			}
-			cells = append(cells, packedCell{idx: idx, x: x, y: y})
-			y += heights[idx]
-			colW = max(colW, widths[idx])
+			col++
+			curH = h
+			cells = append(cells, packedCell{idx: i, x: x, y: 0})
+			y = heights[i]
+			colW = widths[i]
+		} else {
+			y += gapY
+			cells = append(cells, packedCell{idx: i, x: x, y: y})
+			y += heights[i]
+			colW = max(colW, widths[i])
+			curH += gapY64 + h
 		}
-		maxH = max(maxH, y)
-		x += colW
 	}
+	maxH = max(maxH, y)
+	x += colW
 	return cells, x, maxH
 }
 
@@ -1998,8 +1992,12 @@ func (a *workspace) boardMapNodes() ([]mapNode, []boardSection, int) {
 		topFrames = append([]*frameBox{wrap}, topFrames...)
 	}
 
-	var nodes []mapNode
-	var sections []boardSection
+	totalNodes := 0
+	for _, tf := range topFrames {
+		totalNodes += tf.count
+	}
+	nodes := make([]mapNode, 0, totalNodes)
+	sections := make([]boardSection, 0, len(topFrames))
 	picked := 0
 
 	var emitMiniTree func(mt *miniTreeNode, ox, oy float32, parentIdx int)
@@ -2081,21 +2079,27 @@ func (a *workspace) boardMapNodes() ([]mapNode, []boardSection, int) {
 		for _, tf := range topFrames {
 			maxW = max(maxW, tf.w)
 		}
-		type placedRect struct{ x, y, w, h float32 }
-		var placed []placedRect
+		type skylineSeg struct{ x, y, w float32 }
+		skyline := make([]skylineSeg, 1, 64)
+		skyline[0] = skylineSeg{x: 0, y: 0, w: maxW}
+		nextSkyline := make([]skylineSeg, 0, 64)
 		for _, tf := range topFrames {
-			candX := []float32{0}
-			for _, pr := range placed {
-				if rx := pr.x + pr.w + gap; rx+tf.w <= maxW+1 {
-					candX = append(candX, rx)
-				}
-			}
 			bestX, bestY := float32(0), float32(1e18)
-			for _, cx := range candX {
-				cy := float32(0)
-				for _, pr := range placed {
-					if cx < pr.x+pr.w+gap-1 && pr.x < cx+tf.w+gap-1 {
-						cy = max(cy, pr.y+pr.h+gap)
+			for i, seg := range skyline {
+				cx := seg.x
+				if cx+tf.w > maxW+1 {
+					break
+				}
+				spanEnd := cx + tf.w + gap - 1
+				cy := seg.y
+				if cy <= bestY+1 {
+					for j := i + 1; j < len(skyline) && skyline[j].x < spanEnd; j++ {
+						if skyline[j].y > cy {
+							cy = skyline[j].y
+							if cy > bestY+1 {
+								break
+							}
+						}
 					}
 				}
 				if cy < bestY-1 || (abs(cy-bestY) <= 1 && cx < bestX) {
@@ -2103,7 +2107,42 @@ func (a *workspace) boardMapNodes() ([]mapNode, []boardSection, int) {
 				}
 			}
 			emit(tf, bestX, bestY)
-			placed = append(placed, placedRect{x: bestX, y: bestY, w: tf.w, h: tf.h})
+
+			newStart := bestX
+			newEnd := min(bestX+tf.w+gap, maxW)
+			newY := bestY + tf.h + gap
+			if newEnd > newStart {
+				nextSkyline = nextSkyline[:0]
+				appendSeg := func(x, y, w float32) {
+					if w <= 0 {
+						return
+					}
+					if n := len(nextSkyline); n > 0 && nextSkyline[n-1].y == y {
+						nextSkyline[n-1].w += w
+						return
+					}
+					nextSkyline = append(nextSkyline, skylineSeg{x: x, y: y, w: w})
+				}
+				for _, seg := range skyline {
+					segEnd := seg.x + seg.w
+					if segEnd <= newStart || seg.x >= newEnd {
+						appendSeg(seg.x, seg.y, seg.w)
+						continue
+					}
+					if seg.x < newStart {
+						appendSeg(seg.x, seg.y, newStart-seg.x)
+					}
+					ovStart := max(seg.x, newStart)
+					ovEnd := min(segEnd, newEnd)
+					if ovEnd > ovStart {
+						appendSeg(ovStart, max(seg.y, newY), ovEnd-ovStart)
+					}
+					if segEnd > newEnd {
+						appendSeg(newEnd, seg.y, segEnd-newEnd)
+					}
+				}
+				skyline, nextSkyline = nextSkyline, skyline
+			}
 		}
 	} else {
 		var rowX, rowY, rowH float32

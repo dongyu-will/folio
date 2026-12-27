@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"image"
+	"image/color"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -829,4 +831,86 @@ func TestBatch4ClipNoFlashAndFigraNarrowToolbar(t *testing.T) {
 			t.Fatalf("expected narrow Figra toolbar button %q within 400px: ok=%v rect=%+v", label, ok, r)
 		}
 	}
+}
+
+func TestDarkModeInlineFigraCardsUseSurfaceToken(t *testing.T) {
+	mathfmt.ClearCaches()
+	const dsl = "size 520 340\nrange x -2..2 y -1..4\naxes grid=true\nparam k = 1 in 0.5..3 step 0.5\nf(x) = k * x^2"
+	wantRGBA := func(c style.Color) color.RGBA {
+		return color.RGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+	}
+
+	store := notebook.NewStore(t.TempDir())
+	book := notebook.Book{
+		ID:    "dark-figra-surface-book",
+		Title: "暗色 Figra 卡片",
+		Roots: []string{"n1"},
+		Notes: []notebook.Note{{
+			ID:    "n1",
+			Title: "谐波函数",
+			Body:  "```figra\n" + dsl + "\n```",
+		}},
+	}
+
+	app := &workspace{store: store}
+	app.settings.Appearance = "dark"
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.selected = "n1"
+	app.page = detail
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	defer tester.Close()
+
+	// 1. Reader-mode loading placeholder renders on dark.surface, not dark.mediaPaper.
+	// Inspect immediately after NewTester (before tester.Frame drains async c.Post callbacks).
+	if !tester.HasText("图表加载中…") {
+		t.Fatalf("expected immediate loading placeholder on cold cache; texts=%v", tester.Texts())
+	}
+	loadRect, ok := tester.Find("放大 Figra 图表")
+	if !ok {
+		t.Fatalf("missing reader Figra loading button; texts=%v", tester.Texts())
+	}
+	if got := tester.Image().RGBAAt(int(loadRect.X+5), int(loadRect.Y+5)); got != wantRGBA(dark.surface) {
+		t.Fatalf("reader Figra loading card frame = %v, want dark.surface %v (mediaPaper=%v)", got, wantRGBA(dark.surface), wantRGBA(dark.mediaPaper))
+	}
+
+	// 2. Reader-mode resolved Figra card renders its frame padding on dark.surface.
+	waitTester(t, tester, "dark-mode inline Figra settled", func() bool {
+		return tester.HasText("可调参数 · 点击交互") && !tester.HasText("图表加载中…")
+	})
+	resolvedRect, ok := tester.Find("放大 Figra 图表")
+	if !ok {
+		t.Fatalf("missing resolved reader Figra button; texts=%v", tester.Texts())
+	}
+	if got := tester.Image().RGBAAt(int(resolvedRect.X+5), int(resolvedRect.Y+5)); got != wantRGBA(dark.surface) {
+		t.Fatalf("reader Figra resolved card frame = %v, want dark.surface %v (mediaPaper=%v)", got, wantRGBA(dark.surface), wantRGBA(dark.mediaPaper))
+	}
+
+	// 3. Compact-mode loading placeholder and resolved card both use dark.surface.
+	mathfmt.ClearCaches()
+	compactTester := ui.NewTester(func() {
+		ui.Box().Style(
+			style.Width(style.Fill), style.Height(style.Fill),
+			style.Background(dark.canvas), style.Padding(12),
+		).Children(func() {
+			renderFigraBlock(dark, dsl, richRenderOpts{compact: true, maxWidth: 220})
+		})
+	}, 320, 260)
+	defer compactTester.Close()
+
+	// Inside the compact card's 5dp padding (offset 12dp outer padding + 3dp inside 1px border).
+	if got := compactTester.Image().RGBAAt(15, 15); got != wantRGBA(dark.surface) {
+		t.Fatalf("compact Figra loading card frame = %v, want dark.surface %v (mediaPaper=%v)", got, wantRGBA(dark.surface), wantRGBA(dark.mediaPaper))
+	}
+	waitTester(t, compactTester, "compact dark Figra settled", func() bool {
+		_, ok := mathfmt.PeekFigraCache(dsl, true, figraPalette(dark))
+		return ok
+	})
+	compactTester.Frame()
+	if got := compactTester.Image().RGBAAt(15, 15); got != wantRGBA(dark.surface) {
+		t.Fatalf("compact Figra resolved card frame = %v, want dark.surface %v (mediaPaper=%v)", got, wantRGBA(dark.surface), wantRGBA(dark.mediaPaper))
+	}
+
+	assertReactiveClean(t, tester)
+	assertReactiveClean(t, compactTester)
 }
