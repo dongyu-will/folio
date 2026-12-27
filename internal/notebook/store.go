@@ -41,7 +41,11 @@ type bookEntry struct {
 }
 
 type Store struct {
-	dir               string
+	dir string
+	// Lock acquisition order: layoutMu -> mu -> settingsMu -> drawingMu -> inFlightMu.
+	// layoutMu coordinates unlocked export streaming (RLock) with RestoreBackupZIP
+	// directory swaps (Lock).
+	layoutMu          sync.RWMutex
 	mu                sync.Mutex
 	rev               uint64
 	settingsMu        sync.Mutex
