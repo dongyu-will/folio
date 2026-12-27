@@ -271,6 +271,10 @@ func (a *workspace) saveEditor() {
 		moveParent = &p
 	}
 	links := slices.Clone(a.draftLinks)
+	var editLinks *[]string
+	if mode == editNote && !slices.Equal(a.draftLinks, a.origLinks) {
+		editLinks = &links
+	}
 	prevTrail := slices.Clone(a.currentTrail())
 	a.work(func() func() {
 		if mode == editNewChild {
@@ -302,7 +306,7 @@ func (a *workspace) saveEditor() {
 			BodyChanged: bodyChanged,
 			Color:       colorPtr,
 			Tags:        tags,
-			Links:       &links,
+			Links:       editLinks,
 			NewParentID: moveParent,
 		})
 		return func() {
@@ -328,14 +332,17 @@ func (a *workspace) saveEditor() {
 }
 
 func (a *workspace) linkCandidates(excludeID string) []string {
-	var out []string
-	seen := map[string]bool{"": true}
+	if a.onLinkCandidates != nil {
+		a.onLinkCandidates(excludeID)
+	}
+	out := make([]string, 0, len(a.tree.order))
+	seen := make(map[string]bool, len(a.tree.order))
+	seen[""] = true
+	if a.tree.root != "" {
+		seen[a.tree.root] = true
+	}
 	if excludeID != "" {
 		seen[excludeID] = true
-	}
-	if a.tree.root != "" && !seen[a.tree.root] {
-		seen[a.tree.root] = true
-		out = append(out, a.tree.root)
 	}
 	for _, id := range a.tree.order {
 		if seen[id] {
@@ -350,7 +357,7 @@ func (a *workspace) linkCandidates(excludeID string) []string {
 }
 
 func (a *workspace) addNoteLink(sourceID, targetID string) {
-	if a.store == nil || a.bookID == "" || sourceID == "" || targetID == "" || sourceID == targetID {
+	if a.busy || a.editing() || a.store == nil || a.bookID == "" || sourceID == "" || targetID == "" || sourceID == targetID {
 		return
 	}
 	bookID := a.bookID
@@ -369,7 +376,7 @@ func (a *workspace) addNoteLink(sourceID, targetID string) {
 }
 
 func (a *workspace) removeNoteLink(sourceID, targetID string) {
-	if a.store == nil || a.bookID == "" || sourceID == "" || targetID == "" {
+	if a.busy || a.editing() || a.store == nil || a.bookID == "" || sourceID == "" || targetID == "" {
 		return
 	}
 	bookID := a.bookID
@@ -388,6 +395,9 @@ func (a *workspace) removeNoteLink(sourceID, targetID string) {
 }
 
 func (a *workspace) toggleNoteLink(sourceID, targetID string) {
+	if a.busy || a.editing() {
+		return
+	}
 	if slices.Contains(a.tree.outgoingLinks(sourceID), targetID) {
 		a.removeNoteLink(sourceID, targetID)
 		return

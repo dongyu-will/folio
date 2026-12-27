@@ -641,7 +641,7 @@ func mergeMedia(book *Book, source Book) {
 		n := &book.Notes[i]
 		original, ok := byID[n.ID]
 		if !ok {
-			if !strings.HasPrefix(n.ID, userNotePrefix) && !n.TitleEdited && !n.BodyEdited &&
+			if !strings.HasPrefix(n.ID, userNotePrefix) && !n.TitleEdited && !n.BodyEdited && !n.MetaEdited && !n.LinksEdited &&
 				strings.TrimSpace(n.Title) == "" && strings.TrimSpace(n.Body) == "" &&
 				strings.TrimSpace(n.Excerpt) == "" && n.Clip == "" && blocksHaveNoText(n.Blocks) && len(n.Children) == 0 {
 				dummyIDs = append(dummyIDs, n.ID)
@@ -658,12 +658,14 @@ func mergeMedia(book *Book, source Book) {
 		if original.CreatedAt > 0 && n.CreatedAt == 0 {
 			n.CreatedAt = original.CreatedAt
 		}
-		if !(n.TitleEdited || n.BodyEdited || n.MetaEdited) || original.UpdatedAt > n.UpdatedAt {
+		if !(n.TitleEdited || n.BodyEdited || n.MetaEdited || n.LinksEdited) || original.UpdatedAt > n.UpdatedAt {
 			n.UpdatedAt = original.UpdatedAt
 		}
 		if !n.MetaEdited {
 			n.Color = original.Color
 			n.Tags = original.Tags
+		}
+		if !n.LinksEdited {
 			n.Links = original.Links
 		}
 		if original.Page != nil {
@@ -684,6 +686,7 @@ func isLocallyOwnedNote(n Note) bool {
 		n.TitleEdited ||
 		n.BodyEdited ||
 		n.MetaEdited ||
+		n.LinksEdited ||
 		n.ParentUpdatedAt > 0
 }
 
@@ -800,13 +803,16 @@ func mergeBookUpdate(target *Book, incoming Book) {
 			if old.MetaEdited {
 				n.Color = cloneColorPtr(old.Color)
 				n.Tags = slices.Clone(old.Tags)
-				n.Links = slices.Clone(old.Links)
 				n.MetaEdited = true
+			}
+			if old.LinksEdited {
+				n.Links = slices.Clone(old.Links)
+				n.LinksEdited = true
 			}
 			if old.CreatedAt > 0 && n.CreatedAt == 0 {
 				n.CreatedAt = old.CreatedAt
 			}
-			if (old.TitleEdited || old.BodyEdited || old.MetaEdited) && old.UpdatedAt > n.UpdatedAt {
+			if (old.TitleEdited || old.BodyEdited || old.MetaEdited || old.LinksEdited) && old.UpdatedAt > n.UpdatedAt {
 				n.UpdatedAt = old.UpdatedAt
 			}
 			if old.ParentUpdatedAt > 0 {
@@ -1665,10 +1671,14 @@ func (s *Store) saveNote(bookID, noteID, title, body string, updateMeta, bodyCha
 	if updateMeta {
 		n.Color = cloneColorPtr(color)
 		n.Tags = NormalizeTags(tags)
-		if links != nil {
-			n.Links = normalizeNoteLinks(&book, noteID, *links)
-		}
 		n.MetaEdited = true
+	}
+	if links != nil {
+		nextLinks := normalizeNoteLinks(&book, noteID, *links)
+		if !slices.Equal(n.Links, nextLinks) {
+			n.Links = nextLinks
+			n.LinksEdited = true
+		}
 	}
 	n.UpdatedAt = max(now, n.UpdatedAt)
 	book.UpdatedAt = max(now, book.UpdatedAt)
@@ -1708,7 +1718,7 @@ func (s *Store) AddNoteLink(bookID, sourceID, targetID string) (Book, error) {
 	nextLinks := normalizeNoteLinks(&book, sourceID, append(slices.Clone(n.Links), targetID))
 	now := time.Now().Unix()
 	n.Links = nextLinks
-	n.MetaEdited = true
+	n.LinksEdited = true
 	n.UpdatedAt = max(now, n.UpdatedAt)
 	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
@@ -1741,7 +1751,7 @@ func (s *Store) RemoveNoteLink(bookID, sourceID, targetID string) (Book, error) 
 	filtered := slices.DeleteFunc(slices.Clone(n.Links), func(id string) bool { return id == targetID })
 	now := time.Now().Unix()
 	n.Links = normalizeNoteLinks(&book, sourceID, filtered)
-	n.MetaEdited = true
+	n.LinksEdited = true
 	n.UpdatedAt = max(now, n.UpdatedAt)
 	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
@@ -1798,6 +1808,7 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 		TitleEdited:     true,
 		BodyEdited:      true,
 		MetaEdited:      true,
+		LinksEdited:     true,
 		ParentID:        actualParent,
 		ParentUpdatedAt: now,
 	})

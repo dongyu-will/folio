@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -357,5 +358,171 @@ func TestMindmapAndOutlineLinkBadgesAndResponsiveMatrix(t *testing.T) {
 			clickVisibleControl(t, vtt, "添加关联")
 			assertReactiveClean(t, vtt)
 		})
+	}
+}
+
+func TestLinkCandidatesExcludesPromotedRoot(t *testing.T) {
+	app, _, _ := newLinksTestWorkspace(t)
+	if app.tree.root != "root" {
+		t.Fatalf("expected promoted single-root tree.root=root, got %q", app.tree.root)
+	}
+	cands := app.linkCandidates("a")
+	if slices.Contains(cands, "root") {
+		t.Fatalf("expected linkCandidates to exclude promoted tree.root, got %v", cands)
+	}
+	if slices.Contains(cands, "a") {
+		t.Fatalf("expected linkCandidates to exclude self id, got %v", cands)
+	}
+	want := []string{"b", "c", "d"}
+	if !slices.Equal(cands, want) {
+		t.Fatalf("linkCandidates(a) = %v, want %v", cands, want)
+	}
+}
+
+func TestLinkPickerLazyLoadingAtScale(t *testing.T) {
+	const totalNotes = 1005
+	storeDir := t.TempDir()
+	store := notebook.NewStore(storeDir)
+
+	children := make([]string, 0, totalNotes)
+	notes := make([]notebook.Note, 0, totalNotes+1)
+	notes = append(notes, notebook.Note{ID: "root", Title: "千条笔记根"})
+	for i := range totalNotes {
+		id := fmt.Sprintf("n-%04d", i)
+		children = append(children, id)
+		notes = append(notes, notebook.Note{
+			ID:    id,
+			Title: fmt.Sprintf("知识点 %04d", i),
+			Body:  "正文内容",
+		})
+	}
+	notes[0].Children = children
+
+	book := notebook.Book{
+		ID:    "large-links-book",
+		Title: "千条笔记根",
+		Roots: []string{"root"},
+		Notes: notes,
+	}
+	rawLib, err := json.Marshal(notebook.Library{Books: []notebook.Book{book}})
+	if err != nil {
+		t.Fatalf("marshal large library: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, "library.json"), rawLib, 0o600); err != nil {
+		t.Fatalf("write large library: %v", err)
+	}
+	lib, err := store.Read()
+	if err != nil {
+		t.Fatalf("read large library: %v", err)
+	}
+
+	uiQueue := make(chan func(), 32)
+	app := &workspace{
+		store: store,
+		postUI: func(fn func()) {
+			uiQueue <- fn
+		},
+	}
+	candidateCalls := 0
+	app.onLinkCandidates = func(string) {
+		candidateCalls++
+	}
+	app.setLibrary(lib, book.ID)
+	app.openNote("n-0000")
+	app.notify()
+
+	tt := ui.NewTester(app.view, 1280, 800)
+	defer tt.Close()
+	settleFrames(tt, 300*time.Millisecond)
+
+	// Closed popover must not scan candidates on initial render or repeated notify ticks.
+	if candidateCalls != 0 {
+		t.Fatalf("expected 0 linkCandidates scans while popover closed, got %d", candidateCalls)
+	}
+	for range 5 {
+		app.notify()
+		tt.Frame()
+	}
+	if candidateCalls != 0 {
+		t.Fatalf("expected 0 linkCandidates scans across 5 notify ticks while popover closed, got %d", candidateCalls)
+	}
+
+	// Opening the popover scans candidates once.
+	clickVisibleControl(t, tt, "添加关联")
+	settleFrames(tt, 250*time.Millisecond)
+	if candidateCalls != 1 {
+		t.Fatalf("expected exactly 1 linkCandidates scan after opening popover, got %d", candidateCalls)
+	}
+
+	// Filtering by search query reuses cached candidates without rescanning.
+	if err := tt.Click("搜索关联笔记"); err != nil {
+		t.Fatalf("focus link search field: %v", err)
+	}
+	tt.Type("0999")
+	tt.Frame()
+	if candidateCalls != 1 {
+		t.Fatalf("expected search filtering to reuse cached candidates, got %d scans", candidateCalls)
+	}
+
+	// Selecting a candidate adds the link cleanly.
+	if err := tt.Click("知识点 0999"); err != nil {
+		t.Fatalf("select filtered link candidate: %v", err)
+	}
+	drainLinksUIQueue(t, uiQueue, tt)
+	if got := app.tree.outgoingLinks("n-0000"); !slices.Equal(got, []string{"n-0999"}) {
+		t.Fatalf("expected outgoingLinks(n-0000)=[n-0999], got %v", got)
+	}
+
+	// Closing the popover stops candidate scans on subsequent notify ticks.
+	tt.Key(0, ui.KeyEscape)
+	settleFrames(tt, 250*time.Millisecond)
+	callsAfterClose := candidateCalls
+	for range 5 {
+		app.notify()
+		tt.Frame()
+	}
+	if candidateCalls != callsAfterClose {
+		t.Fatalf("expected no linkCandidates scans after closing popover: before=%d after=%d", callsAfterClose, candidateCalls)
+	}
+
+	assertReactiveClean(t, tt)
+}
+
+func TestLinkMutatorsGuardedWhenEditingOrBusy(t *testing.T) {
+	app, store, uiQueue := newLinksTestWorkspace(t)
+	book, err := store.AddNoteLink(app.bookID, "a", "b")
+	if err != nil {
+		t.Fatalf("seed link a->b: %v", err)
+	}
+	app.replaceBook(book)
+	app.openNote("a")
+
+	// 1. Editing state blocks addNoteLink, removeNoteLink, and toggleNoteLink.
+	app.startEditNote()
+	app.addNoteLink("a", "c")
+	app.removeNoteLink("a", "b")
+	app.toggleNoteLink("a", "c")
+	select {
+	case <-uiQueue:
+		t.Fatal("expected no async link work while editing()")
+	default:
+	}
+	if got := app.tree.outgoingLinks("a"); !slices.Equal(got, []string{"b"}) {
+		t.Fatalf("links mutated while editing(): got %v, want [b]", got)
+	}
+
+	// 2. Busy state also blocks addNoteLink, removeNoteLink, and toggleNoteLink.
+	app.editMode = editNone
+	app.busy = true
+	app.addNoteLink("a", "c")
+	app.removeNoteLink("a", "b")
+	app.toggleNoteLink("a", "b")
+	select {
+	case <-uiQueue:
+		t.Fatal("expected no async link work while busy")
+	default:
+	}
+	if got := app.tree.outgoingLinks("a"); !slices.Equal(got, []string{"b"}) {
+		t.Fatalf("links mutated while busy: got %v, want [b]", got)
 	}
 }

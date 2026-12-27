@@ -1125,21 +1125,44 @@ func (a *workspace) renderLinkPickerPopover(
 	querySig *ui.Signal[string],
 	popoverKey, listKey, excludeID string,
 	maxW float32,
-	isLinked func(id string) bool,
+	linkedSet *ui.Set[string],
 	onToggle func(id string),
 ) {
 	popW := min(float32(280), max(float32(200), maxW))
-	filteredMemo := ui.NewMemoFunc(func() []linkPickerOption {
-		a.trackUI()
-		q := strings.ToLower(strings.TrimSpace(querySig.Get()))
+	var allOpts []linkPickerOption
+	var loaded bool
+	var loadedTreeID uint64
+	loadOpts := func() []linkPickerOption {
+		if loaded && loadedTreeID == a.tree.id {
+			return allOpts
+		}
 		cands := a.linkCandidates(excludeID)
-		out := make([]linkPickerOption, 0, len(cands))
+		allOpts = make([]linkPickerOption, 0, len(cands))
 		for _, cid := range cands {
-			title := noteTitle(a.tree.notes[cid])
-			if q != "" && !strings.Contains(strings.ToLower(title), q) {
-				continue
+			allOpts = append(allOpts, linkPickerOption{
+				id:    cid,
+				title: noteTitle(a.tree.notes[cid]),
+			})
+		}
+		loaded = true
+		loadedTreeID = a.tree.id
+		return allOpts
+	}
+	filteredMemo := ui.NewMemoFunc(func() []linkPickerOption {
+		if !openSig.Get() {
+			return nil
+		}
+		a.trackUI()
+		opts := loadOpts()
+		q := strings.ToLower(strings.TrimSpace(querySig.Get()))
+		if q == "" {
+			return opts
+		}
+		var out []linkPickerOption
+		for _, opt := range opts {
+			if strings.Contains(strings.ToLower(opt.title), q) {
+				out = append(out, opt)
 			}
-			out = append(out, linkPickerOption{id: cid, title: title})
 		}
 		return out
 	}, slices.Equal)
@@ -1177,7 +1200,7 @@ func (a *workspace) renderLinkPickerPopover(
 					s.Hover(s.Background(p.hover)),
 					s.Pressed(s.Background(p.pressed)),
 					s.Dynamic(func() s.Attr {
-						if isLinked(rowID) {
+						if linkedSet.Has(rowID) {
 							return s.Of(s.Background(p.tint), s.TextColor(p.accent))
 						}
 						return s.Of(s.TextColor(p.ink))
@@ -1186,7 +1209,7 @@ func (a *workspace) renderLinkPickerPopover(
 					onToggle(rowID)
 				}).Children(func() {
 					ui.Text(opt.title).Style(s.FontSize(12.5), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
-					ui.Show(func() bool { return isLinked(rowID) }, func() {
+					ui.Show(func() bool { return linkedSet.Has(rowID) }, func() {
 						ui.Icon(icCheck).Style(s.Width(13), s.Height(13), s.TextColor(p.accent), s.NoShrink(true))
 					})
 				})
@@ -1206,6 +1229,13 @@ func (a *workspace) readerLinksSection(p palette, noteID string, width, padX flo
 	incomingMemo := ui.NewMemoFunc(func() []string {
 		a.trackUI()
 		return a.tree.incomingLinks(noteID)
+	}, slices.Equal)
+	hasAnyLinksMemo := ui.NewMemo(func() bool {
+		return len(outgoingMemo.Get()) > 0 || len(incomingMemo.Get()) > 0
+	})
+	linkedSet := ui.NewSet(a.tree.outgoingLinks(noteID)...)
+	ui.WatchFunc(outgoingMemo.Get, func(cur, _ []string) {
+		linkedSet.Replace(cur...)
 	}, slices.Equal)
 	busyMemo := ui.NewMemo(func() bool {
 		a.trackUI()
@@ -1239,9 +1269,15 @@ func (a *workspace) readerLinksSection(p palette, noteID string, width, padX flo
 			})
 			addBtn := ui.ButtonBase().Key("reader-add-link").Style(
 				s.Height(addH), s.Padding(0, 10), s.Radius(99), s.Align(s.Center), s.Justify(s.Center), s.Gap(4), s.NoShrink(true),
-				s.Background(p.tint), s.BorderWidth(1), s.BorderColor(p.tintBorder), s.TextColor(p.accent),
-				s.Hover(s.Background(p.hover)),
-				s.Pressed(s.Background(p.pressed)),
+				s.BorderWidth(1),
+				s.Dynamic(func() s.Attr {
+					if hasAnyLinksMemo.Get() {
+						return s.Of(s.Background(p.tint), s.BorderColor(p.tintBorder), s.TextColor(p.accent))
+					}
+					return s.Of(s.Background(p.shell), s.BorderColor(p.rule), s.TextColor(p.quiet))
+				}),
+				s.Hover(s.Background(p.hover), s.TextColor(p.ink)),
+				s.Pressed(s.Background(p.pressed), s.TextColor(p.ink)),
 				touchHitSlop(touch, 44, addH),
 				pressPoseAttr(false),
 			).Label("添加关联").Tooltip("添加关联笔记").Disabled(busyMemo).FocusRingColor(p.accent).OnClick(func() {
@@ -1257,7 +1293,7 @@ func (a *workspace) readerLinksSection(p palette, noteID string, width, padX flo
 			a.renderLinkPickerPopover(
 				p, addBtn, linkOpenSig, linkQuerySig,
 				"reader-link-popover", "reader-link-opt", noteID, width-2*padX,
-				func(id string) bool { return slices.Contains(outgoingMemo.Get(), id) },
+				linkedSet,
 				func(id string) { a.toggleNoteLink(noteID, id) },
 			)
 		})
@@ -1356,6 +1392,7 @@ func (a *workspace) editorLinksSection(p palette, width, pad float32) {
 		excludeID = a.selected
 	}
 	draftLinksSig := ui.NewSignalFunc(slices.Clone(a.draftLinks), slices.Equal)
+	linkedSet := ui.NewSet(a.draftLinks...)
 	linkOpenSig := ui.NewSignal(false)
 	linkQuerySig := ui.NewSignal("")
 	touch := a.touchUI()
@@ -1370,8 +1407,10 @@ func (a *workspace) editorLinksSection(p palette, width, pad float32) {
 	toggleDraftLink := func(id string) {
 		if idx := slices.Index(a.draftLinks, id); idx >= 0 {
 			a.draftLinks = slices.Delete(a.draftLinks, idx, idx+1)
+			linkedSet.Delete(id)
 		} else {
 			a.draftLinks = append(a.draftLinks, id)
+			linkedSet.Add(id)
 		}
 		draftLinksSig.Set(slices.Clone(a.draftLinks))
 		a.notify()
@@ -1407,7 +1446,7 @@ func (a *workspace) editorLinksSection(p palette, width, pad float32) {
 			a.renderLinkPickerPopover(
 				p, addBtn, linkOpenSig, linkQuerySig,
 				"ed-link-popover", "ed-link-opt", excludeID, width-2*pad,
-				func(id string) bool { return slices.Contains(draftLinksSig.Get(), id) },
+				linkedSet,
 				toggleDraftLink,
 			)
 		})

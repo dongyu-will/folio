@@ -51,8 +51,26 @@ func TestStoreLinksSaveAddRemoveAndNormalize(t *testing.T) {
 		t.Fatalf("SaveNoteEdit: %v", err)
 	}
 	na := findNoteByID(t, updated, "a")
-	if !slices.Equal(na.Links, []string{"b", "c"}) || !na.MetaEdited {
-		t.Fatalf("unexpected links after SaveNoteEdit: links=%v metaEdited=%v", na.Links, na.MetaEdited)
+	if !slices.Equal(na.Links, []string{"b", "c"}) || !na.LinksEdited || !na.MetaEdited {
+		t.Fatalf("unexpected links after SaveNoteEdit: links=%v linksEdited=%v metaEdited=%v", na.Links, na.LinksEdited, na.MetaEdited)
+	}
+
+	// Saving color/tags via SaveNoteEdit with unchanged Links must NOT set LinksEdited.
+	cColor := 2
+	unchangedLinks := []string(nil)
+	updatedC, err := store.SaveNoteEdit(book.ID, "c", NoteEdit{
+		Title: "重要极限",
+		Body:  "lim sin(x)/x",
+		Color: &cColor,
+		Tags:  []string{"重点"},
+		Links: &unchangedLinks,
+	})
+	if err != nil {
+		t.Fatalf("SaveNoteEdit(c meta only): %v", err)
+	}
+	nc := findNoteByID(t, updatedC, "c")
+	if !nc.MetaEdited || nc.LinksEdited {
+		t.Fatalf("expected SaveNoteEdit with unchanged links to set MetaEdited only: metaEdited=%v linksEdited=%v", nc.MetaEdited, nc.LinksEdited)
 	}
 
 	// Reload from a fresh Store instance to verify disk persistence.
@@ -82,7 +100,7 @@ func TestStoreLinksSaveAddRemoveAndNormalize(t *testing.T) {
 		t.Fatal("expected link to nonexistent note to fail")
 	}
 
-	// AddNoteLink adds and deduplicates, setting MetaEdited.
+	// AddNoteLink adds and deduplicates, setting LinksEdited without polluting MetaEdited.
 	b1, err := store.AddNoteLink(book.ID, "b", "a")
 	if err != nil {
 		t.Fatalf("AddNoteLink(b->a): %v", err)
@@ -92,12 +110,20 @@ func TestStoreLinksSaveAddRemoveAndNormalize(t *testing.T) {
 		t.Fatalf("duplicate AddNoteLink(b->a): %v", err)
 	}
 	nb := findNoteByID(t, b1, "b")
-	if !slices.Equal(nb.Links, []string{"a"}) || !nb.MetaEdited {
-		t.Fatalf("unexpected b links after AddNoteLink: links=%v metaEdited=%v", nb.Links, nb.MetaEdited)
+	if !slices.Equal(nb.Links, []string{"a"}) || !nb.LinksEdited || nb.MetaEdited {
+		t.Fatalf("unexpected b links after AddNoteLink: links=%v linksEdited=%v metaEdited=%v", nb.Links, nb.LinksEdited, nb.MetaEdited)
 	}
 
-	// 4. RemoveNoteLink removes target and persists.
-	b2, err := store.RemoveNoteLink(book.ID, "a", "b")
+	// 4. RemoveNoteLink removes target, persists, and keeps MetaEdited untouched.
+	b2, err := store.RemoveNoteLink(book.ID, "b", "a")
+	if err != nil {
+		t.Fatalf("RemoveNoteLink(b->a): %v", err)
+	}
+	nbAfterRemove := findNoteByID(t, b2, "b")
+	if len(nbAfterRemove.Links) != 0 || !nbAfterRemove.LinksEdited || nbAfterRemove.MetaEdited {
+		t.Fatalf("unexpected b after RemoveNoteLink: links=%v linksEdited=%v metaEdited=%v", nbAfterRemove.Links, nbAfterRemove.LinksEdited, nbAfterRemove.MetaEdited)
+	}
+	b2, err = store.RemoveNoteLink(book.ID, "a", "b")
 	if err != nil {
 		t.Fatalf("RemoveNoteLink(a->b): %v", err)
 	}
@@ -151,52 +177,116 @@ func TestDeleteNoteCleansUpDanglingLinks(t *testing.T) {
 	}
 }
 
-func TestReimportPreservesMetaEditedLinks(t *testing.T) {
-	// 1. mergeMedia preserves links on MetaEdited notes and refreshes unedited notes.
-	localBook := Book{
-		ID:    "reimport-book",
-		Title: "微积分",
-		Roots: []string{"edited", "unedited", "target"},
-		Notes: []Note{
-			{ID: "edited", Title: "已编辑", Links: []string{"target"}, MetaEdited: true},
-			{ID: "unedited", Title: "未编辑", Links: nil, MetaEdited: false},
-			{ID: "target", Title: "目标"},
-		},
+func TestReimportLinksEditedAndMetaEditedIndependence(t *testing.T) {
+	localColor := 1
+	remoteColor := 4
+
+	makeLocal := func() Book {
+		return Book{
+			ID:    "reimport-book",
+			Title: "微积分",
+			Roots: []string{"meta-only", "links-only", "unedited", "target"},
+			Notes: []Note{
+				{
+					ID:          "meta-only",
+					Title:       "仅改颜色标签",
+					Color:       &localColor,
+					Tags:        []string{"本地标签"},
+					Links:       []string{"unedited"},
+					MetaEdited:  true,
+					LinksEdited: false,
+					UpdatedAt:   2000,
+				},
+				{
+					ID:          "links-only",
+					Title:       "仅改关联",
+					Color:       &localColor,
+					Tags:        []string{"旧标签"},
+					Links:       []string{"target"},
+					MetaEdited:  false,
+					LinksEdited: true,
+					UpdatedAt:   2000,
+				},
+				{
+					ID:        "unedited",
+					Title:     "未编辑",
+					UpdatedAt: 1000,
+				},
+				{ID: "target", Title: "目标"},
+			},
+		}
 	}
 	sourceBook := Book{
 		ID:    "reimport-book",
 		Title: "微积分",
-		Roots: []string{"edited", "unedited", "target"},
+		Roots: []string{"meta-only", "links-only", "unedited", "target"},
 		Notes: []Note{
-			{ID: "edited", Title: "已编辑", Links: []string{"unedited"}},
-			{ID: "unedited", Title: "未编辑", Links: []string{"target"}},
+			{
+				ID:        "meta-only",
+				Title:     "仅改颜色标签",
+				Color:     &remoteColor,
+				Tags:      []string{"远端标签"},
+				Links:     []string{"target"},
+				UpdatedAt: 1500,
+			},
+			{
+				ID:        "links-only",
+				Title:     "仅改关联",
+				Color:     &remoteColor,
+				Tags:      []string{"远端新标签"},
+				Links:     []string{"unedited"},
+				UpdatedAt: 1500,
+			},
+			{
+				ID:        "unedited",
+				Title:     "未编辑",
+				Color:     &remoteColor,
+				Tags:      []string{"远端标签"},
+				Links:     []string{"target"},
+				UpdatedAt: 1500,
+			},
 			{ID: "target", Title: "目标"},
 		},
-	}
-	mergeMedia(&localBook, sourceBook)
-	if got := findNoteByID(t, localBook, "edited").Links; !slices.Equal(got, []string{"target"}) {
-		t.Fatalf("mergeMedia overwrote MetaEdited links: got %v, want [target]", got)
-	}
-	if got := findNoteByID(t, localBook, "unedited").Links; !slices.Equal(got, []string{"target"}) {
-		t.Fatalf("mergeMedia failed to update unedited links: got %v, want [target]", got)
 	}
 
-	// 2. mergeBook preserves links on MetaEdited notes during incremental archive re-import.
-	mergedTarget := Book{
-		ID:    "reimport-book",
-		Title: "微积分",
-		Roots: []string{"edited", "unedited", "target"},
-		Notes: []Note{
-			{ID: "edited", Title: "已编辑", Links: []string{"target"}, MetaEdited: true},
-			{ID: "unedited", Title: "未编辑", Links: nil, MetaEdited: false},
-			{ID: "target", Title: "目标"},
-		},
+	checkMerged := func(t *testing.T, label string, book Book) {
+		t.Helper()
+		// 1. MetaEdited-only note keeps local Color/Tags while adopting remote Links.
+		mo := findNoteByID(t, book, "meta-only")
+		if mo.Color == nil || *mo.Color != localColor || !slices.Equal(mo.Tags, []string{"本地标签"}) {
+			t.Fatalf("%s meta-only lost local color/tags: color=%v tags=%v", label, mo.Color, mo.Tags)
+		}
+		if !slices.Equal(mo.Links, []string{"target"}) || mo.LinksEdited {
+			t.Fatalf("%s meta-only failed to adopt remote links: links=%v linksEdited=%v", label, mo.Links, mo.LinksEdited)
+		}
+		if mo.UpdatedAt != 2000 {
+			t.Fatalf("%s meta-only UpdatedAt=%d, want 2000", label, mo.UpdatedAt)
+		}
+
+		// 2. LinksEdited-only note keeps local Links while adopting remote Color/Tags and keeping UpdatedAt.
+		lo := findNoteByID(t, book, "links-only")
+		if !slices.Equal(lo.Links, []string{"target"}) || !lo.LinksEdited {
+			t.Fatalf("%s links-only lost local links: links=%v linksEdited=%v", label, lo.Links, lo.LinksEdited)
+		}
+		if lo.Color == nil || *lo.Color != remoteColor || !slices.Equal(lo.Tags, []string{"远端新标签"}) || lo.MetaEdited {
+			t.Fatalf("%s links-only failed to adopt remote color/tags: color=%v tags=%v metaEdited=%v", label, lo.Color, lo.Tags, lo.MetaEdited)
+		}
+		if lo.UpdatedAt != 2000 {
+			t.Fatalf("%s links-only UpdatedAt=%d, want 2000", label, lo.UpdatedAt)
+		}
+
+		// 3. Unedited note adopts remote Color/Tags/Links/UpdatedAt.
+		un := findNoteByID(t, book, "unedited")
+		if un.Color == nil || *un.Color != remoteColor || !slices.Equal(un.Links, []string{"target"}) || un.UpdatedAt != 1500 {
+			t.Fatalf("%s unedited note did not refresh: color=%v links=%v updatedAt=%d", label, un.Color, un.Links, un.UpdatedAt)
+		}
 	}
-	mergeBookUpdate(&mergedTarget, sourceBook)
-	if got := findNoteByID(t, mergedTarget, "edited").Links; !slices.Equal(got, []string{"target"}) {
-		t.Fatalf("mergeBook overwrote MetaEdited links: got %v, want [target]", got)
-	}
-	if got := findNoteByID(t, mergedTarget, "unedited").Links; !slices.Equal(got, []string{"target"}) {
-		t.Fatalf("mergeBook failed to adopt incoming links on unedited note: got %v, want [target]", got)
-	}
+
+	localMedia := makeLocal()
+	mergeMedia(&localMedia, sourceBook)
+	checkMerged(t, "mergeMedia", localMedia)
+
+	localUpdate := makeLocal()
+	mergeBookUpdate(&localUpdate, sourceBook)
+	checkMerged(t, "mergeBookUpdate", localUpdate)
 }
