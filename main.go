@@ -237,18 +237,28 @@ func main() {
 					if !changed {
 						return
 					}
-					if updated, readErr := store.ReadStartup(initialBookID); readErr == nil {
+					var applyRecovered func(targetID string)
+					applyRecovered = func(targetID string) {
+						updated, readErr := store.ReadStartup(targetID)
+						if readErr != nil {
+							log.Printf("folio warning: reload after media recovery: %v", readErr)
+							return
+						}
 						app.updateUI(func() {
-							if !app.busy && !app.editing() {
-								if app.bookID != "" && (updated.Active == nil || updated.Active.ID != app.bookID) {
-									if reloaded, err := store.ReadStartup(app.bookID); err == nil {
-										updated = reloaded
-									}
-								}
-								app.setStartupLibrary(updated)
+							if app.busy || app.editing() {
+								return
 							}
+							if app.bookID != "" && (updated.Active == nil || updated.Active.ID != app.bookID) {
+								nextTarget := app.bookID
+								if nextTarget != targetID {
+									go applyRecovered(nextTarget)
+									return
+								}
+							}
+							app.setStartupLibrary(updated)
 						})
 					}
+					applyRecovered(initialBookID)
 				}()
 			}
 		}

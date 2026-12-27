@@ -471,18 +471,13 @@ func (a *workspace) restoreImportPreviewSnapshot(snap librarySnapshot) {
 	a.books = snap.books
 	a.loadedBooks = snap.loadedBooks
 	a.invalidateSearch()
-	if preferred != "" && preferred != snap.bookID && slices.ContainsFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == preferred }) {
-		if !a.selectBook(preferred) {
-			if snap.active != nil {
-				a.setActiveBook(*snap.active)
-			} else {
-				a.clearActiveBook()
-			}
-		}
-	} else if snap.active != nil {
+	if snap.active != nil {
 		a.setActiveBook(*snap.active)
 	} else {
 		a.clearActiveBook()
+	}
+	if preferred != "" && preferred != snap.bookID && slices.ContainsFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == preferred }) {
+		a.selectBook(preferred)
 	}
 	a.reconcileAfterPreview()
 }

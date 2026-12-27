@@ -16,11 +16,6 @@ func (a *workspace) view() {
 	a.ensureReactive()
 	c := ui.Current()
 
-	ui.Watch(a.sigBookChoice.Get, func(choice, _ string) {
-		if choice != "" && choice != a.bookID && !a.editing() {
-			a.selectBook(choice)
-		}
-	})
 	ui.Watch(func() bool {
 		a.trackUI()
 		return a.preview == "" && a.figraPreview == ""

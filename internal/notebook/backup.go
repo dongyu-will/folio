@@ -509,7 +509,7 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Library{}, Settings{}, err
 	}
-	idx, _, err := validateStoreDirectory(stageDir)
+	idx, stageLib, err := validateStoreDirectory(stageDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return Library{}, Settings{}, fmt.Errorf("备份笔记文件损坏：%w", err)
@@ -518,6 +518,14 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	}
 	if manifestFound && manifest.BookCount != len(idx.Books) {
 		return Library{}, Settings{}, fmt.Errorf("备份清单记录 %d 本笔记本，但索引包含 %d 本，已取消恢复", manifest.BookCount, len(idx.Books))
+	}
+	rebuiltIdx := makeIndexForDir(filepath.Join(stageDir, "books"), stageLib.Books)
+	rebuiltIdxData, err := json.Marshal(rebuiltIdx)
+	if err != nil {
+		return Library{}, Settings{}, err
+	}
+	if err := WriteFile(filepath.Join(stageDir, "index.json"), rebuiltIdxData); err != nil {
+		return Library{}, Settings{}, mapDiskSpaceError(err)
 	}
 	if settingsData, err := os.ReadFile(filepath.Join(stageDir, "settings.json")); err == nil {
 		var st Settings
@@ -636,6 +644,7 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 	s.drawingJournals = nil
 	s.readingState = readingStateCache{}
 	s.shardCache = nil
+	s.indexSummariesDirty = false
 	s.readingEpoch.Add(1)
 
 	if backupPostSwapHook != nil {

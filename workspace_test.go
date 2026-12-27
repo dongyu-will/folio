@@ -2,13 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo"
@@ -603,5 +606,165 @@ func TestLazyBookSwitchViaUIAndSessionRestore(t *testing.T) {
 	}
 	if st, err := store.ReadSettings(); err != nil || st.LastBookID != b2.ID {
 		t.Fatalf("expected LastBookID=%q after restoreSessionState, got %q (err=%v)", b2.ID, st.LastBookID, err)
+	}
+}
+
+func TestAsyncBookSwitchGenerationTokenSingleErrorAndReadingState(t *testing.T) {
+	dir := t.TempDir()
+	store := notebook.NewStore(dir)
+	b1 := notebook.Book{
+		ID:        "h1/t1",
+		Title:     "高数",
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "极限", Body: "定义"}},
+		Documents: []notebook.Document{{ID: "doc-1", Title: "高数讲义", LastPage: 1}},
+	}
+	b2 := notebook.Book{
+		ID:        "h2/t2",
+		Title:     "线代",
+		Roots:     []string{"m1"},
+		Notes:     []notebook.Note{{ID: "m1", Title: "矩阵", Body: "行列式"}},
+		Documents: []notebook.Document{{ID: "doc-2", Title: "线代讲义", LastPage: 1}},
+	}
+	b3 := notebook.Book{
+		ID:        "h3/t3",
+		Title:     "概率",
+		Roots:     []string{"p1"},
+		Notes:     []notebook.Note{{ID: "p1", Title: "随机变量", Body: "分布"}},
+		Documents: []notebook.Document{{ID: "doc-3", Title: "概率讲义", LastPage: 1}},
+	}
+	legacyBytes, err := json.Marshal(notebook.Library{Books: []notebook.Book{b1, b2, b3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "library.json"), legacyBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Migrate legacy library.json and persist PDF reading positions in reading_state.json sidecar (#54).
+	if _, err := store.ReadStartup(b1.ID); err != nil {
+		t.Fatalf("initial ReadStartup failed: %v", err)
+	}
+	if err := store.SaveDocumentPage(b1.ID, "doc-1", 7); err != nil {
+		t.Fatalf("SaveDocumentPage(b1) failed: %v", err)
+	}
+	if err := store.SaveDocumentPage(b2.ID, "doc-2", 15); err != nil {
+		t.Fatalf("SaveDocumentPage(b2) failed: %v", err)
+	}
+
+	// 1. Cold startup via ReadStartup preserves #54 reading_state.json page.
+	startup, err := store.ReadStartup(b1.ID)
+	if err != nil {
+		t.Fatalf("ReadStartup failed: %v", err)
+	}
+	uiCh := make(chan func(), 8)
+	drainUI := func() {
+		t.Helper()
+		select {
+		case fn := <-uiCh:
+			fn()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for async postUI callback")
+		}
+	}
+	app := &workspace{
+		store:  store,
+		postUI: func(fn func()) { uiCh <- fn },
+	}
+	app.setStartupLibrary(startup)
+	tt := ui.NewTester(app.view, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+
+	if app.pdf.page != 6 {
+		t.Fatalf("cold startup lost #54 reading_state page: got 0-based %d, want 6 (page 7)", app.pdf.page)
+	}
+	// setLibrary with a backing store must not retain full library in loadedBooks.
+	app.setLibrary(notebook.Library{Books: []notebook.Book{b1, b2, b3}}, b1.ID)
+	if app.loadedBooks != nil {
+		t.Fatalf("expected loadedBooks to be nil when store != nil, got %d entries", len(app.loadedBooks))
+	}
+	// Re-apply startup library so active book has overlaid sidecar page 7.
+	app.setStartupLibrary(startup)
+	tt.Frame()
+
+	// 2. Async switch to b2 preserves b2's sidecar page 15 and flushes pending page 9 for b1.
+	app.pdfPageSaveMu.Lock()
+	app.pendingPDFSave.bookID = b1.ID
+	app.pendingPDFSave.docID = "doc-1"
+	app.pendingPDFSave.page = 9
+	app.pdfPageSaveMu.Unlock()
+
+	app.sigBookChoice.Set(b2.ID)
+	tt.Frame()
+	drainUI()
+	tt.Frame()
+	if app.bookID != b2.ID || app.pdf.document != "doc-2" || app.pdf.page != 14 {
+		t.Fatalf("async switch to b2 failed or lost #54 page: bookID=%q doc=%q page=%d", app.bookID, app.pdf.document, app.pdf.page)
+	}
+
+	// Switch back to b1 and verify flushed page 9 is restored from reading_state.json.
+	app.sigBookChoice.Set(b1.ID)
+	tt.Frame()
+	drainUI()
+	tt.Frame()
+	if app.bookID != b1.ID || app.pdf.document != "doc-1" || app.pdf.page != 8 {
+		t.Fatalf("async switch back to b1 lost flushed #54 page: bookID=%q doc=%q page=%d", app.bookID, app.pdf.document, app.pdf.page)
+	}
+
+	// 3. Out-of-order async completions drop stale callback via generation token.
+	releaseB2 := make(chan struct{})
+	b2Started := make(chan struct{})
+	app.loadBookFn = func(id string) (notebook.Book, error) {
+		if id == b2.ID {
+			close(b2Started)
+			<-releaseB2
+		}
+		return store.Book(id)
+	}
+	app.sigBookChoice.Set(b2.ID)
+	tt.Frame()
+	<-b2Started
+	app.sigBookChoice.Set(b3.ID)
+	tt.Frame()
+	// b3 finishes first.
+	drainUI()
+	tt.Frame()
+	if app.bookID != b3.ID {
+		t.Fatalf("expected b3 active after newer switch completed, got %q", app.bookID)
+	}
+	// Now release stale b2 load and drain its callback: b3 must remain active!
+	close(releaseB2)
+	drainUI()
+	tt.Frame()
+	if app.bookID != b3.ID || app.bookChoice != b3.ID {
+		t.Fatalf("stale b2 callback overwrote active book: bookID=%q bookChoice=%q", app.bookID, app.bookChoice)
+	}
+
+	// 4. Failed async load triggers loadBookFn and error toast exactly ONCE (no duplicate ui.Watch).
+	var errCalls atomic.Int32
+	app.loadBookFn = func(id string) (notebook.Book, error) {
+		errCalls.Add(1)
+		return notebook.Book{}, errors.New("simulated shard read error")
+	}
+	beforeToastGen := app.toastGen
+	app.sigBookChoice.Set(b2.ID)
+	tt.Frame()
+	drainUI()
+	tt.Frame()
+	if errCalls.Load() != 1 {
+		t.Fatalf("expected loadBookFn to be called exactly once (no duplicate ui.Watch), got %d", errCalls.Load())
+	}
+	if !app.messageError || app.toastGen != beforeToastGen+1 {
+		t.Fatalf("expected single friendly error toast, messageError=%v toastGen=%d (before=%d) msg=%q", app.messageError, app.toastGen, beforeToastGen, app.message)
+	}
+	if app.bookID != b3.ID || app.bookChoice != b3.ID || app.sigBookChoice.Get() != b3.ID {
+		t.Fatalf("failed switch should revert bookChoice to active book %q: bookID=%q bookChoice=%q sig=%q", b3.ID, app.bookID, app.bookChoice, app.sigBookChoice.Get())
+	}
+	// Ensure no second postUI callback was queued.
+	select {
+	case fn := <-uiCh:
+		fn()
+		t.Fatal("unexpected duplicate postUI callback after single failed book switch")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
