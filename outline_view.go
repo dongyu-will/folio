@@ -267,12 +267,12 @@ func (a *workspace) outlineView(p palette, widthFn func() float32) {
 							}).Style(s.Height(28))
 						})
 					case a.scope != "":
+						scopeID := a.scope
 						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
-							ui.Text(fmt.Sprintf("「%s」下暂无子笔记", noteTitle(a.tree.notes[a.scope]))).Style(s.FontSize(13), s.TextColor(p.secondary))
+							ui.Text(fmt.Sprintf("「%s」下暂无子笔记", noteTitle(a.tree.notes[scopeID]))).Style(s.FontSize(13), s.TextColor(p.secondary))
 							ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-								primaryButton(p, "新建子笔记", icNotePlus, a.busy, func() {
-									a.startAddChild()
-									a.notify()
+								primaryButton(p, "新建子笔记", icNotePlus, a.busy || a.editing(), func() {
+									a.startNewNote(scopeID)
 								})
 								pillButton(p, "返回全部", icArrowLeft, true, false, func() {
 									a.selectScope("")
@@ -287,9 +287,8 @@ func (a *workspace) outlineView(p palette, widthFn func() float32) {
 						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
 							ui.Text("还没有笔记").Style(s.FontSize(14), s.FontWeight(650), s.TextColor(p.ink))
 							ui.Text(hint).Style(s.FontSize(12.5), s.TextColor(p.secondary))
-							primaryButton(p, "新建笔记", icNotePlus, a.busy, func() {
-								a.startAddChild()
-								a.notify()
+							primaryButton(p, "新建笔记", icNotePlus, a.busy || a.editing(), func() {
+								a.startNewNote("")
 							})
 						})
 					}

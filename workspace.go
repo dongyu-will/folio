@@ -59,6 +59,7 @@ type workspace struct {
 	activeTrail                    []string
 	page                           screen
 	editMode                       editorMode
+	editReturnPage                 screen
 	draftTitle, draftBody          string
 	origTitle, origBody            string
 	draftColorSet, origColorSet    bool
@@ -1820,6 +1821,7 @@ func (a *workspace) handleExit(force bool, intent exitIntent) bool {
 			return true
 		}
 		a.editMode = editNone
+		a.editReturnPage = browse
 		a.draftTagQuery = ""
 		a.discardPrompt = false
 		a.pendingExit = exitNone
@@ -1849,7 +1851,10 @@ func (a *workspace) continueEditing() {
 func (a *workspace) confirmDiscardEdit() {
 	intent := a.pendingExit
 	closeDetail := a.pendingCloseDetail
+	wasNew := a.editMode == editNewChild
+	returnPage := a.editReturnPage
 	a.editMode = editNone
+	a.editReturnPage = browse
 	a.draftTagQuery = ""
 	a.discardPrompt = false
 	a.pendingExit = exitNone
@@ -1874,8 +1879,10 @@ func (a *workspace) confirmDiscardEdit() {
 		}
 		return
 	}
-	if closeDetail {
+	if closeDetail || a.selected == "" {
 		a.page = browse
+	} else if wasNew && returnPage != detail {
+		a.page = returnPage
 	}
 	a.flushImports()
 	a.notify()
