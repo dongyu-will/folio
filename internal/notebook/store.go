@@ -646,7 +646,20 @@ func (s *Store) ImportWithOptions(path string, opts ImportOptions) (ImportResult
 func (s *Store) importFile(path string, existingOnly bool, opts ImportOptions) (ImportResult, error) {
 	format := detectImportFormat(path)
 	sink := s.newMediaSink()
-	defer sink.cleanup()
+	defer func() {
+		if !sink.hasCreated() {
+			sink.release()
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, lib, readErr := s.readIndexAndLibraryLocked(); readErr == nil {
+			sink.finalize(referencedMedia(lib.Books))
+		} else {
+			// Fail-closed: preserve written media when live shards cannot be read.
+			sink.release()
+		}
+	}()
 
 	var showText func([]Book)
 	if opts.Preview != nil {
