@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -879,4 +883,467 @@ func TestLookupPDFHelperBinaryPrecedence(t *testing.T) {
 	if got := lookupPDFHelperBinary("", "", subdir, binaryName); got != candidateRel {
 		t.Fatalf("empty resourcesRoot: got %q, want %q", got, candidateRel)
 	}
+}
+
+func TestWindowsPDFFallbackOrderAndCancellation(t *testing.T) {
+	t.Run("prefers bundled helper before WinRT and CLI", func(t *testing.T) {
+		var calls []string
+		res, err := renderWindowsPDFWithFallback(context.Background(), windowsPDFRenderBackends{
+			helperPath: func() string { return "mgnote-pdf.exe" },
+			lookPath: func(name string) (string, error) {
+				calls = append(calls, "look:"+name)
+				return "/bin/" + name, nil
+			},
+			runHelper: func(_ context.Context, helper string) (pdfRenderResult, error) {
+				calls = append(calls, "helper:"+helper)
+				return pdfRenderResult{Count: 5, Width: 595, Height: 842}, nil
+			},
+			runWinRT: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "winrt")
+				return pdfRenderResult{}, nil
+			},
+			runMutool: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "mutool")
+				return pdfRenderResult{}, nil
+			},
+			runPdftoppm: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "pdftoppm")
+				return pdfRenderResult{}, nil
+			},
+		})
+		if err != nil || res.Count != 5 {
+			t.Fatalf("unexpected helper result: res=%+v err=%v", res, err)
+		}
+		if !slices.Equal(calls, []string{"helper:mgnote-pdf.exe"}) {
+			t.Fatalf("expected only helper to run, got %v", calls)
+		}
+	})
+
+	t.Run("prefers WinRT daemon before mutool and pdftoppm when helper absent", func(t *testing.T) {
+		var calls []string
+		res, err := renderWindowsPDFWithFallback(context.Background(), windowsPDFRenderBackends{
+			helperPath: func() string { return "" },
+			lookPath: func(name string) (string, error) {
+				calls = append(calls, "look:"+name)
+				return `C:\Windows\` + name + ".exe", nil
+			},
+			runHelper: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "helper")
+				return pdfRenderResult{}, errors.New("should not run")
+			},
+			runWinRT: func(_ context.Context, ps string) (pdfRenderResult, error) {
+				calls = append(calls, "winrt:"+ps)
+				return pdfRenderResult{Count: 12, Width: 612, Height: 792}, nil
+			},
+			runMutool: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "mutool")
+				return pdfRenderResult{Count: 12}, nil
+			},
+			runPdftoppm: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "pdftoppm")
+				return pdfRenderResult{Count: 12}, nil
+			},
+		})
+		if err != nil || res.Count != 12 {
+			t.Fatalf("unexpected winrt result: res=%+v err=%v", res, err)
+		}
+		want := []string{"look:powershell", `winrt:C:\Windows\powershell.exe`}
+		if !slices.Equal(calls, want) {
+			t.Fatalf("unexpected call order: got %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("falls back from WinRT to mutool and pdftoppm on error or res.Error", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			psMissing bool
+			winrtRes  pdfRenderResult
+			winrtErr  error
+			mutoolErr error
+			wantCalls []string
+			wantCount int
+		}{
+			{
+				name:      "powershell missing falls back to mutool",
+				psMissing: true,
+				wantCalls: []string{"look:powershell", "look:mutool", "mutool"},
+				wantCount: 9,
+			},
+			{
+				name:      "winrt transport error falls back to mutool",
+				winrtErr:  errors.New("daemon crashed"),
+				wantCalls: []string{"look:powershell", "winrt", "look:mutool", "mutool"},
+				wantCount: 9,
+			},
+			{
+				name:      "winrt response error falls back through mutool to pdftoppm",
+				winrtRes:  pdfRenderResult{Error: "WinRT unavailable"},
+				mutoolErr: errors.New("mutool failed"),
+				wantCalls: []string{"look:powershell", "winrt", "look:mutool", "mutool", "look:pdftoppm", "pdftoppm"},
+				wantCount: 7,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls []string
+				res, err := renderWindowsPDFWithFallback(context.Background(), windowsPDFRenderBackends{
+					helperPath: func() string { return "" },
+					lookPath: func(name string) (string, error) {
+						calls = append(calls, "look:"+name)
+						if name == "powershell" && tc.psMissing {
+							return "", exec.ErrNotFound
+						}
+						return "/bin/" + name, nil
+					},
+					runWinRT: func(_ context.Context, _ string) (pdfRenderResult, error) {
+						calls = append(calls, "winrt")
+						return tc.winrtRes, tc.winrtErr
+					},
+					runMutool: func(_ context.Context, _ string) (pdfRenderResult, error) {
+						calls = append(calls, "mutool")
+						if tc.mutoolErr != nil {
+							return pdfRenderResult{}, tc.mutoolErr
+						}
+						return pdfRenderResult{Count: 9, Width: 595, Height: 842}, nil
+					},
+					runPdftoppm: func(_ context.Context, _ string) (pdfRenderResult, error) {
+						calls = append(calls, "pdftoppm")
+						return pdfRenderResult{Count: 7, Width: 595, Height: 842}, nil
+					},
+				})
+				if err != nil || res.Count != tc.wantCount {
+					t.Fatalf("unexpected result: res=%+v err=%v", res, err)
+				}
+				if !slices.Equal(calls, tc.wantCalls) {
+					t.Fatalf("unexpected call order: got %v, want %v", calls, tc.wantCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves error when no renderer succeeds", func(t *testing.T) {
+		_, err := renderWindowsPDFWithFallback(context.Background(), windowsPDFRenderBackends{
+			helperPath: func() string { return "" },
+			lookPath:   func(string) (string, error) { return "", exec.ErrNotFound },
+		})
+		if !errors.Is(err, errNoWindowsPDFRenderer) {
+			t.Fatalf("expected errNoWindowsPDFRenderer, got %v", err)
+		}
+	})
+
+	t.Run("short-circuits immediately on context cancellation before each branch", func(t *testing.T) {
+		// 1. Pre-canceled context never invokes helper or LookPath.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var called bool
+		_, err := renderWindowsPDFWithFallback(canceledCtx, windowsPDFRenderBackends{
+			helperPath: func() string { called = true; return "mgnote-pdf.exe" },
+			lookPath:   func(string) (string, error) { called = true; return "/bin/ps", nil },
+			runHelper:  func(context.Context, string) (pdfRenderResult, error) { called = true; return pdfRenderResult{}, nil },
+		})
+		if !errors.Is(err, context.Canceled) || called {
+			t.Fatalf("expected immediate context.Canceled without calls, err=%v called=%v", err, called)
+		}
+
+		// 2. Cancellation during WinRT stops before mutool/pdftoppm.
+		ctx, cancelWinRT := context.WithCancel(context.Background())
+		var calls []string
+		_, err = renderWindowsPDFWithFallback(ctx, windowsPDFRenderBackends{
+			helperPath: func() string { return "" },
+			lookPath: func(name string) (string, error) {
+				calls = append(calls, "look:"+name)
+				return "/bin/" + name, nil
+			},
+			runWinRT: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "winrt")
+				cancelWinRT()
+				return pdfRenderResult{}, context.Canceled
+			},
+			runMutool: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "mutool")
+				return pdfRenderResult{Count: 1}, nil
+			},
+			runPdftoppm: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				calls = append(calls, "pdftoppm")
+				return pdfRenderResult{Count: 1}, nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !slices.Equal(calls, []string{"look:powershell", "winrt"}) {
+			t.Fatalf("expected fallback to stop after canceled WinRT, got %v", calls)
+		}
+	})
+}
+
+func TestPDFExecPathCache(t *testing.T) {
+	var counts sync.Map
+	cache := newPDFExecPathCache(func(name string) (string, error) {
+		val, _ := counts.LoadOrStore(name, &atomic.Int32{})
+		val.(*atomic.Int32).Add(1)
+		if name == "missing" {
+			return "", exec.ErrNotFound
+		}
+		return "/usr/bin/" + name, nil
+	})
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				p, err := cache.lookPath("mutool")
+				if err != nil || p != "/usr/bin/mutool" {
+					t.Errorf("unexpected mutool lookup: p=%q err=%v", p, err)
+				}
+				if _, err := cache.lookPath("missing"); !errors.Is(err, exec.ErrNotFound) {
+					t.Errorf("expected ErrNotFound for missing tool, got %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for _, name := range []string{"mutool", "missing"} {
+		val, ok := counts.Load(name)
+		if !ok {
+			t.Fatalf("expected lookup count for %s", name)
+		}
+		// Under concurrent cold start, at most a few goroutines may race before the first write,
+		// so verify a subsequent warm burst adds zero lookups.
+		before := val.(*atomic.Int32).Load()
+		for range 20 {
+			_, _ = cache.lookPath(name)
+		}
+		if after := val.(*atomic.Int32).Load(); after != before {
+			t.Fatalf("expected warm lookPath(%q) to use cache: before=%d after=%d", name, before, after)
+		}
+	}
+
+	// Reset forces a fresh lookup.
+	beforeReset, _ := counts.Load("mutool")
+	nBefore := beforeReset.(*atomic.Int32).Load()
+	cache.reset()
+	if p, err := cache.lookPath("mutool"); err != nil || p != "/usr/bin/mutool" {
+		t.Fatalf("lookup after reset failed: p=%q err=%v", p, err)
+	}
+	if nAfter := beforeReset.(*atomic.Int32).Load(); nAfter != nBefore+1 {
+		t.Fatalf("expected exactly one lookup after reset: before=%d after=%d", nBefore, nAfter)
+	}
+}
+
+func TestPDFCLIMetaCacheAndInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	pdfPath := filepath.Join(dir, "sample.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\ninitial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := newPDFCLIMetaCache(2)
+	var probes int
+
+	// Unsuccessful parse or count <= 0 must not be cached.
+	got := cache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+		probes++
+		return pdfCLIMeta{count: 0, width: 595, height: 842}, true
+	})
+	if got.count != 0 || probes != 1 {
+		t.Fatalf("unexpected zero-count probe: got=%+v probes=%d", got, probes)
+	}
+	got = cache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+		probes++
+		return pdfCLIMeta{count: 10, width: 595, height: 842}, false
+	})
+	if got.count != 10 || probes != 2 {
+		t.Fatalf("unexpected failed probe: got=%+v probes=%d", got, probes)
+	}
+
+	// Successful parse with count > 0 is cached across repeated calls.
+	for range 5 {
+		got = cache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+			probes++
+			return pdfCLIMeta{count: 14, width: 595, height: 842}, true
+		})
+		if got.count != 14 || got.width != 595 || got.height != 842 {
+			t.Fatalf("unexpected cached meta: %+v", got)
+		}
+	}
+	if probes != 3 {
+		t.Fatalf("expected exactly 1 cached probe (total 3), got %d", probes)
+	}
+
+	// Tool name is part of the cache key.
+	got = cache.getOrProbe("pdfinfo", pdfPath, func() (pdfCLIMeta, bool) {
+		probes++
+		return pdfCLIMeta{count: 14, width: 612, height: 792}, true
+	})
+	if got.width != 612 || probes != 4 {
+		t.Fatalf("expected separate cache entry for pdfinfo, got=%+v probes=%d", got, probes)
+	}
+
+	// Changing file size invalidates cached metadata.
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\ninitial-longer-body"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got = cache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+		probes++
+		return pdfCLIMeta{count: 20, width: 595, height: 842}, true
+	})
+	if got.count != 20 || probes != 5 {
+		t.Fatalf("expected size change to invalidate cache: got=%+v probes=%d", got, probes)
+	}
+
+	// Changing file mtime with identical size invalidates cached metadata.
+	fi, err := os.Stat(pdfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTime := fi.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(pdfPath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	got = cache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+		probes++
+		return pdfCLIMeta{count: 25, width: 595, height: 842}, true
+	})
+	if got.count != 25 || probes != 6 {
+		t.Fatalf("expected mtime change to invalidate cache: got=%+v probes=%d", got, probes)
+	}
+
+	// Bounded capacity (maxSize=2) evicts the oldest entry.
+	pdf2 := filepath.Join(dir, "doc2.pdf")
+	pdf3 := filepath.Join(dir, "doc3.pdf")
+	for _, p := range []string{pdf2, pdf3} {
+		if err := os.WriteFile(p, []byte("%PDF-1.4\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache.reset()
+	for i, p := range []string{pdfPath, pdf2, pdf3} {
+		n := i + 1
+		_ = cache.getOrProbe("mutool", p, func() (pdfCLIMeta, bool) {
+			return pdfCLIMeta{count: n, width: 500, height: 700}, true
+		})
+	}
+	if len(cache.entries) != 2 {
+		t.Fatalf("expected bounded cache size 2, got %d", len(cache.entries))
+	}
+	// First entry (pdfPath) should have been evicted.
+	evictedProbed := false
+	_ = cache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+		evictedProbed = true
+		return pdfCLIMeta{count: 30, width: 500, height: 700}, true
+	})
+	if !evictedProbed {
+		t.Fatal("expected oldest entry to be evicted when cache exceeded maxSize")
+	}
+
+	// Reset clears all entries.
+	cache.reset()
+	if len(cache.entries) != 0 {
+		t.Fatalf("expected empty cache after reset, got %d", len(cache.entries))
+	}
+}
+
+func TestPDFCLIMultiPageProbeCountRegression(t *testing.T) {
+	dir := t.TempDir()
+	pdfPath := filepath.Join(dir, "book.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\nbook-v1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var lookCount atomic.Int32
+	var infoProbes atomic.Int32
+	var drawCalls atomic.Int32
+
+	execCache := newPDFExecPathCache(func(name string) (string, error) {
+		lookCount.Add(1)
+		switch name {
+		case "powershell":
+			return "", exec.ErrNotFound
+		case "mutool":
+			return "/usr/bin/mutool", nil
+		default:
+			return "", exec.ErrNotFound
+		}
+	})
+	metaCache := newPDFCLIMetaCache(pdfCLIMetaCacheMaxEntries)
+
+	renderPage := func(page int) (pdfRenderResult, error) {
+		return renderWindowsPDFWithFallback(context.Background(), windowsPDFRenderBackends{
+			helperPath: func() string { return "" },
+			lookPath:   execCache.lookPath,
+			runWinRT: func(context.Context, string) (pdfRenderResult, error) {
+				return pdfRenderResult{}, errors.New("winrt unavailable")
+			},
+			runMutool: func(_ context.Context, _ string) (pdfRenderResult, error) {
+				meta := metaCache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+					infoProbes.Add(1)
+					count, w, h := parseMutoolInfoOutput("Pages: 18\nMediaBox [ 0 0 612 792 ]\n")
+					return pdfCLIMeta{count: count, width: w, height: h}, count > 0
+				})
+				drawCalls.Add(1)
+				return pdfRenderResult{Count: meta.count, Width: meta.width, Height: meta.height}, nil
+			},
+		})
+	}
+
+	const pages = 8
+	for p := range pages {
+		res, err := renderPage(p)
+		if err != nil || res.Count != 18 || res.Width != 612 || res.Height != 792 {
+			t.Fatalf("page %d render failed: res=%+v err=%v", p, res, err)
+		}
+	}
+	if got := infoProbes.Load(); got != 1 {
+		t.Fatalf("expected 1 metadata probe across %d pages, got %d", pages, got)
+	}
+	if got := drawCalls.Load(); got != pages {
+		t.Fatalf("expected %d draw calls, got %d", pages, got)
+	}
+	if got := lookCount.Load(); got != 2 {
+		t.Fatalf("expected 2 cached LookPath scans (powershell + mutool), got %d", got)
+	}
+
+	// Overwriting the PDF on disk invalidates the cached metadata and triggers one fresh probe.
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\nbook-v2-updated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := renderPage(0); err != nil {
+		t.Fatalf("render after overwrite failed: %v", err)
+	}
+	if got := infoProbes.Load(); got != 2 {
+		t.Fatalf("expected 2 metadata probes after file overwrite, got %d", got)
+	}
+}
+
+func BenchmarkPDFCLIMetaCacheMultiPage(b *testing.B) {
+	dir := b.TempDir()
+	pdfPath := filepath.Join(dir, "bench.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\nbench"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	cache := newPDFCLIMetaCache(pdfCLIMetaCacheMaxEntries)
+	var probes int
+	// Warm the single metadata entry as happens on page 0.
+	_ = cache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+		probes++
+		return pdfCLIMeta{count: 120, width: 595, height: 842}, true
+	})
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		meta := cache.getOrProbe("mutool", pdfPath, func() (pdfCLIMeta, bool) {
+			probes++
+			return pdfCLIMeta{count: 120, width: 595, height: 842}, true
+		})
+		if meta.count != 120 {
+			b.Fatalf("unexpected count: %d", meta.count)
+		}
+	}
+	if probes != 1 {
+		b.Fatalf("expected 1 probe across %d iterations, got %d", b.N, probes)
+	}
+	b.ReportMetric(float64(probes), fmt.Sprintf("probes/%dops", b.N))
 }

@@ -13,36 +13,34 @@ import (
 	"syscall"
 )
 
-func closePDFRendererCachePlatform() {}
+var (
+	windowsPDFExecCache = newPDFExecPathCache(nil)
+	windowsPDFMetaCache = newPDFCLIMetaCache(pdfCLIMetaCacheMaxEntries)
+)
+
+func closePDFRendererCachePlatform() {
+	windowsPDFExecCache.reset()
+	windowsPDFMetaCache.reset()
+}
 
 func renderPDFPlatform(ctx context.Context, path string, page, maxSide int, output string, background bool) (pdfRenderResult, error) {
-	// 1. Prefer bundled WinRT C# helper daemon when packaged alongside the app.
-	if helper := windowsPDFHelperPath(); helper != "" {
-		res, err := pdfDaemonSlotFor(background).render(ctx, helper, path, page, maxSide, output)
-		if err == nil && res.Error == "" {
-			return res, nil
-		}
-	}
-
-	// 2. Fallback to fast installed CLI PDF tools if present on PATH.
-	if mutool, err := exec.LookPath("mutool"); err == nil {
-		if res, err := renderWithMutool(ctx, mutool, path, page, maxSide, output); err == nil {
-			return res, nil
-		}
-	}
-	if pdftoppm, err := exec.LookPath("pdftoppm"); err == nil {
-		if res, err := renderWithPdftoppm(ctx, pdftoppm, path, page, maxSide, output); err == nil {
-			return res, nil
-		}
-	}
-
-	// 3. Built-in zero-dependency Windows 10/11 WinRT PdfDocument PowerShell daemon.
-	ps, err := exec.LookPath("powershell")
-	if err != nil {
-		return pdfRenderResult{}, errors.New("找不到可用 PDF 渲染器（请确认系统支持 Windows WinRT PDF 或安装 MuPDF/Poppler）")
-	}
-	return pdfDaemonSlotFor(background).render(ctx, ps, path, page, maxSide, output,
-		"-NoProfile", "-NonInteractive", "-NoLogo", "-WindowStyle", "Hidden", "-Command", winrtPowerShellDaemonScript)
+	return renderWindowsPDFWithFallback(ctx, windowsPDFRenderBackends{
+		helperPath: windowsPDFHelperPath,
+		lookPath:   windowsPDFExecCache.lookPath,
+		runHelper: func(ctx context.Context, helper string) (pdfRenderResult, error) {
+			return pdfDaemonSlotFor(background).render(ctx, helper, path, page, maxSide, output)
+		},
+		runWinRT: func(ctx context.Context, ps string) (pdfRenderResult, error) {
+			return pdfDaemonSlotFor(background).render(ctx, ps, path, page, maxSide, output,
+				"-NoProfile", "-NonInteractive", "-NoLogo", "-WindowStyle", "Hidden", "-Command", winrtPowerShellDaemonScript)
+		},
+		runMutool: func(ctx context.Context, mutool string) (pdfRenderResult, error) {
+			return renderWithMutool(ctx, mutool, path, page, maxSide, output)
+		},
+		runPdftoppm: func(ctx context.Context, pdftoppm string) (pdfRenderResult, error) {
+			return renderWithPdftoppm(ctx, pdftoppm, path, page, maxSide, output)
+		},
+	})
 }
 
 func searchPDFPlatform(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool) {
@@ -60,8 +58,18 @@ func hiddenWindowsCmd(ctx context.Context, name string, args ...string) *exec.Cm
 }
 
 func renderWithMutool(ctx context.Context, mutool, path string, page, maxSide int, output string) (pdfRenderResult, error) {
-	infoOut, _ := hiddenWindowsCmd(ctx, mutool, "info", "-M", path).CombinedOutput()
-	count, w, h := parseMutoolInfoOutput(string(infoOut))
+	meta := windowsPDFMetaCache.getOrProbe("mutool", path, func() (pdfCLIMeta, bool) {
+		infoOut, err := hiddenWindowsCmd(ctx, mutool, "info", "-M", path).CombinedOutput()
+		if ctx.Err() != nil {
+			return pdfCLIMeta{}, false
+		}
+		count, w, h := parseMutoolInfoOutput(string(infoOut))
+		return pdfCLIMeta{count: count, width: w, height: h}, err == nil && count > 0
+	})
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
+	}
+	count, w, h := meta.count, meta.width, meta.height
 	dpi := 144
 	if maxPts := max(w, h); maxPts > 0 && maxSide > 0 {
 		dpi = clampInt(int(float32(maxSide)*72.0/maxPts+0.5), 48, 300)
@@ -77,13 +85,22 @@ func renderWithMutool(ctx context.Context, mutool, path string, page, maxSide in
 }
 
 func renderWithPdftoppm(ctx context.Context, pdftoppm, path string, page, maxSide int, output string) (pdfRenderResult, error) {
-	var count int
-	var w, h float32
-	if pdfinfo, err := exec.LookPath("pdfinfo"); err == nil {
-		if infoOut, err := hiddenWindowsCmd(ctx, pdfinfo, path).CombinedOutput(); err == nil {
-			count, w, h = parsePDFInfoOutput(string(infoOut))
+	meta := windowsPDFMetaCache.getOrProbe("pdfinfo", path, func() (pdfCLIMeta, bool) {
+		pdfinfo, err := windowsPDFExecCache.lookPath("pdfinfo")
+		if err != nil {
+			return pdfCLIMeta{}, false
 		}
+		infoOut, err := hiddenWindowsCmd(ctx, pdfinfo, path).CombinedOutput()
+		if err != nil || ctx.Err() != nil {
+			return pdfCLIMeta{}, false
+		}
+		count, w, h := parsePDFInfoOutput(string(infoOut))
+		return pdfCLIMeta{count: count, width: w, height: h}, count > 0
+	})
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
 	}
+	count, w, h := meta.count, meta.width, meta.height
 	prefix := strings.TrimSuffix(output, filepath.Ext(output))
 	out, err := hiddenWindowsCmd(ctx, pdftoppm,
 		"-png", "-singlefile",
