@@ -786,16 +786,111 @@ func (a *workspace) renderInkRetryPills(p palette) {
 	}
 }
 
-func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
-	ui.Dynamic(func() {
+func penOptionsWidthBucket(width float32) float32 {
+	switch {
+	case width < 194:
+		return 180
+	case width < 300:
+		return 250
+	case width < 380:
+		return 340
+	case width < 430:
+		return 400
+	default:
+		return 500
+	}
+}
+
+func (a *workspace) inkDock(p palette, mode workspaceMode, widthFn func() float32) {
+	type inkDockKey struct {
+		inkRev    uint64
+		uiRev     uint64
+		collapsed bool
+		wrap      bool
+		wrapW     float32
+		size      float32
+		btnH      float32
+		barH      float32
+		gap       float32
+		padV      float32
+		padH      float32
+		closeSize float32
+		optsWidth float32
+	}
+	dockStateMemo := ui.NewMemo(func() inkDockKey {
 		a.trackInk()
 		a.trackUI()
+		d := &a.drawing
+		var k inkDockKey
+		if a.inkRev != nil {
+			k.inkRev = a.inkRev.Peek()
+		}
+		if a.rev != nil {
+			k.uiRev = a.rev.Peek()
+		}
+		if mode != canvasMode && d.pdfDockCollapsed && d.tool == panTool {
+			k.collapsed = true
+			return k
+		}
+		width := max(1, widthFn())
+		touch := a.touchUI()
+		size, btnH, barH, gap, padV, padH := float32(32), float32(32), float32(44), float32(4), float32(5), float32(7)
+		closeSize := float32(26)
+		if touch {
+			size, btnH, barH, gap, padV, padH = 38, 38, 52, 5, 6, 9
+			closeSize = 34
+		}
+		maxButtons := float32(10)
+		if mode == pdfMode {
+			maxButtons = 8
+		}
+		// A thumbnail rail or a dragged split can leave less than one row
+		// even at the minimum button size. Keep the end buttons reachable.
+		wrap := width < 236
+		var wrapW float32
+		if wrap {
+			cols := float32(4)
+			if mode == splitMode {
+				cols = 5
+			}
+			padV, padH, gap = 4, 4, 2
+			frame := 2*padH + 2 + (cols-1)*gap
+			size = clamp(float32(math.Floor(float64((width-8-frame)/cols))), 20, 34)
+			btnH, closeSize = 30, min(size, 30)
+			barH = 2*btnH + gap + 2*padV + 2
+			wrapW = frame + cols*size
+		} else if avail := width - 24 - 2*padH - 12; avail > 0 && maxButtons*(size+gap) > avail {
+			gap = 2
+			if width < 360 {
+				gap = 1
+			}
+			size = clamp(float32(math.Floor(float64((avail-maxButtons*gap)/maxButtons))), 20, size)
+			btnH = min(btnH, max(30, size))
+			closeSize = min(closeSize, size)
+		}
+		k.wrap = wrap
+		k.wrapW = wrapW
+		k.size = size
+		k.btnH = btnH
+		k.barH = barH
+		k.gap = gap
+		k.padV = padV
+		k.padH = padH
+		k.closeSize = closeSize
+		if d.toolPrefs {
+			k.optsWidth = penOptionsWidthBucket(width)
+		}
+		return k
+	})
+
+	ui.Dynamic(func() {
+		dk := dockStateMemo.Get()
 		d := &a.drawing
 		icons := dockIcons[0]
 		if p.dark {
 			icons = dockIcons[1]
 		}
-		if mode != canvasMode && d.pdfDockCollapsed && d.tool == panTool {
+		if dk.collapsed {
 			dockBtnSize := float32(38)
 			if a.touchUI() {
 				dockBtnSize = 44
@@ -821,40 +916,11 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 			})
 			return
 		}
-		touch := a.touchUI()
-		size, btnH, barH, gap, padV, padH := float32(32), float32(32), float32(44), float32(4), float32(5), float32(7)
-		closeSize := float32(26)
-		if touch {
-			size, btnH, barH, gap, padV, padH = 38, 38, 52, 5, 6, 9
-			closeSize = 34
-		}
-		maxButtons := float32(10)
-		if mode == pdfMode {
-			maxButtons = 8
-		}
-		// A thumbnail rail or a dragged split can leave less than one row
-		// even at the minimum button size. Keep the end buttons reachable.
-		wrap := width < 236
+		size, btnH, barH, gap, padV, padH, closeSize := dk.size, dk.btnH, dk.barH, dk.gap, dk.padV, dk.padH, dk.closeSize
+		wrap := dk.wrap
 		var wrapStyle s.Attr
 		if wrap {
-			cols := float32(4)
-			if mode == splitMode {
-				cols = 5
-			}
-			padV, padH, gap = 4, 4, 2
-			frame := 2*padH + 2 + (cols-1)*gap
-			size = clamp(float32(math.Floor(float64((width-8-frame)/cols))), 20, 34)
-			btnH, closeSize = 30, min(size, 30)
-			barH = 2*btnH + gap + 2*padV + 2
-			wrapStyle = s.Of(s.Width(frame+cols*size), s.Wrap(true), s.Justify(s.Center))
-		} else if avail := width - 24 - 2*padH - 12; avail > 0 && maxButtons*(size+gap) > avail {
-			gap = 2
-			if width < 360 {
-				gap = 1
-			}
-			size = clamp((avail-maxButtons*gap)/maxButtons, 20, size)
-			btnH = min(btnH, max(30, size))
-			closeSize = min(closeSize, size)
+			wrapStyle = s.Of(s.Width(dk.wrapW), s.Wrap(true), s.Justify(s.Center))
 		}
 		ui.Column().Key("ink-dock").Style(
 			s.Position(s.Absolute), s.Bottom(16), s.Left(0), s.Right(0), s.ZIndex(4),
@@ -862,7 +928,7 @@ func (a *workspace) inkDock(p palette, mode workspaceMode, width float32) {
 		).Children(func() {
 			a.renderInkRetryPills(p)
 			if d.toolPrefs {
-				a.penOptions(p, width)
+				a.penOptions(p, dk.optsWidth)
 			}
 			ui.Row().Style(
 				s.Height(barH), s.Padding(padV, padH), s.Gap(gap), s.Radius(14), s.Align(s.Center), wrapStyle,

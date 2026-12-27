@@ -46,9 +46,19 @@ func (a *workspace) isDescendantOf(rootID, candidateID string) bool {
 }
 
 func (a *workspace) validParentCandidates(noteID string) []string {
-	var out []string
+	if a.onParentCandidates != nil {
+		a.onParentCandidates(noteID)
+	}
+	var excluded map[string]bool
+	if noteID != "" {
+		excluded = notebook.Descendants(noteID, func(id string) []string {
+			return a.tree.kids[id]
+		})
+	}
+	capHint := max(0, len(a.tree.order)-len(excluded))
+	out := make([]string, 0, capHint)
 	for _, id := range a.tree.order {
-		if id == "" || id == a.tree.root || (noteID != "" && a.isDescendantOf(noteID, id)) {
+		if id == "" || id == a.tree.root || excluded[id] {
 			continue
 		}
 		out = append(out, id)
@@ -66,6 +76,60 @@ func (a *workspace) noteDepth(id string) int {
 		cur = a.tree.parent[cur]
 	}
 	return depth
+}
+
+func (a *workspace) noteDepths() map[string]int {
+	depths := make(map[string]int, len(a.tree.order))
+	for _, id := range a.tree.order {
+		if id == "" || id == a.tree.root {
+			continue
+		}
+		if _, ok := depths[id]; ok {
+			continue
+		}
+		p := a.tree.parent[id]
+		if p == "" || p == a.tree.root {
+			depths[id] = 0
+			continue
+		}
+		if pd, ok := depths[p]; ok {
+			depths[id] = pd + 1
+			continue
+		}
+		// Fallback for out-of-order, disconnected, or cyclic parent chains.
+		path := []string{id}
+		onPath := map[string]int{id: 0}
+		cur := p
+		baseDepth := 0
+		cycleIdx := -1
+		for cur != "" && cur != a.tree.root {
+			if d, ok := depths[cur]; ok {
+				baseDepth = d + 1
+				break
+			}
+			if idx, ok := onPath[cur]; ok {
+				cycleIdx = idx
+				break
+			}
+			onPath[cur] = len(path)
+			path = append(path, cur)
+			cur = a.tree.parent[cur]
+		}
+		if cycleIdx >= 0 {
+			cycleDepth := len(path) - cycleIdx - 1
+			for i := cycleIdx; i < len(path); i++ {
+				depths[path[i]] = cycleDepth
+			}
+			for i := cycleIdx - 1; i >= 0; i-- {
+				depths[path[i]] = depths[path[i+1]] + 1
+			}
+		} else {
+			for i := len(path) - 1; i >= 0; i-- {
+				depths[path[i]] = baseDepth + (len(path) - 1 - i)
+			}
+		}
+	}
+	return depths
 }
 
 func (a *workspace) startEditNote() {

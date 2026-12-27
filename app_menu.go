@@ -27,6 +27,7 @@ type appMenuRefs struct {
 type appMenuState struct {
 	busy           bool
 	editing        bool
+	previewOpen    bool
 	hasBook        bool
 	canExportMD    bool
 	hasStore       bool
@@ -54,7 +55,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		ToolTip: "检查 GitHub 最新版本并下载安装",
 		Icon:    mustMenuIcon("updates", icUpdateRefresh),
 		Click: runUI(func() {
-			if !a.editing() {
+			if !a.editing() && a.preview == "" && a.figraPreview == "" {
 				a.openPreferencesAtUpdate()
 				a.checkForUpdates()
 			} else {
@@ -67,7 +68,7 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		ToolTip: "打开外观、快捷键、存储备份与更新设置",
 		Icon:    mustMenuIcon("settings", icSettings),
 		Click: runUI(func() {
-			if !a.editing() {
+			if !a.editing() && a.preview == "" && a.figraPreview == "" {
 				a.openPreferences()
 			} else {
 				a.forceSyncAppMenu()
@@ -291,6 +292,7 @@ func (a *workspace) currentAppMenuState() appMenuState {
 	return appMenuState{
 		busy:           a.busy,
 		editing:        a.editing(),
+		previewOpen:    a.preview != "" || a.figraPreview != "",
 		hasBook:        hasBook,
 		canExportMD:    hasBook && len(a.tree.book.Notes) > 0,
 		hasStore:       a.store != nil,
@@ -323,8 +325,8 @@ func (a *workspace) syncAppMenuInternal(force bool) {
 	a.appMenuStateInit = true
 
 	idle := !next.editing && !next.busy
-	refs.checkUpdate.SetEnabled(!next.editing && !next.updateBusy)
-	refs.prefs.SetEnabled(!next.editing)
+	refs.checkUpdate.SetEnabled(!next.editing && !next.previewOpen && !next.updateBusy)
+	refs.prefs.SetEnabled(!next.editing && !next.previewOpen)
 	refs.commandPalette.SetEnabled(!next.editing)
 	refs.newNote.SetEnabled(idle && next.hasBook)
 	refs.importItem.SetEnabled(idle && next.hasStore)
