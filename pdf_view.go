@@ -71,12 +71,12 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 		}, func() {
 			a.activeFilterBar(p, width, filterBarH)
 		})
-		showNotesPane := func(w, h float32) {
+		showNotesPane := func(wFn, hFn func() float32) {
 			if a.settings.LayoutMode() == notebook.LayoutOutline {
-				a.outlineView(p, w)
+				a.outlineView(p, wFn)
 				return
 			}
-			a.graph(p, w, h)
+			a.graph(p, wFn, hFn)
 		}
 		gripSize := float32(7)
 		if a.touchUI() {
@@ -125,7 +125,7 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 			if k.mode == canvasMode {
 				stopSplitSave()
 				a.splitDragging = false
-				showNotesPane(width, bodyHeight)
+				showNotesPane(func() float32 { return width }, func() float32 { return bodyHeight })
 				return
 			}
 			if k.mode == pdfMode {
@@ -198,13 +198,11 @@ func (a *workspace) documentWorkspace(p palette, width, height float32) {
 				}
 			}
 			secondPane := func() {
-				ui.Dynamic(func() {
-					if k.vertical {
-						showNotesPane(width, max(1, bodyHeight-calcFirstDim()-gripSize))
-					} else {
-						showNotesPane(max(1, width-calcFirstDim()-gripSize), bodyHeight)
-					}
-				})
+				if k.vertical {
+					showNotesPane(func() float32 { return width }, func() float32 { return max(1, bodyHeight-calcFirstDim()-gripSize) })
+				} else {
+					showNotesPane(func() float32 { return max(1, width-calcFirstDim()-gripSize) }, func() float32 { return bodyHeight })
+				}
 			}
 
 			if k.vertical {
@@ -2475,7 +2473,7 @@ func (a *workspace) pdfSheet(p palette, widthFn, heightFn func() float32, ref pa
 			a.trackPDF()
 			w := widthFn()
 			if a.mode == pdfMode || (a.mode == splitMode && a.settings.LayoutMode() == notebook.LayoutOutline) {
-				a.inkDock(p, pdfMode, w)
+				a.inkDock(p, pdfMode, func() float32 { return w })
 			} else if !pending && w > 235 && a.touchUI() {
 				hint := "手指导航 · 触控笔书写"
 				if !a.stylusDrawsOnPDF() {

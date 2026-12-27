@@ -93,36 +93,28 @@ type spatialEdge struct {
 	secIdx         int
 }
 
+type spatialGrid struct {
+	cells     map[spatialCellKey][]int
+	wide      []int
+	hasBounds bool
+	minCX     int32
+	maxCX     int32
+	minCY     int32
+	maxCY     int32
+	stamp     []uint32
+	gen       uint32
+	scratch   []int
+}
+
 type mindmapSpatialIndex struct {
 	valid bool
 
-	nodeCells map[spatialCellKey][]int
-	secCells  map[spatialCellKey][]int
-	edgeCells map[spatialCellKey][]int
-
-	wideNodes []int
-	wideSecs  []int
-	wideEdges []int
+	nodeGrid spatialGrid
+	secGrid  spatialGrid
+	edgeGrid spatialGrid
 
 	edges []spatialEdge
 
-	hasNodeBounds                              bool
-	minNodeCX, maxNodeCX, minNodeCY, maxNodeCY int32
-	hasSecBounds                               bool
-	minSecCX, maxSecCX, minSecCY, maxSecCY     int32
-	hasEdgeBounds                              bool
-	minEdgeCX, maxEdgeCX, minEdgeCY, maxEdgeCY int32
-
-	nodeStamp []uint32
-	secStamp  []uint32
-	edgeStamp []uint32
-	nodeGen   uint32
-	secGen    uint32
-	edgeGen   uint32
-
-	nodeScratch       []int
-	secScratch        []int
-	edgeScratch       []int
 	activeEdgeScratch []int
 }
 
@@ -157,50 +149,65 @@ func spatialBumpGen(stamp []uint32, gen *uint32) uint32 {
 	return *gen
 }
 
+func mapNodeBounds(nd mapNode) (float32, float32, float32, float32) {
+	return nd.x, nd.y - nd.h/2, nd.x + nd.w, nd.y + nd.h/2
+}
+
+func boardSectionBounds(sec boardSection) (float32, float32, float32, float32) {
+	return sec.x, sec.y, sec.x + sec.w, sec.y + sec.h
+}
+
+func spatialEdgeBounds(e spatialEdge) (float32, float32, float32, float32) {
+	return min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2)
+}
+
+func (g *spatialGrid) reset(capHint int) {
+	if g.cells == nil {
+		g.cells = make(map[spatialCellKey][]int, capHint)
+	} else {
+		clear(g.cells)
+	}
+	g.wide = g.wide[:0]
+	g.hasBounds = false
+}
+
+func (g *spatialGrid) insert(idx int, x0, y0, x1, y1 float32) {
+	cx0, cx1 := spatialCellCoord(x0), spatialCellCoord(x1)
+	cy0, cy1 := spatialCellCoord(y0), spatialCellCoord(y1)
+	if spatialCellSpanTooWide(cx0, cx1, cy0, cy1) {
+		g.wide = append(g.wide, idx)
+		return
+	}
+	if !g.hasBounds {
+		g.hasBounds = true
+		g.minCX, g.maxCX, g.minCY, g.maxCY = cx0, cx1, cy0, cy1
+	} else {
+		g.minCX, g.maxCX = min(g.minCX, cx0), max(g.maxCX, cx1)
+		g.minCY, g.maxCY = min(g.minCY, cy0), max(g.maxCY, cy1)
+	}
+	for cy := cy0; cy <= cy1; cy++ {
+		for cx := cx0; cx <= cx1; cx++ {
+			k := spatialCellKey{cx: cx, cy: cy}
+			g.cells[k] = append(g.cells[k], idx)
+		}
+	}
+}
+
+func (g *spatialGrid) finish(n int) {
+	g.stamp = spatialEnsureStamp(g.stamp, n)
+	clear(g.stamp)
+	g.gen = 0
+}
+
 func (s *mindmapSpatialIndex) build(nodes []mapNode, sections []boardSection) {
-	if s.nodeCells == nil {
-		s.nodeCells = make(map[spatialCellKey][]int, max(16, len(nodes)/4))
-	} else {
-		clear(s.nodeCells)
-	}
-	if s.secCells == nil {
-		s.secCells = make(map[spatialCellKey][]int, max(8, len(sections)/2))
-	} else {
-		clear(s.secCells)
-	}
-	if s.edgeCells == nil {
-		s.edgeCells = make(map[spatialCellKey][]int, max(16, len(nodes)/4))
-	} else {
-		clear(s.edgeCells)
-	}
-	s.wideNodes = s.wideNodes[:0]
-	s.wideSecs = s.wideSecs[:0]
-	s.wideEdges = s.wideEdges[:0]
+	s.nodeGrid.reset(max(16, len(nodes)/4))
+	s.secGrid.reset(max(8, len(sections)/2))
+	s.edgeGrid.reset(max(16, len(nodes)/4))
 	s.edges = s.edges[:0]
-	s.hasNodeBounds, s.hasSecBounds, s.hasEdgeBounds = false, false, false
 
 	for i, nd := range nodes {
-		x0, y0 := nd.x, nd.y-nd.h/2
-		x1, y1 := x0+nd.w, y0+nd.h
-		cx0, cx1 := spatialCellCoord(x0), spatialCellCoord(x1)
-		cy0, cy1 := spatialCellCoord(y0), spatialCellCoord(y1)
-		if spatialCellSpanTooWide(cx0, cx1, cy0, cy1) {
-			s.wideNodes = append(s.wideNodes, i)
-		} else {
-			if !s.hasNodeBounds {
-				s.hasNodeBounds = true
-				s.minNodeCX, s.maxNodeCX, s.minNodeCY, s.maxNodeCY = cx0, cx1, cy0, cy1
-			} else {
-				s.minNodeCX, s.maxNodeCX = min(s.minNodeCX, cx0), max(s.maxNodeCX, cx1)
-				s.minNodeCY, s.maxNodeCY = min(s.minNodeCY, cy0), max(s.maxNodeCY, cy1)
-			}
-			for cy := cy0; cy <= cy1; cy++ {
-				for cx := cx0; cx <= cx1; cx++ {
-					k := spatialCellKey{cx: cx, cy: cy}
-					s.nodeCells[k] = append(s.nodeCells[k], i)
-				}
-			}
-		}
+		x0, y0, x1, y1 := mapNodeBounds(nd)
+		s.nodeGrid.insert(i, x0, y0, x1, y1)
 		if nd.parent >= 0 && nd.parent < len(nodes) && !nd.inGroup {
 			parent := nodes[nd.parent]
 			s.edges = append(s.edges, spatialEdge{
@@ -212,27 +219,8 @@ func (s *mindmapSpatialIndex) build(nodes []mapNode, sections []boardSection) {
 	}
 
 	for i, sec := range sections {
-		x0, y0 := sec.x, sec.y
-		x1, y1 := x0+sec.w, y0+sec.h
-		cx0, cx1 := spatialCellCoord(x0), spatialCellCoord(x1)
-		cy0, cy1 := spatialCellCoord(y0), spatialCellCoord(y1)
-		if spatialCellSpanTooWide(cx0, cx1, cy0, cy1) {
-			s.wideSecs = append(s.wideSecs, i)
-		} else {
-			if !s.hasSecBounds {
-				s.hasSecBounds = true
-				s.minSecCX, s.maxSecCX, s.minSecCY, s.maxSecCY = cx0, cx1, cy0, cy1
-			} else {
-				s.minSecCX, s.maxSecCX = min(s.minSecCX, cx0), max(s.maxSecCX, cx1)
-				s.minSecCY, s.maxSecCY = min(s.minSecCY, cy0), max(s.maxSecCY, cy1)
-			}
-			for cy := cy0; cy <= cy1; cy++ {
-				for cx := cx0; cx <= cx1; cx++ {
-					k := spatialCellKey{cx: cx, cy: cy}
-					s.secCells[k] = append(s.secCells[k], i)
-				}
-			}
-		}
+		x0, y0, x1, y1 := boardSectionBounds(sec)
+		s.secGrid.insert(i, x0, y0, x1, y1)
 		if sec.isLeafGroup && sec.parentNode >= 0 && sec.parentNode < len(nodes) {
 			parent := nodes[sec.parentNode]
 			s.edges = append(s.edges, spatialEdge{
@@ -244,235 +232,94 @@ func (s *mindmapSpatialIndex) build(nodes []mapNode, sections []boardSection) {
 	}
 
 	for i, e := range s.edges {
-		x0, x1 := min(e.x1, e.x2), max(e.x1, e.x2)
-		y0, y1 := min(e.y1, e.y2), max(e.y1, e.y2)
-		cx0, cx1 := spatialCellCoord(x0), spatialCellCoord(x1)
-		cy0, cy1 := spatialCellCoord(y0), spatialCellCoord(y1)
-		if spatialCellSpanTooWide(cx0, cx1, cy0, cy1) {
-			s.wideEdges = append(s.wideEdges, i)
-			continue
-		}
-		if !s.hasEdgeBounds {
-			s.hasEdgeBounds = true
-			s.minEdgeCX, s.maxEdgeCX, s.minEdgeCY, s.maxEdgeCY = cx0, cx1, cy0, cy1
-		} else {
-			s.minEdgeCX, s.maxEdgeCX = min(s.minEdgeCX, cx0), max(s.maxEdgeCX, cx1)
-			s.minEdgeCY, s.maxEdgeCY = min(s.minEdgeCY, cy0), max(s.maxEdgeCY, cy1)
-		}
-		for cy := cy0; cy <= cy1; cy++ {
-			for cx := cx0; cx <= cx1; cx++ {
-				k := spatialCellKey{cx: cx, cy: cy}
-				s.edgeCells[k] = append(s.edgeCells[k], i)
-			}
-		}
+		x0, y0, x1, y1 := spatialEdgeBounds(e)
+		s.edgeGrid.insert(i, x0, y0, x1, y1)
 	}
 
-	s.nodeStamp = spatialEnsureStamp(s.nodeStamp, len(nodes))
-	s.secStamp = spatialEnsureStamp(s.secStamp, len(sections))
-	s.edgeStamp = spatialEnsureStamp(s.edgeStamp, len(s.edges))
-	clear(s.nodeStamp)
-	clear(s.secStamp)
-	clear(s.edgeStamp)
-	s.nodeGen, s.secGen, s.edgeGen = 0, 0, 0
+	s.nodeGrid.finish(len(nodes))
+	s.secGrid.finish(len(sections))
+	s.edgeGrid.finish(len(s.edges))
 	s.valid = true
 }
 
-func (s *mindmapSpatialIndex) queryNodes(r ui.Rect, nodes []mapNode) []int {
-	out := s.nodeScratch[:0]
-	if len(nodes) == 0 {
-		s.nodeScratch = out
+func querySpatialGrid[T any](g *spatialGrid, valid bool, r ui.Rect, items []T, bounds func(T) (float32, float32, float32, float32)) []int {
+	out := g.scratch[:0]
+	if len(items) == 0 {
+		g.scratch = out
 		return out
 	}
-	if !s.valid || len(s.nodeStamp) != len(nodes) {
-		for i, nd := range nodes {
-			if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, r) {
+	if !valid || len(g.stamp) != len(items) {
+		for i, item := range items {
+			x0, y0, x1, y1 := bounds(item)
+			if spatialOverlaps(x0, y0, x1, y1, r) {
 				out = append(out, i)
 			}
 		}
-		s.nodeScratch = out
+		g.scratch = out
 		return out
 	}
 	qcx0, qcx1 := spatialCellCoord(r.X), spatialCellCoord(r.X+r.W)
 	qcy0, qcy1 := spatialCellCoord(r.Y), spatialCellCoord(r.Y+r.H)
-	if s.hasNodeBounds {
-		qcx0, qcx1 = max(qcx0, s.minNodeCX), min(qcx1, s.maxNodeCX)
-		qcy0, qcy1 = max(qcy0, s.minNodeCY), min(qcy1, s.maxNodeCY)
+	if g.hasBounds {
+		qcx0, qcx1 = max(qcx0, g.minCX), min(qcx1, g.maxCX)
+		qcy0, qcy1 = max(qcy0, g.minCY), min(qcy1, g.maxCY)
 	}
 	var probes int64
-	if s.hasNodeBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
+	if g.hasBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
 		probes = (int64(qcx1) - int64(qcx0) + 1) * (int64(qcy1) - int64(qcy0) + 1)
 	}
-	if probes > int64(len(nodes)) {
-		for i, nd := range nodes {
-			if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, r) {
+	if probes > int64(len(items)) {
+		for i, item := range items {
+			x0, y0, x1, y1 := bounds(item)
+			if spatialOverlaps(x0, y0, x1, y1, r) {
 				out = append(out, i)
 			}
 		}
-		s.nodeScratch = out
+		g.scratch = out
 		return out
 	}
-	gen := spatialBumpGen(s.nodeStamp, &s.nodeGen)
-	if s.hasNodeBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
+	gen := spatialBumpGen(g.stamp, &g.gen)
+	if g.hasBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
 		for cy := qcy0; cy <= qcy1; cy++ {
 			for cx := qcx0; cx <= qcx1; cx++ {
-				for _, idx := range s.nodeCells[spatialCellKey{cx: cx, cy: cy}] {
-					if s.nodeStamp[idx] == gen {
+				for _, idx := range g.cells[spatialCellKey{cx: cx, cy: cy}] {
+					if g.stamp[idx] == gen {
 						continue
 					}
-					s.nodeStamp[idx] = gen
-					nd := nodes[idx]
-					if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, r) {
+					g.stamp[idx] = gen
+					x0, y0, x1, y1 := bounds(items[idx])
+					if spatialOverlaps(x0, y0, x1, y1, r) {
 						out = append(out, idx)
 					}
 				}
 			}
 		}
 	}
-	for _, idx := range s.wideNodes {
-		if s.nodeStamp[idx] == gen {
+	for _, idx := range g.wide {
+		if g.stamp[idx] == gen {
 			continue
 		}
-		s.nodeStamp[idx] = gen
-		nd := nodes[idx]
-		if spatialOverlaps(nd.x, nd.y-nd.h/2, nd.x+nd.w, nd.y+nd.h/2, r) {
+		g.stamp[idx] = gen
+		x0, y0, x1, y1 := bounds(items[idx])
+		if spatialOverlaps(x0, y0, x1, y1, r) {
 			out = append(out, idx)
 		}
 	}
 	slices.Sort(out)
-	s.nodeScratch = out
+	g.scratch = out
 	return out
+}
+
+func (s *mindmapSpatialIndex) queryNodes(r ui.Rect, nodes []mapNode) []int {
+	return querySpatialGrid(&s.nodeGrid, s.valid, r, nodes, mapNodeBounds)
 }
 
 func (s *mindmapSpatialIndex) querySections(r ui.Rect, sections []boardSection) []int {
-	out := s.secScratch[:0]
-	if len(sections) == 0 {
-		s.secScratch = out
-		return out
-	}
-	if !s.valid || len(s.secStamp) != len(sections) {
-		for i, sec := range sections {
-			if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, r) {
-				out = append(out, i)
-			}
-		}
-		s.secScratch = out
-		return out
-	}
-	qcx0, qcx1 := spatialCellCoord(r.X), spatialCellCoord(r.X+r.W)
-	qcy0, qcy1 := spatialCellCoord(r.Y), spatialCellCoord(r.Y+r.H)
-	if s.hasSecBounds {
-		qcx0, qcx1 = max(qcx0, s.minSecCX), min(qcx1, s.maxSecCX)
-		qcy0, qcy1 = max(qcy0, s.minSecCY), min(qcy1, s.maxSecCY)
-	}
-	var probes int64
-	if s.hasSecBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
-		probes = (int64(qcx1) - int64(qcx0) + 1) * (int64(qcy1) - int64(qcy0) + 1)
-	}
-	if probes > int64(len(sections)) {
-		for i, sec := range sections {
-			if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, r) {
-				out = append(out, i)
-			}
-		}
-		s.secScratch = out
-		return out
-	}
-	gen := spatialBumpGen(s.secStamp, &s.secGen)
-	if s.hasSecBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
-		for cy := qcy0; cy <= qcy1; cy++ {
-			for cx := qcx0; cx <= qcx1; cx++ {
-				for _, idx := range s.secCells[spatialCellKey{cx: cx, cy: cy}] {
-					if s.secStamp[idx] == gen {
-						continue
-					}
-					s.secStamp[idx] = gen
-					sec := sections[idx]
-					if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, r) {
-						out = append(out, idx)
-					}
-				}
-			}
-		}
-	}
-	for _, idx := range s.wideSecs {
-		if s.secStamp[idx] == gen {
-			continue
-		}
-		s.secStamp[idx] = gen
-		sec := sections[idx]
-		if spatialOverlaps(sec.x, sec.y, sec.x+sec.w, sec.y+sec.h, r) {
-			out = append(out, idx)
-		}
-	}
-	slices.Sort(out)
-	s.secScratch = out
-	return out
+	return querySpatialGrid(&s.secGrid, s.valid, r, sections, boardSectionBounds)
 }
 
 func (s *mindmapSpatialIndex) queryEdges(r ui.Rect) []int {
-	out := s.edgeScratch[:0]
-	if len(s.edges) == 0 {
-		s.edgeScratch = out
-		return out
-	}
-	if !s.valid || len(s.edgeStamp) != len(s.edges) {
-		for i, e := range s.edges {
-			if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), r) {
-				out = append(out, i)
-			}
-		}
-		s.edgeScratch = out
-		return out
-	}
-	qcx0, qcx1 := spatialCellCoord(r.X), spatialCellCoord(r.X+r.W)
-	qcy0, qcy1 := spatialCellCoord(r.Y), spatialCellCoord(r.Y+r.H)
-	if s.hasEdgeBounds {
-		qcx0, qcx1 = max(qcx0, s.minEdgeCX), min(qcx1, s.maxEdgeCX)
-		qcy0, qcy1 = max(qcy0, s.minEdgeCY), min(qcy1, s.maxEdgeCY)
-	}
-	var probes int64
-	if s.hasEdgeBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
-		probes = (int64(qcx1) - int64(qcx0) + 1) * (int64(qcy1) - int64(qcy0) + 1)
-	}
-	if probes > int64(len(s.edges)) {
-		for i, e := range s.edges {
-			if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), r) {
-				out = append(out, i)
-			}
-		}
-		s.edgeScratch = out
-		return out
-	}
-	gen := spatialBumpGen(s.edgeStamp, &s.edgeGen)
-	if s.hasEdgeBounds && qcx0 <= qcx1 && qcy0 <= qcy1 {
-		for cy := qcy0; cy <= qcy1; cy++ {
-			for cx := qcx0; cx <= qcx1; cx++ {
-				for _, idx := range s.edgeCells[spatialCellKey{cx: cx, cy: cy}] {
-					if s.edgeStamp[idx] == gen {
-						continue
-					}
-					s.edgeStamp[idx] = gen
-					e := s.edges[idx]
-					if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), r) {
-						out = append(out, idx)
-					}
-				}
-			}
-		}
-	}
-	for _, idx := range s.wideEdges {
-		if s.edgeStamp[idx] == gen {
-			continue
-		}
-		s.edgeStamp[idx] = gen
-		e := s.edges[idx]
-		if spatialOverlaps(min(e.x1, e.x2), min(e.y1, e.y2), max(e.x1, e.x2), max(e.y1, e.y2), r) {
-			out = append(out, idx)
-		}
-	}
-	slices.Sort(out)
-	s.edgeScratch = out
-	return out
+	return querySpatialGrid(&s.edgeGrid, s.valid, r, s.edges, spatialEdgeBounds)
 }
 
 func (a *workspace) setExpanded(id string, expanded bool) {
@@ -1172,26 +1019,6 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
-}
-
-func boolMapSignature(m map[string]bool) uint64 {
-	if len(m) == 0 {
-		return 0
-	}
-	var h uint64 = 0x9e3779b97f4a7c15
-	var count uint64
-	for k, v := range m {
-		if v {
-			count++
-			var kh uint64 = 14695981039346656037
-			for i := 0; i < len(k); i++ {
-				kh ^= uint64(k[i])
-				kh *= 1099511628211
-			}
-			h ^= kh
-		}
-	}
-	return h ^ (count * 0xbf58476d1ce4e5b9)
 }
 
 func (a *workspace) invalidateMeasureCacheForRef(ref string) {
