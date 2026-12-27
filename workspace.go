@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"log"
@@ -148,6 +149,10 @@ type workspace struct {
 	canvasPointer                                  canvasPointer
 	drawing                                        drawingState
 	drawingWrites                                  drawingWriter
+	drawingLoadGen                                 uint64
+	settingsWrites                                 settingsWriter
+	settingsRev                                    uint64
+	pdfPageWrites                                  pdfPageWriter
 	pdf                                            pdfState
 	pdfDensity                                     float32
 	mode                                           workspaceMode
@@ -185,6 +190,8 @@ type workspace struct {
 	takeDownloadFn      func(context.Context) (*pendingAndroidDownload, error)
 	importFileFn        func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
 	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
+	saveBackupCopyFn    func(tmpPath, fileName string) (string, error)
+	confirmDialogFn     func(mygo.MessageOptions) (mygo.MessageResult, error)
 	writeClipboardFn    func(string)
 	onSearchSubtitle    func(id string)
 	renderPDFFn         func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
@@ -228,11 +235,7 @@ type workspace struct {
 
 	pdfPageSaveMu    sync.Mutex
 	pdfPageSaveTimer *time.Timer
-	pendingPDFSave   struct {
-		bookID string
-		docID  string
-		page   int
-	}
+	pendingPDFSave   pdfPageSave
 	splitSaveMu      sync.Mutex
 	pendingSplitSave struct {
 		valid    bool
@@ -910,7 +913,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		if a.outlineScroll != nil {
 			a.outlineScroll.ScrollTo(0, 0)
 		}
-		if !sameTopic {
+		if !sameTopic || a.drawing.loading {
 			a.loadDrawing(book.ID)
 		}
 		a.resetPDF(book.Documents)
@@ -931,10 +934,9 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.page = browse
 		a.setNote(a.firstNote())
 		if a.store != nil && !a.settingsLoadFailed && a.settings.LastBookID != book.ID && !slices.ContainsFunc(book.Notes, func(n notebook.Note) bool { return n.PendingMedia }) {
-			a.settings.LastBookID = book.ID
-			if err := a.store.SaveSettings(a.settings); err != nil {
-				log.Printf("folio warning: save lastBookId %q: %v", book.ID, err)
-			}
+			next := a.settings
+			next.LastBookID = book.ID
+			a.persistSettingsQuiet(next, fmt.Sprintf("save lastBookId %q", book.ID))
 		}
 	}
 }
@@ -1655,11 +1657,7 @@ func (a *workspace) clearPendingSaves() {
 		a.pdfPageSaveTimer.Stop()
 		a.pdfPageSaveTimer = nil
 	}
-	a.pendingPDFSave = struct {
-		bookID string
-		docID  string
-		page   int
-	}{}
+	a.pendingPDFSave = pdfPageSave{}
 	a.pdfPageSaveMu.Unlock()
 	a.splitSaveMu.Lock()
 	a.pendingSplitSave = struct {
@@ -1668,6 +1666,20 @@ func (a *workspace) clearPendingSaves() {
 		ratio    float32
 	}{}
 	a.splitSaveMu.Unlock()
+	a.settingsWrites.reset()
+	a.pdfPageWrites.reset()
+	a.drawingWrites.reset()
+}
+
+func (a *workspace) flushWriters() error {
+	if a.store == nil || a.restoreInFlight.Load() {
+		return nil
+	}
+	return errors.Join(
+		a.pdfPageWrites.flush(a.store),
+		a.settingsWrites.flush(a.store),
+		a.drawingWrites.flush(a.store),
+	)
 }
 
 func (a *workspace) flushPendingWrites() error {
@@ -1678,12 +1690,9 @@ func (a *workspace) flushPendingWrites() error {
 		release := mygo.Power.KeepRunning("正在保存手写与阅读进度")
 		defer release()
 	}
-	a.flushPendingPDFPageSave()
+	a.enqueuePendingPDFPageSave()
 	a.flushPendingSplitSave()
-	if a.store == nil {
-		return nil
-	}
-	if err := a.drawingWrites.flush(a.store); err != nil {
+	if err := a.flushWriters(); err != nil {
 		log.Print(err)
 		return err
 	}

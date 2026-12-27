@@ -119,6 +119,8 @@ func TestAsyncMediaNotifyMidFlightStepAndOrientation(t *testing.T) {
 		}},
 	}
 	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
+	(<-uiCh)() // finish async loadDrawing from setLibrary
 	app.selected = "n1"
 
 	// 1. Mid-flight preview step: start decoding refA, switch to refB before refA completes.
@@ -935,6 +937,7 @@ func TestAsyncImageDimsConvergesAboveMediaDimsCacheLimit(t *testing.T) {
 				canvasRev: ui.NewSignal[uint64](0),
 			}
 			app.postUI = func(fn func()) { uiCh <- fn }
+			t.Cleanup(func() { _ = app.flushPendingWrites() })
 			app.media.probeDimsFn = func(path string) (image.Point, mediaFailKind) {
 				probes.Add(1)
 				return image.Pt(240, 120), mediaFailNone

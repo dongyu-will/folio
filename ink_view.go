@@ -55,6 +55,7 @@ type inkLayers struct {
 
 type drawingState struct {
 	data             notebook.Drawing
+	loading          bool
 	loadErr          error
 	saveFailed       bool
 	undo             []notebook.Drawing
@@ -185,6 +186,8 @@ var dockIcons = [2][7]*ui.SVG{
 }
 
 func (a *workspace) loadDrawing(bookID string) {
+	a.drawingLoadGen++
+	gen := a.drawingLoadGen
 	prev := a.drawing
 	a.drawing = drawingState{
 		historyGen:     prev.historyGen + 1,
@@ -203,23 +206,49 @@ func (a *workspace) loadDrawing(bookID string) {
 	if a.store == nil || bookID == "" {
 		return
 	}
-	data, pending := a.drawingWrites.latest(bookID)
-	var rec notebook.DrawingRecovery
-	if !pending {
-		var err error
-		data, rec, err = a.store.ReadDrawingWithRecovery(bookID)
+	if data, pending := a.drawingWrites.latest(bookID); pending {
+		a.drawing.data = data
+		a.drawing.saveFailed = false
+		a.drawing.loadErr = nil
+		return
+	}
+	if !a.hasUI() {
+		data, rec, err := a.store.ReadDrawingWithRecovery(bookID)
 		if err != nil {
 			a.drawing.loadErr = err
 			a.showError(err)
 			return
 		}
+		a.drawing.data = data
+		a.drawing.saveFailed = false
+		a.drawing.loadErr = nil
+		if rec.Recovered {
+			a.showMessage("检测到受损的手写记录，已自动恢复有效笔迹", false)
+		}
+		return
 	}
-	a.drawing.data = data
-	a.drawing.saveFailed = false
-	a.drawing.loadErr = nil
-	if rec.Recovered {
-		a.showMessage("检测到受损的手写记录，已自动恢复有效笔迹", false)
-	}
+	a.drawing.loading = true
+	store := a.store
+	go func() {
+		data, rec, err := store.ReadDrawingWithRecovery(bookID)
+		a.updateUI(func() {
+			if a.drawingLoadGen != gen || a.bookID != bookID {
+				return
+			}
+			a.drawing.loading = false
+			if err != nil {
+				a.drawing.loadErr = err
+				a.showError(err)
+				return
+			}
+			a.drawing.data = data
+			a.drawing.saveFailed = false
+			a.drawing.loadErr = nil
+			if rec.Recovered {
+				a.showMessage("检测到受损的手写记录，已自动恢复有效笔迹", false)
+			}
+		})
+	}()
 }
 
 func (d *drawingState) strokes(key string) []inkStroke {
@@ -230,7 +259,7 @@ func (d *drawingState) strokes(key string) []inkStroke {
 }
 
 func (a *workspace) saveDrawing(next notebook.Drawing) bool {
-	if a.busy {
+	if a.busy || a.drawing.loading {
 		return false
 	}
 	if err := a.drawing.loadErr; err != nil {
@@ -241,10 +270,10 @@ func (a *workspace) saveDrawing(next notebook.Drawing) bool {
 		return true
 	}
 	before := a.drawing.data
-	if win := a.window(); win != nil {
+	if a.hasUI() {
 		a.drawing.saveFailed = false
 		a.drawingWrites.enqueue(a.store, drawingSave{bookID: a.bookID, before: before, after: next}, func(err error) {
-			win.Update(func() {
+			a.updateUI(func() {
 				a.drawing.saveFailed = true
 				a.showError(fmt.Errorf("无法保存手写记录：%w", err))
 			})
@@ -269,7 +298,7 @@ func pushDrawing(stack []notebook.Drawing, data notebook.Drawing) []notebook.Dra
 }
 
 func (a *workspace) commitDrawing(next notebook.Drawing) bool {
-	if a.busy || a.bookID == "" {
+	if a.busy || a.bookID == "" || a.drawing.loading {
 		return false
 	}
 	if !a.saveDrawing(next) {
@@ -315,7 +344,7 @@ func (a *workspace) commitStrokes(key string, next []inkStroke) {
 }
 
 func (a *workspace) stepDrawing(undo bool) {
-	if a.busy {
+	if a.busy || a.drawing.loading {
 		return
 	}
 	d := &a.drawing
@@ -425,7 +454,7 @@ func (a *workspace) inkInput(ev ui.PointerEvent, now time.Time, key string, poin
 	switch ev.Kind {
 	case ui.PointerPress:
 		isPenEraser := ev.Pointer == ui.PointerPen && ev.Button == 1
-		if !accept || (ev.Button != 0 && !isPenEraser) || a.editing() || a.busy {
+		if !accept || (ev.Button != 0 && !isPenEraser) || a.editing() || a.busy || a.drawing.loading {
 			return false
 		}
 		wasFingerDraw := a.touchFingerDrawActive()

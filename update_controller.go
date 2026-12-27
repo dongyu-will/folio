@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -104,12 +104,7 @@ func (a *workspace) dismissUpdateBanner() {
 	if ver != "" && a.settings.DismissedUpdateVersion != ver && !a.settingsLoadFailed {
 		next := a.settings
 		next.DismissedUpdateVersion = ver
-		a.settings = next
-		if a.store != nil {
-			if err := a.store.SaveSettings(next); err != nil {
-				log.Printf("folio warning: save dismissedUpdateVersion %q: %v", ver, err)
-			}
-		}
+		a.persistSettingsQuiet(next, fmt.Sprintf("save dismissedUpdateVersion %q", ver))
 	}
 }
 
@@ -169,12 +164,7 @@ func (a *workspace) recordUpdateCheckUnix(nowUnix int64) {
 		}
 		next := a.settings
 		next.LastUpdateCheckUnix = nowUnix
-		a.settings = next
-		if a.store != nil && !a.settingsLoadFailed {
-			if err := a.store.SaveSettings(next); err != nil {
-				log.Printf("folio warning: save lastUpdateCheckUnix %d: %v", nowUnix, err)
-			}
-		}
+		a.persistSettingsQuiet(next, fmt.Sprintf("save lastUpdateCheckUnix %d", nowUnix))
 	}
 	if a.hasUI() {
 		a.updateUI(apply)

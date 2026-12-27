@@ -17,11 +17,15 @@ func (a *workspace) exportBackup() {
 	if a.busy || a.store == nil {
 		return
 	}
+	a.enqueuePendingPDFPageSave()
+	a.flushPendingSplitSave()
 	fileName := "folio-backup-" + time.Now().Format("20060102-1504") + ".zip"
 	a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.showProgress("正在打包整库备份…")
 	a.work(func() func() {
-		a.drawingWrites.wait()
+		if err := a.flushWriters(); err != nil {
+			return func() { a.showError(err) }
+		}
 		if err := notebook.CheckAvailableSpace(os.TempDir(), a.store.StorageBytes()); err != nil {
 			return func() { a.showError(err) }
 		}
@@ -39,7 +43,11 @@ func (a *workspace) exportBackup() {
 			a.clearWorkProgress()
 			a.clearPendingMessage()
 		})
-		saved, err := mygo.Dialog.SaveCopy(tmpPath, fileName)
+		saveCopy := mygo.Dialog.SaveCopy
+		if a.saveBackupCopyFn != nil {
+			saveCopy = a.saveBackupCopyFn
+		}
+		saved, err := saveCopy(tmpPath, fileName)
 		return func() {
 			if err != nil {
 				a.showError(err)
@@ -134,7 +142,11 @@ func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *
 		msgOpts.Type = mygo.MessageInfo
 		msgOpts.Detail = fmt.Sprintf("将从「%s」（%s）恢复笔记库与设置。", baseName, metaDesc)
 	}
-	res, msgErr := mygo.Dialog.Message(msgOpts)
+	confirmDialog := mygo.Dialog.Message
+	if a.confirmDialogFn != nil {
+		confirmDialog = a.confirmDialogFn
+	}
+	res, msgErr := confirmDialog(msgOpts)
 	if msgErr != nil {
 		return func() { a.showError(msgErr) }
 	}
@@ -147,13 +159,19 @@ func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *
 	})
 	a.restoreInFlight.Store(true)
 	a.drawingWrites.suspendFlush()
+	a.settingsWrites.suspendFlush()
+	a.pdfPageWrites.suspendFlush()
 	restoredOK := false
 	defer func() {
 		if restoredOK {
 			a.clearPendingSaves()
 			a.drawingWrites.resumeFlush(true)
+			a.settingsWrites.resumeFlush(true)
+			a.pdfPageWrites.resumeFlush(true)
 		} else {
 			a.drawingWrites.resumeFlush(false)
+			a.settingsWrites.resumeFlush(false)
+			a.pdfPageWrites.resumeFlush(false)
 		}
 		a.restoreInFlight.Store(false)
 	}()
@@ -184,11 +202,12 @@ func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *
 }
 
 func (a *workspace) applyRestoredLibrary(lib notebook.Library, restoredSettings notebook.Settings) {
-	// Discard queued/failed pre-restore ink jobs so neither latest() nor OnQuit flush() replays stale strokes.
-	a.drawingWrites.reset()
+	// Discard queued/failed pre-restore jobs so neither latest() nor OnQuit flush() replays stale writes.
+	a.clearPendingSaves()
+	a.settingsRev++
 	a.releaseMemoryCaches()
 	a.resetMediaDims()
-	a.settings = restoredSettings
+	a.settings = cloneSettings(restoredSettings)
 	a.settingsLoadFailed = false
 	a.shortcutRev++
 	syncAppTheme(restoredSettings.Appearance)

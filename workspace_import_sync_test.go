@@ -192,6 +192,7 @@ func TestImportLiveStatusBannerDuringAndAfterImport(t *testing.T) {
 		t.Fatalf("expected completed import banner: busy=%v pending=%v err=%v msg=%q",
 			app.busy, app.messagePending, app.messageError, app.message)
 	}
+	drainNextUI("async loadDrawing after import")
 	if tester.HasText(importingNotebookMessage) || !tester.HasText("已导入「示例笔记集」") {
 		t.Fatalf("expected progress banner replaced with completion banner; texts=%v", tester.Texts())
 	}
@@ -322,7 +323,9 @@ func TestImportShowsReadableCardsBeforeAttachments(t *testing.T) {
 			}
 
 			release <- struct{}{}
-			nextUI()
+			for app.busy {
+				nextUI()
+			}
 			tester.Frame()
 			if fail {
 				if app.bookID != oldBook.ID || len(app.books) != 1 || !tester.HasText("无法保存笔记附件") {
@@ -658,6 +661,8 @@ func TestWave3ImportQueueCancelAndEditingGuard(t *testing.T) {
 		Notes: []notebook.Note{{ID: "n1", Title: "标题", Body: "正文"}},
 	}
 	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	t.Cleanup(func() { _ = app.flushPendingWrites() })
+	drain("initial async loadDrawing")
 	app.startEditNote()
 	app.enqueueImport("/tmp/pending-1.marginnotes", "/tmp/pending-2.marginnotes")
 	drain("editing drop guard")
@@ -686,8 +691,9 @@ func TestWave3ImportQueueCancelAndEditingGuard(t *testing.T) {
 		}, nil
 	}
 	app.requestCancelEdit()
-	drain("finish batch item 1")
-	drain("finish batch item 2")
+	for app.busy || !strings.Contains(app.message, "已导入 2 个文件") {
+		drain("finish batch import")
+	}
 	if !strings.Contains(app.message, "已导入 2 个文件") || app.messageError {
 		t.Fatalf("expected batch summary toast, got err=%v msg=%q", app.messageError, app.message)
 	}
@@ -701,11 +707,15 @@ func TestWave3ImportQueueCancelAndEditingGuard(t *testing.T) {
 		return notebook.ImportResult{}, context.Canceled
 	}
 	app.enqueueImport("/tmp/cancel.marginnotes")
-	drain("start cancelable import")
+	for !app.busy {
+		drain("start cancelable import")
+	}
 	<-started
 	app.cancelImport()
 	close(release)
-	drain("finish canceled import")
+	for app.busy || app.message != "已取消导入" {
+		drain("finish canceled import")
+	}
 	if app.message != "已取消导入" || app.messageError {
 		t.Fatalf("expected 已取消导入 non-error toast, got err=%v msg=%q", app.messageError, app.message)
 	}
@@ -922,7 +932,19 @@ func TestMultiDBPreviewRollbackRestoresOriginalLibrary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := &workspace{store: notebook.NewStore(t.TempDir())}
-			app.postUI = func(fn func()) { fn() }
+			uiCh := make(chan func(), 16)
+			app.postUI = func(fn func()) { uiCh <- fn }
+			t.Cleanup(func() { _ = app.flushPendingWrites() })
+			drainUI := func() {
+				for {
+					select {
+					case fn := <-uiCh:
+						fn()
+					default:
+						return
+					}
+				}
+			}
 			app.setLibrary(notebook.Library{Books: []notebook.Book{origBook}}, origBook.ID)
 
 			app.importFileFn = func(path string, preview func(notebook.ImportResult)) (notebook.ImportResult, error) {
@@ -930,15 +952,19 @@ func TestMultiDBPreviewRollbackRestoresOriginalLibrary(t *testing.T) {
 					Library: notebook.Library{Books: []notebook.Book{origBook, preview1Book}},
 					BookID:  preview1Book.ID,
 				})
+				drainUI()
 				preview(notebook.ImportResult{
 					Library: notebook.Library{Books: []notebook.Book{origBook, preview1Book, preview2Book}},
 					BookID:  preview2Book.ID,
 				})
+				drainUI()
 				return notebook.ImportResult{}, tc.importErr
 			}
 
 			finish := app.importPathWithOptions("/synthetic/multi.marginpkg", false)
+			drainUI()
 			finish()
+			drainUI()
 
 			if app.bookID != origBook.ID {
 				t.Fatalf("expected bookID restored to %q, got %q", origBook.ID, app.bookID)
