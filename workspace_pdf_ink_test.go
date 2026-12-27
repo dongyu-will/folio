@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2883,6 +2884,345 @@ func TestBatch3PDFInkAndStylusUX(t *testing.T) {
 	importedUnknown := notebook.Note{ID: "imp2", BookMD5: "legacy-md5-unknown"}
 	if !app.noteMatchesPDFDoc(importedUnknown, docID) || app.noteMatchesPDFDoc(importedUnknown, docB) {
 		t.Fatal("expected unmatched imported MD5 note to fall back to docs[0]")
+	}
+
+	assertReactiveClean(t, tester)
+}
+
+func TestPDFThumbnailsUseNightPaperInDarkNightMode(t *testing.T) {
+	wantRGBA := func(c style.Color) color.RGBA {
+		return color.RGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+	}
+	app := &workspace{}
+	book := notebook.Book{
+		ID:        "thumb-night-book",
+		Title:     "夜间缩略图测试",
+		Documents: []notebook.Document{{ID: "doc1", Title: "高数讲义"}},
+	}
+	app.settings.Appearance = "dark"
+	app.settings.PDFNight = true
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.mode = pdfMode
+	app.pdf.thumbsOpen = true
+	app.pdf.counts = map[string]int{"doc1": 2}
+
+	// Narrow bitmap ensures visible letterbox margins inside the loaded thumbnail box.
+	lightImg := image.NewRGBA(image.Rect(0, 0, 40, 160))
+	draw.Draw(lightImg, lightImg.Bounds(), image.NewUniform(color.RGBA{R: 230, G: 230, B: 230, A: 255}), image.Point{}, draw.Src)
+	nightImg := image.NewRGBA(image.Rect(0, 0, 40, 160))
+	draw.Draw(nightImg, nightImg.Bounds(), image.NewUniform(color.RGBA{R: 48, G: 52, B: 60, A: 255}), image.Point{}, draw.Src)
+	lightBmp := ui.NewBitmap(lightImg)
+	nightBmp := ui.NewBitmap(nightImg)
+
+	app.pdf.cache = map[pageRef]renderedPDFPage{
+		{"doc1", 0}: {light: lightBmp, night: nightBmp, count: 2, side: 160, aspect: 4},
+	}
+	// Leave page 2 unloaded (absent from cache & thumbs) to verify loading tile background.
+	app.pdf.thumbs = map[pageRef]renderedPDFPage{}
+
+	tester := ui.NewTester(app.view, 1280, 800)
+	defer tester.Close()
+	tester.SetDark(true)
+	settleFrames(tester, time.Second)
+
+	sampleThumbPaper := func(label string) color.RGBA {
+		t.Helper()
+		r, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("missing thumbnail %q", label)
+		}
+		// Button has 4dp padding + 1.5dp border; sample inside the left letterbox / loading box interior.
+		return tester.Image().RGBAAt(int(r.X+10), int(r.Y+14))
+	}
+
+	// 1. Dark mode + PDFNight=true: loaded (letterbox) and unloaded thumbnails use dark.pdfNightPaper.
+	if got := sampleThumbPaper("第 1 页"); got != wantRGBA(dark.pdfNightPaper) {
+		t.Fatalf("dark night loaded thumbnail box = %v, want dark.pdfNightPaper %v", got, wantRGBA(dark.pdfNightPaper))
+	}
+	if got := sampleThumbPaper("第 2 页"); got != wantRGBA(dark.pdfNightPaper) {
+		t.Fatalf("dark night unloaded thumbnail box = %v, want dark.pdfNightPaper %v", got, wantRGBA(dark.pdfNightPaper))
+	}
+
+	// 2. Dark mode + PDFNight=false: thumbnails stay on dark.mediaPaper to match light PDF pages.
+	app.settings.PDFNight = false
+	app.notifyAll()
+	settleFrames(tester, time.Second)
+	if got := sampleThumbPaper("第 1 页"); got != wantRGBA(dark.mediaPaper) {
+		t.Fatalf("dark non-night loaded thumbnail box = %v, want dark.mediaPaper %v", got, wantRGBA(dark.mediaPaper))
+	}
+	if got := sampleThumbPaper("第 2 页"); got != wantRGBA(dark.mediaPaper) {
+		t.Fatalf("dark non-night unloaded thumbnail box = %v, want dark.mediaPaper %v", got, wantRGBA(dark.mediaPaper))
+	}
+
+	// 3. Light mode + PDFNight=true: thumbnails stay on light.mediaPaper.
+	app.settings.Appearance = "light"
+	app.settings.PDFNight = true
+	app.notifyAll()
+	tester.SetDark(false)
+	settleFrames(tester, time.Second)
+	if got := sampleThumbPaper("第 1 页"); got != wantRGBA(light.mediaPaper) {
+		t.Fatalf("light mode loaded thumbnail box = %v, want light.mediaPaper %v", got, wantRGBA(light.mediaPaper))
+	}
+
+	assertReactiveClean(t, tester)
+}
+
+func TestZoomShortcutRoutingPaletteAndTooltips(t *testing.T) {
+	// 1. Verify zoomShortcutTarget across all mode/layout/hasDoc combinations.
+	for _, tc := range []struct {
+		mode   workspaceMode
+		layout string
+		hasDoc bool
+		want   zoomTarget
+	}{
+		{canvasMode, notebook.LayoutCards, true, zoomTargetCanvas},
+		{canvasMode, notebook.LayoutBoard, true, zoomTargetCanvas},
+		{canvasMode, notebook.LayoutOutline, true, zoomTargetNone},
+		{canvasMode, notebook.LayoutCards, false, zoomTargetCanvas},
+		{canvasMode, notebook.LayoutBoard, false, zoomTargetCanvas},
+		{canvasMode, notebook.LayoutOutline, false, zoomTargetNone},
+		{splitMode, notebook.LayoutCards, true, zoomTargetCanvas},
+		{splitMode, notebook.LayoutBoard, true, zoomTargetCanvas},
+		{splitMode, notebook.LayoutOutline, true, zoomTargetPDF},
+		{splitMode, notebook.LayoutCards, false, zoomTargetCanvas},
+		{splitMode, notebook.LayoutBoard, false, zoomTargetCanvas},
+		{splitMode, notebook.LayoutOutline, false, zoomTargetNone},
+		{pdfMode, notebook.LayoutCards, true, zoomTargetPDF},
+		{pdfMode, notebook.LayoutBoard, true, zoomTargetPDF},
+		{pdfMode, notebook.LayoutOutline, true, zoomTargetPDF},
+		{pdfMode, notebook.LayoutCards, false, zoomTargetNone},
+		{pdfMode, notebook.LayoutBoard, false, zoomTargetNone},
+		{pdfMode, notebook.LayoutOutline, false, zoomTargetNone},
+	} {
+		if got := zoomShortcutTargetFor(tc.mode, tc.layout, tc.hasDoc); got != tc.want {
+			t.Fatalf("zoomShortcutTargetFor(mode=%d, layout=%q, hasDoc=%v) = %d, want %d", tc.mode, tc.layout, tc.hasDoc, got, tc.want)
+		}
+	}
+
+	// Verify scZoomReset catalog hint mentions both canvas and PDF.
+	resetSpec, ok := shortcutSpecOf(scZoomReset)
+	if !ok || !strings.Contains(resetSpec.Hint, "画布") || !strings.Contains(resetSpec.Hint, "PDF") {
+		t.Fatalf("expected scZoomReset hint to mention both canvas and PDF, got ok=%v hint=%q", ok, resetSpec.Hint)
+	}
+
+	// 2. Command Palette cmd:zoom-fit and cmd:zoom-reset gating and dispatch.
+	app, docID := makeTestPDFWorkspace(t, 10, false, false)
+	app.canvasWidth, app.canvasHeight = 800, 600
+	hasPaletteCmd := func(id string) (bool, string, string) {
+		for _, it := range app.commandPaletteItems(false, &commandPaletteCache{}) {
+			if it.ID == id {
+				return true, it.Title, it.Detail
+			}
+		}
+		return false, "", ""
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mode   workspaceMode
+		layout string
+		doc    string
+		target zoomTarget
+	}{
+		{"canvas-cards", canvasMode, notebook.LayoutCards, docID, zoomTargetCanvas},
+		{"canvas-board", canvasMode, notebook.LayoutBoard, docID, zoomTargetCanvas},
+		{"canvas-outline", canvasMode, notebook.LayoutOutline, docID, zoomTargetNone},
+		{"split-cards", splitMode, notebook.LayoutCards, docID, zoomTargetCanvas},
+		{"split-board", splitMode, notebook.LayoutBoard, docID, zoomTargetCanvas},
+		{"split-outline-with-doc", splitMode, notebook.LayoutOutline, docID, zoomTargetPDF},
+		{"split-outline-no-doc", splitMode, notebook.LayoutOutline, "", zoomTargetNone},
+		{"pdf-with-doc", pdfMode, notebook.LayoutCards, docID, zoomTargetPDF},
+		{"pdf-no-doc", pdfMode, notebook.LayoutCards, "", zoomTargetNone},
+	} {
+		app.mode = tc.mode
+		app.settings.GraphLayout = tc.layout
+		app.pdf.document = tc.doc
+		if got := app.zoomShortcutTarget(); got != tc.target {
+			t.Fatalf("%s: zoomShortcutTarget() = %d, want %d", tc.name, got, tc.target)
+		}
+
+		fitOK, _, _ := hasPaletteCmd("cmd:zoom-fit")
+		resetOK, resetTitle, resetDetail := hasPaletteCmd("cmd:zoom-reset")
+		wantPresent := tc.target != zoomTargetNone
+		if fitOK != wantPresent || resetOK != wantPresent {
+			t.Fatalf("%s: palette presence fit=%v reset=%v, want %v", tc.name, fitOK, resetOK, wantPresent)
+		}
+		if resetOK && (!strings.Contains(resetDetail, "画布") || !strings.Contains(resetDetail, "PDF") || !strings.Contains(resetTitle, "重置 100%")) {
+			t.Fatalf("%s: unexpected cmd:zoom-reset copy title=%q detail=%q", tc.name, resetTitle, resetDetail)
+		}
+
+		// Test cmd:zoom-reset execution.
+		app.scale = 1.75
+		app.pdf.zoom = 2.0
+		app.runCommandPaletteItem("cmd:zoom-reset")
+		switch tc.target {
+		case zoomTargetCanvas:
+			if math.Abs(float64(app.scale-1)) > 0.01 || app.pdf.zoom != 2.0 {
+				t.Fatalf("%s: cmd:zoom-reset expected canvas=1 pdf=2, got canvas=%v pdf=%v", tc.name, app.scale, app.pdf.zoom)
+			}
+		case zoomTargetPDF:
+			if app.pdf.zoom != 1 || math.Abs(float64(app.scale-1.75)) > 0.01 {
+				t.Fatalf("%s: cmd:zoom-reset expected canvas=1.75 pdf=1, got canvas=%v pdf=%v", tc.name, app.scale, app.pdf.zoom)
+			}
+		case zoomTargetNone:
+			if math.Abs(float64(app.scale-1.75)) > 0.01 || app.pdf.zoom != 2.0 {
+				t.Fatalf("%s: cmd:zoom-reset should be no-op, got canvas=%v pdf=%v", tc.name, app.scale, app.pdf.zoom)
+			}
+		}
+
+		// Test cmd:zoom-fit execution.
+		app.scale = 1.75
+		app.pdf.zoom = 2.0
+		app.runCommandPaletteItem("cmd:zoom-fit")
+		switch tc.target {
+		case zoomTargetCanvas:
+			if app.pdf.zoom != 2.0 {
+				t.Fatalf("%s: cmd:zoom-fit should not touch PDF zoom, got %v", tc.name, app.pdf.zoom)
+			}
+		case zoomTargetPDF:
+			if app.pdf.zoom != 1 || math.Abs(float64(app.scale-1.75)) > 0.01 {
+				t.Fatalf("%s: cmd:zoom-fit expected canvas=1.75 pdf=1, got canvas=%v pdf=%v", tc.name, app.scale, app.pdf.zoom)
+			}
+		case zoomTargetNone:
+			if math.Abs(float64(app.scale-1.75)) > 0.01 || app.pdf.zoom != 2.0 {
+				t.Fatalf("%s: cmd:zoom-fit should be no-op, got canvas=%v pdf=%v", tc.name, app.scale, app.pdf.zoom)
+			}
+		}
+	}
+
+	// 3. Global keyboard shortcuts and dynamic toolbar tooltips via ui.NewTester.
+	uiApp, uiDocID := makeTestPDFWorkspace(t, 10, false, false)
+	uiApp.settings.SidebarCollapsed = true
+	uiApp.mode = splitMode
+	uiApp.settings.GraphLayout = notebook.LayoutCards
+	tester := ui.NewTester(uiApp.view, 1440, 900)
+	defer tester.Close()
+	tester.Frame()
+
+	scIn := shortcutDisplayText(uiApp.shortcutFor(scZoomIn))
+	scOut := shortcutDisplayText(uiApp.shortcutFor(scZoomOut))
+	scFit := shortcutDisplayText(uiApp.shortcutFor(scZoomFit))
+	scReset := shortcutDisplayText(uiApp.shortcutFor(scZoomReset))
+
+	hoverExpect := func(label, want string) {
+		t.Helper()
+		tester.MoveTo(ui.Point{X: 1, Y: 1})
+		tester.Advance(700 * time.Millisecond)
+		rect, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("missing control %q", label)
+		}
+		tester.MoveTo(ui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2})
+		tester.Advance(700 * time.Millisecond)
+		if !tester.HasText(want) {
+			t.Fatalf("control %q: expected tooltip %q, texts=%v", label, want, tester.Texts())
+		}
+	}
+
+	// Split + Cards: canvas owns zoom shortcuts; PDF toolbar omits shortcut hints.
+	uiApp.scale = 1.5
+	uiApp.pdf.zoom = 1.5
+	uiApp.notifyAll()
+	tester.Frame()
+
+	hoverExpect("缩小", "缩小 ("+scOut+")")
+	hoverExpect("重置为 100%", "重置为 100% ("+scReset+") · 左右拖动调节")
+	hoverExpect("放大", "放大 ("+scIn+")")
+	hoverExpect("适应视图", "适应视图 ("+scFit+")")
+
+	hoverExpect("缩小 PDF", "缩小 PDF")
+	if tester.HasText("缩小 PDF (" + scOut + ")") {
+		t.Fatal("split+cards: PDF zoom-out tooltip should not advertise shortcut")
+	}
+	hoverExpect("重置为 100% PDF", "重置为 100% PDF · 左右拖动调节")
+	if tester.HasText("重置为 100% PDF (" + scReset + ")") {
+		t.Fatal("split+cards: PDF zoom-reset tooltip should not advertise shortcut")
+	}
+	hoverExpect("放大 PDF", "放大 PDF")
+	hoverExpect("适应视图 PDF", "适应视图 PDF")
+
+	// Cmd+1 resets canvas in split+Cards and leaves PDF zoom unchanged.
+	tester.Key(ui.Cmd, ui.Key1)
+	tester.Frame()
+	if math.Abs(float64(uiApp.scale-1)) > 0.01 || uiApp.pdf.zoom != 1.5 {
+		t.Fatalf("split+cards Cmd+1: expected canvas=1 pdf=1.5, got canvas=%v pdf=%v", uiApp.scale, uiApp.pdf.zoom)
+	}
+
+	// Switch to split + Board: canvas still owns shortcuts, PDF tooltips omit shortcuts.
+	uiApp.setLayoutMode(notebook.LayoutBoard)
+	uiApp.scale = 1.5
+	uiApp.pdf.zoom = 1.5
+	uiApp.notifyAll()
+	tester.Frame()
+	hoverExpect("放大 PDF", "放大 PDF")
+	if tester.HasText("放大 PDF (" + scIn + ")") {
+		t.Fatal("split+board: PDF zoom-in tooltip should not advertise shortcut")
+	}
+	tester.Key(ui.Cmd, ui.Key1)
+	tester.Frame()
+	if math.Abs(float64(uiApp.scale-1)) > 0.01 || uiApp.pdf.zoom != 1.5 {
+		t.Fatalf("split+board Cmd+1: expected canvas=1 pdf=1.5, got canvas=%v pdf=%v", uiApp.scale, uiApp.pdf.zoom)
+	}
+
+	// Dynamically switch to split + Outline: PDF now owns shortcuts and tooltips update immediately.
+	uiApp.setLayoutMode(notebook.LayoutOutline)
+	uiApp.scale = 1.5
+	uiApp.pdf.zoom = 1.5
+	uiApp.notifyAll()
+	tester.Frame()
+
+	hoverExpect("缩小 PDF", "缩小 PDF ("+scOut+")")
+	hoverExpect("重置为 100% PDF", "重置为 100% PDF ("+scReset+") · 左右拖动调节")
+	hoverExpect("放大 PDF", "放大 PDF ("+scIn+")")
+	hoverExpect("适应视图 PDF", "适应视图 PDF ("+scFit+")")
+
+	// Cmd+= zooms PDF in, Cmd+1 resets PDF to 100%, leaving canvas scale untouched.
+	tester.Key(ui.Cmd, ui.KeyEqual)
+	tester.Frame()
+	if uiApp.pdf.zoom <= 1.5 || math.Abs(float64(uiApp.scale-1.5)) > 0.01 {
+		t.Fatalf("split+outline Cmd+=: expected pdf>1.5 canvas=1.5, got pdf=%v canvas=%v", uiApp.pdf.zoom, uiApp.scale)
+	}
+	tester.Key(ui.Cmd, ui.Key1)
+	tester.Frame()
+	if uiApp.pdf.zoom != 1 || math.Abs(float64(uiApp.scale-1.5)) > 0.01 {
+		t.Fatalf("split+outline Cmd+1: expected pdf=1 canvas=1.5, got pdf=%v canvas=%v", uiApp.pdf.zoom, uiApp.scale)
+	}
+
+	// Switch to pdfMode: PDF owns shortcuts and Cmd+1 resets PDF to 100%.
+	uiApp.setMode(pdfMode)
+	uiApp.pdf.zoom = 1.8
+	uiApp.notifyAll()
+	tester.Frame()
+	hoverExpect("重置为 100% PDF", "重置为 100% PDF ("+scReset+") · 左右拖动调节")
+	tester.Key(ui.Cmd, ui.Key1)
+	tester.Frame()
+	if uiApp.pdf.zoom != 1 {
+		t.Fatalf("pdfMode Cmd+1: expected pdf=1, got %v", uiApp.pdf.zoom)
+	}
+
+	// Clearing active PDF document unbinds zoom shortcuts and strips PDF tooltip hints.
+	uiApp.pdf.document = ""
+	uiApp.pdf.zoom = 1.8
+	uiApp.notifyPDF()
+	tester.Frame()
+	hoverExpect("重置为 100% PDF", "重置为 100% PDF · 左右拖动调节")
+	if tester.HasText("重置为 100% PDF (" + scReset + ")") {
+		t.Fatal("pdfMode without doc: PDF zoom-reset tooltip should omit shortcut")
+	}
+	tester.Key(ui.Cmd, ui.Key1)
+	tester.Frame()
+	if uiApp.pdf.zoom != 1.8 {
+		t.Fatalf("pdfMode without doc: expected Cmd+1 unbound, got pdf zoom=%v", uiApp.pdf.zoom)
+	}
+
+	// Restoring document re-binds zoom shortcuts immediately via scKey.hasDoc.
+	uiApp.pdf.document = uiDocID
+	uiApp.notifyPDF()
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.Key1)
+	tester.Frame()
+	if uiApp.pdf.zoom != 1 {
+		t.Fatalf("pdfMode after restoring doc: expected Cmd+1 to reset pdf=1, got %v", uiApp.pdf.zoom)
 	}
 
 	assertReactiveClean(t, tester)

@@ -8,58 +8,57 @@ import (
 	"sync/atomic"
 )
 
-type mathWaiter struct {
-	fn       func(MathLayout)
+type asyncWaiter[V any] struct {
+	fn       func(V)
 	canceled atomic.Bool
 }
 
-type figraWaiter struct {
-	fn       func(FigraRender)
-	canceled atomic.Bool
+type asyncRenderLane[K comparable, V any] struct {
+	queue    *asyncRenderQueue
+	cache    *lruCache[K, V]
+	waiters  map[K][]*asyncWaiter[V]
+	inFlight map[K]bool
 }
 
-type renderTaskKind uint8
-
-const (
-	taskMath renderTaskKind = iota
-	taskFigra
-)
-
-type renderTask struct {
-	kind     renderTaskKind
-	mathKey  mathCacheKey
-	figraKey figraCacheKey
-	dsl      string
-	dark     bool
-	palette  map[string]string
+func newAsyncRenderLane[K comparable, V any](q *asyncRenderQueue, cache *lruCache[K, V]) *asyncRenderLane[K, V] {
+	return &asyncRenderLane[K, V]{
+		queue:    q,
+		cache:    cache,
+		waiters:  make(map[K][]*asyncWaiter[V]),
+		inFlight: make(map[K]bool),
+	}
 }
 
 type asyncRenderQueue struct {
-	startOnce     sync.Once
-	mu            sync.Mutex
-	cond          *sync.Cond
-	queue         []renderTask
-	mathWaiters   map[mathCacheKey][]*mathWaiter
-	figraWaiters  map[figraCacheKey][]*figraWaiter
-	inFlightMath  map[mathCacheKey]bool
-	inFlightFigra map[figraCacheKey]bool
+	startOnce sync.Once
+	mu        sync.Mutex
+	cond      *sync.Cond
+	queue     []func()
+	inFlight  int
+	math      *asyncRenderLane[mathCacheKey, MathLayout]
+	figra     *asyncRenderLane[figraCacheKey, FigraRender]
 }
 
-var renderQueue = func() *asyncRenderQueue {
-	q := &asyncRenderQueue{
-		mathWaiters:   make(map[mathCacheKey][]*mathWaiter),
-		figraWaiters:  make(map[figraCacheKey][]*figraWaiter),
-		inFlightMath:  make(map[mathCacheKey]bool),
-		inFlightFigra: make(map[figraCacheKey]bool),
-	}
+func newAsyncRenderQueue(mc *lruCache[mathCacheKey, MathLayout], fc *lruCache[figraCacheKey, FigraRender]) *asyncRenderQueue {
+	q := &asyncRenderQueue{}
 	q.cond = sync.NewCond(&q.mu)
+	q.math = newAsyncRenderLane(q, mc)
+	q.figra = newAsyncRenderLane(q, fc)
 	return q
-}()
+}
+
+var renderQueue = newAsyncRenderQueue(mathCache, figraCache)
 
 func (q *asyncRenderQueue) start() {
 	q.startOnce.Do(func() {
 		go q.run()
 	})
+}
+
+func (q *asyncRenderQueue) broadcastIdleLocked() {
+	if len(q.queue) == 0 && q.inFlight == 0 {
+		q.cond.Broadcast()
+	}
 }
 
 func (q *asyncRenderQueue) run() {
@@ -68,143 +67,63 @@ func (q *asyncRenderQueue) run() {
 		for len(q.queue) == 0 {
 			q.cond.Wait()
 		}
-		task := q.queue[0]
-		q.queue[0] = renderTask{}
+		job := q.queue[0]
+		q.queue[0] = nil
 		q.queue = q.queue[1:]
 		if len(q.queue) == 0 {
 			q.queue = nil
 		}
-
-		switch task.kind {
-		case taskMath:
-			key := task.mathKey
-			if len(q.mathWaiters[key]) == 0 {
-				if len(q.queue) == 0 && len(q.inFlightMath) == 0 && len(q.inFlightFigra) == 0 {
-					q.cond.Broadcast()
-				}
-				q.mu.Unlock()
-				continue
-			}
-			q.inFlightMath[key] = true
-			q.mu.Unlock()
-
-			out := RenderMath(key.latex, key.displayMode, float32(key.fontSizeQ)/10.0)
-
-			q.mu.Lock()
-			waiters := q.mathWaiters[key]
-			delete(q.mathWaiters, key)
-			delete(q.inFlightMath, key)
-			if len(q.queue) == 0 && len(q.inFlightMath) == 0 && len(q.inFlightFigra) == 0 {
-				q.cond.Broadcast()
-			}
-			q.mu.Unlock()
-
-			for _, w := range waiters {
-				if w != nil && w.fn != nil && !w.canceled.Load() {
-					w.fn(out)
-				}
-			}
-
-		case taskFigra:
-			key := task.figraKey
-			if len(q.figraWaiters[key]) == 0 {
-				if len(q.queue) == 0 && len(q.inFlightMath) == 0 && len(q.inFlightFigra) == 0 {
-					q.cond.Broadcast()
-				}
-				q.mu.Unlock()
-				continue
-			}
-			q.inFlightFigra[key] = true
-			q.mu.Unlock()
-
-			out := RenderFigra(task.dsl, task.dark, task.palette)
-
-			q.mu.Lock()
-			waiters := q.figraWaiters[key]
-			delete(q.figraWaiters, key)
-			delete(q.inFlightFigra, key)
-			if len(q.queue) == 0 && len(q.inFlightMath) == 0 && len(q.inFlightFigra) == 0 {
-				q.cond.Broadcast()
-			}
-			q.mu.Unlock()
-
-			for _, w := range waiters {
-				if w != nil && w.fn != nil && !w.canceled.Load() {
-					w.fn(out)
-				}
-			}
-		}
+		// Keep q.mu held into job() so runLocked marks inFlight before
+		// WaitRenderQueueIdle can observe len(q.queue) == 0.
+		job()
 	}
 }
 
-// RenderMathAsync returns the cached layout immediately on hit, or schedules a
-// deduplicated background render on miss. The returned cancel function suppresses
-// onDone and skips WASM execution if all waiters cancel before work starts.
-func RenderMathAsync(latex string, displayMode bool, fontSize float32, onDone func(MathLayout)) (MathLayout, bool, func()) {
-	if cached, ok := PeekMathCache(latex, displayMode, fontSize); ok {
-		return cached, true, nil
-	}
-	q := renderQueue
-	q.start()
-	key := mathCacheKey{latex: latex, displayMode: displayMode, fontSizeQ: quantizeFontSize(fontSize)}
-
-	q.mu.Lock()
-	if cached, ok := mathCache.get(key); ok {
+func (l *asyncRenderLane[K, V]) runLocked(key K, render func() V) {
+	q := l.queue
+	if len(l.waiters[key]) == 0 {
+		q.broadcastIdleLocked()
 		q.mu.Unlock()
-		return cached, true, nil
+		return
 	}
-	w := &mathWaiter{fn: onDone}
-	q.mathWaiters[key] = append(q.mathWaiters[key], w)
-	if !q.inFlightMath[key] && len(q.mathWaiters[key]) == 1 {
-		q.queue = append(q.queue, renderTask{kind: taskMath, mathKey: key})
-		q.cond.Signal()
-	}
+	l.inFlight[key] = true
+	q.inFlight++
 	q.mu.Unlock()
 
-	cancel := func() {
-		if !w.canceled.CompareAndSwap(false, true) {
-			return
+	out := render()
+
+	q.mu.Lock()
+	waiters := l.waiters[key]
+	delete(l.waiters, key)
+	delete(l.inFlight, key)
+	q.inFlight--
+	q.broadcastIdleLocked()
+	q.mu.Unlock()
+
+	for _, w := range waiters {
+		if w != nil && w.fn != nil && !w.canceled.Load() {
+			w.fn(out)
 		}
-		q.mu.Lock()
-		list := q.mathWaiters[key]
-		if idx := slices.Index(list, w); idx >= 0 {
-			list = slices.Delete(list, idx, idx+1)
-			if len(list) == 0 {
-				delete(q.mathWaiters, key)
-			} else {
-				q.mathWaiters[key] = list
-			}
-		}
-		q.mu.Unlock()
 	}
-	return MathLayout{}, false, cancel
 }
 
-// RenderFigraAsync returns the cached Figra render immediately on hit, or schedules a
-// deduplicated background render on miss. palette is cloned before enqueuing.
-func RenderFigraAsync(dsl string, dark bool, palette map[string]string, onDone func(FigraRender)) (FigraRender, bool, func()) {
-	palCopy := maps.Clone(palette)
-	key := figraCacheKey{dsl: dsl, theme: figraTheme(dark), paletteKey: canonicalPaletteKey(palCopy)}
-	if cached, ok := figraCache.get(key); ok {
+func (l *asyncRenderLane[K, V]) enqueue(key K, onDone func(V), render func() V) (V, bool, func()) {
+	if cached, ok := l.cache.get(key); ok {
 		return cached, true, nil
 	}
-
-	q := renderQueue
+	q := l.queue
 	q.start()
+
 	q.mu.Lock()
-	if cached, ok := figraCache.get(key); ok {
+	if cached, ok := l.cache.get(key); ok {
 		q.mu.Unlock()
 		return cached, true, nil
 	}
-	w := &figraWaiter{fn: onDone}
-	q.figraWaiters[key] = append(q.figraWaiters[key], w)
-	if !q.inFlightFigra[key] && len(q.figraWaiters[key]) == 1 {
-		q.queue = append(q.queue, renderTask{
-			kind:     taskFigra,
-			figraKey: key,
-			dsl:      dsl,
-			dark:     dark,
-			palette:  palCopy,
+	w := &asyncWaiter[V]{fn: onDone}
+	l.waiters[key] = append(l.waiters[key], w)
+	if !l.inFlight[key] && len(l.waiters[key]) == 1 {
+		q.queue = append(q.queue, func() {
+			l.runLocked(key, render)
 		})
 		q.cond.Signal()
 	}
@@ -215,24 +134,22 @@ func RenderFigraAsync(dsl string, dark bool, palette map[string]string, onDone f
 			return
 		}
 		q.mu.Lock()
-		list := q.figraWaiters[key]
+		list := l.waiters[key]
 		if idx := slices.Index(list, w); idx >= 0 {
 			list = slices.Delete(list, idx, idx+1)
 			if len(list) == 0 {
-				delete(q.figraWaiters, key)
+				delete(l.waiters, key)
 			} else {
-				q.figraWaiters[key] = list
+				l.waiters[key] = list
 			}
 		}
 		q.mu.Unlock()
 	}
-	return FigraRender{}, false, cancel
+	var zero V
+	return zero, false, cancel
 }
 
-// WaitRenderQueueIdle blocks until the background render queue has no queued or
-// in-flight tasks, or until ctx is canceled.
-func WaitRenderQueueIdle(ctx context.Context) error {
-	q := renderQueue
+func (q *asyncRenderQueue) waitIdle(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() {
 		q.mu.Lock()
 		q.cond.Broadcast()
@@ -242,13 +159,39 @@ func WaitRenderQueueIdle(ctx context.Context) error {
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for len(q.queue) > 0 || len(q.inFlightMath) > 0 || len(q.inFlightFigra) > 0 {
+	for len(q.queue) > 0 || q.inFlight > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		q.cond.Wait()
 	}
 	return nil
+}
+
+// RenderMathAsync returns the cached layout immediately on hit, or schedules a
+// deduplicated background render on miss. The returned cancel function suppresses
+// onDone and skips WASM execution if all waiters cancel before work starts.
+func RenderMathAsync(latex string, displayMode bool, fontSize float32, onDone func(MathLayout)) (MathLayout, bool, func()) {
+	key := mathCacheKey{latex: latex, displayMode: displayMode, fontSizeQ: quantizeFontSize(fontSize)}
+	return renderQueue.math.enqueue(key, onDone, func() MathLayout {
+		return RenderMath(key.latex, key.displayMode, float32(key.fontSizeQ)/10.0)
+	})
+}
+
+// RenderFigraAsync returns the cached Figra render immediately on hit, or schedules a
+// deduplicated background render on miss. palette is cloned before enqueuing.
+func RenderFigraAsync(dsl string, dark bool, palette map[string]string, onDone func(FigraRender)) (FigraRender, bool, func()) {
+	palCopy := maps.Clone(palette)
+	key := figraCacheKey{dsl: dsl, theme: figraTheme(dark), paletteKey: canonicalPaletteKey(palCopy)}
+	return renderQueue.figra.enqueue(key, onDone, func() FigraRender {
+		return RenderFigra(dsl, dark, palCopy)
+	})
+}
+
+// WaitRenderQueueIdle blocks until the background render queue has no queued or
+// in-flight tasks, or until ctx is canceled.
+func WaitRenderQueueIdle(ctx context.Context) error {
+	return renderQueue.waitIdle(ctx)
 }
 
 type sessionOpKind uint8
@@ -262,7 +205,6 @@ const (
 	opZoom
 	opPan
 	opOrbit
-	opDragPoint
 	opPointerDown
 	opPointerMove
 	opPointerUp
@@ -403,10 +345,6 @@ func (w *SessionWorker) run() {
 			if sess != nil {
 				w.emit(sess.Orbit(op.dx, op.dy), false)
 			}
-		case opDragPoint:
-			if sess != nil {
-				w.emit(sess.DragPoint(op.id, op.x, op.y), false)
-			}
 		case opPointerDown:
 			dragMode = 0
 			dragPtID = ""
@@ -482,7 +420,7 @@ func (w *SessionWorker) enqueue(op sessionOp) {
 		for len(w.ops) > 0 {
 			tail := w.ops[len(w.ops)-1].kind
 			switch tail {
-			case opPan, opOrbit, opZoom, opDragPoint, opPointerMove, opSetParam, opSetStep:
+			case opPan, opOrbit, opZoom, opPointerMove, opSetParam, opSetStep:
 				w.ops[len(w.ops)-1] = sessionOp{}
 				w.ops = w.ops[:len(w.ops)-1]
 			default:
@@ -510,12 +448,6 @@ func (w *SessionWorker) enqueue(op sessionOp) {
 		if n > 0 && w.ops[n-1].kind == opOrbit {
 			w.ops[n-1].dx += op.dx
 			w.ops[n-1].dy += op.dy
-			return
-		}
-	case opDragPoint:
-		if n > 0 && w.ops[n-1].kind == opDragPoint && w.ops[n-1].id == op.id {
-			w.ops[n-1].x = op.x
-			w.ops[n-1].y = op.y
 			return
 		}
 	case opPointerMove:
@@ -571,10 +503,6 @@ func (w *SessionWorker) Pan(dx, dy float64) {
 
 func (w *SessionWorker) Orbit(dx, dy float64) {
 	w.enqueue(sessionOp{kind: opOrbit, dx: dx, dy: dy})
-}
-
-func (w *SessionWorker) DragPoint(id string, x, y float64) {
-	w.enqueue(sessionOp{kind: opDragPoint, id: id, x: x, y: y})
 }
 
 func (w *SessionWorker) PointerDown(has3D, hasInteractivePoints bool, figX, figY, radiusPx float64) {
