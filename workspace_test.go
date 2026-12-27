@@ -367,6 +367,43 @@ func TestAppMenuSyncAndTaskProgressBar(t *testing.T) {
 	app.busy = false
 	app.notify()
 
+	// Active image or Figra preview disables Settings and Check for Updates in the menu bar.
+	app.preview = "preview.png"
+	app.notify()
+	if refs.prefs.IsEnabled() || refs.checkUpdate.IsEnabled() {
+		t.Fatalf("expected prefs and checkUpdate disabled during image preview: prefs=%v checkUpdate=%v",
+			refs.prefs.IsEnabled(), refs.checkUpdate.IsEnabled())
+	}
+	refs.prefs.Click(refs.prefs, nil)
+	refs.checkUpdate.Click(refs.checkUpdate, nil)
+	if app.preferencesOpen {
+		t.Fatal("expected menu clicks during image preview not to open Settings")
+	}
+	app.preview = ""
+	app.notify()
+	if !refs.prefs.IsEnabled() || !refs.checkUpdate.IsEnabled() {
+		t.Fatalf("expected prefs and checkUpdate re-enabled after closing image preview: prefs=%v checkUpdate=%v",
+			refs.prefs.IsEnabled(), refs.checkUpdate.IsEnabled())
+	}
+
+	app.figraPreview = "figra-spec"
+	app.notify()
+	if refs.prefs.IsEnabled() || refs.checkUpdate.IsEnabled() {
+		t.Fatalf("expected prefs and checkUpdate disabled during Figra preview: prefs=%v checkUpdate=%v",
+			refs.prefs.IsEnabled(), refs.checkUpdate.IsEnabled())
+	}
+	refs.prefs.Click(refs.prefs, nil)
+	refs.checkUpdate.Click(refs.checkUpdate, nil)
+	if app.preferencesOpen {
+		t.Fatal("expected menu clicks during Figra preview not to open Settings")
+	}
+	app.figraPreview = ""
+	app.notify()
+	if !refs.prefs.IsEnabled() || !refs.checkUpdate.IsEnabled() {
+		t.Fatalf("expected prefs and checkUpdate re-enabled after closing Figra preview: prefs=%v checkUpdate=%v",
+			refs.prefs.IsEnabled(), refs.checkUpdate.IsEnabled())
+	}
+
 	// Taskbar / Dock progress coordinator: priority, deduplication, and cleanup.
 	var emitted []mygo.ProgressBar
 	app.taskProgress.setFn = func(p mygo.ProgressBar) {

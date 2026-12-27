@@ -95,6 +95,10 @@ type workspace struct {
 	mediaDimsRev                   uint64
 	layoutCache                    mindmapLayoutCache
 	minimapBuilds                  uint64
+	cardActionBarMounts            uint64
+	lassoMenuMounts                uint64
+	graphMounts                    uint64
+	outlineViewMounts              uint64
 	measureCache                   map[cardMeasureKey]cardMeasure
 	measureCacheByRef              map[string][]cardMeasureKey
 	measureCacheTreeID             uint64
@@ -187,6 +191,7 @@ type workspace struct {
 	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
 	writeClipboardFn    func(string)
 	onSearchSubtitle    func(id string)
+	onParentCandidates  func(noteID string)
 	renderPDFFn         func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
 	searchPDFFn         func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
 
@@ -885,6 +890,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 		a.preview = ""
 		a.figraPreview = ""
 		a.tree = noteTree{}
+		a.invalidateReciteCache()
 		a.loadDrawing("")
 		a.resetPDF(nil)
 		a.page = browse
@@ -893,6 +899,7 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 	book := a.books[i]
 	a.bookChoice = book.ID
 	a.tree = buildTree(book)
+	a.invalidateReciteCache()
 	if a.bookID != book.ID {
 		prevSelected := a.selected
 		prevTrail := a.activeTrail
@@ -953,6 +960,7 @@ func (a *workspace) replaceBook(book notebook.Book) {
 	if a.bookID == book.ID {
 		a.bookChoice = book.ID
 		a.tree = buildTree(book)
+		a.invalidateReciteCache()
 	}
 }
 
@@ -973,6 +981,7 @@ func (a *workspace) toggleReciteMode() {
 	if !a.reciteMode {
 		a.revealedMasks = nil
 		a.revealedNotes = nil
+		a.invalidateReciteCache()
 	}
 	a.revealRev++
 	hapticSelection()
@@ -993,6 +1002,19 @@ func (a *workspace) setMaskRevealed(key string, revealed bool) {
 	}
 	if changed {
 		a.revealRev++
+		if a.reciteCache.ready {
+			if a.reciteCache.key == a.currentReciteScopeKey() {
+				if _, ok := a.reciteCache.masks[key]; ok {
+					if revealed {
+						a.reciteCache.revealed++
+					} else {
+						a.reciteCache.revealed--
+					}
+				}
+			} else {
+				a.invalidateReciteCache()
+			}
+		}
 	}
 }
 
@@ -1010,6 +1032,19 @@ func (a *workspace) setNoteRevealed(id string, revealed bool) {
 	}
 	if changed {
 		a.revealRev++
+		if a.reciteCache.ready {
+			if a.reciteCache.key == a.currentReciteScopeKey() {
+				if _, ok := a.reciteCache.notes[id]; ok {
+					if revealed {
+						a.reciteCache.revealed++
+					} else {
+						a.reciteCache.revealed--
+					}
+				}
+			} else {
+				a.invalidateReciteCache()
+			}
+		}
 	}
 }
 
@@ -1105,45 +1140,77 @@ type reciteProgressKey struct {
 	revealRev uint64
 }
 
+type reciteScopeKey struct {
+	treeID uint64
+	scope  string
+	mode   workspaceMode
+	pdfDoc string
+}
+
 type reciteProgressCache struct {
 	ready    bool
-	key      reciteProgressKey
+	key      reciteScopeKey
+	notes    map[string]struct{}
+	masks    map[string]struct{}
 	revealed int
 	total    int
 }
 
-func (a *workspace) reciteProgress() (revealed, total int) {
+func (a *workspace) invalidateReciteCache() {
+	a.reciteCache = reciteProgressCache{}
+}
+
+func (a *workspace) currentReciteScopeKey() reciteScopeKey {
 	pdfDoc := ""
 	if a.mode != canvasMode {
 		pdfDoc = a.pdf.document
 	}
-	key := reciteProgressKey{
-		treeID:    a.tree.id,
-		scope:     a.scope,
-		mode:      a.mode,
-		pdfDoc:    pdfDoc,
-		revealRev: a.revealRev,
+	return reciteScopeKey{
+		treeID: a.tree.id,
+		scope:  a.scope,
+		mode:   a.mode,
+		pdfDoc: pdfDoc,
 	}
+}
+
+func (a *workspace) reciteProgress() (revealed, total int) {
+	key := a.currentReciteScopeKey()
 	if a.reciteCache.ready && a.reciteCache.key == key {
 		return a.reciteCache.revealed, a.reciteCache.total
 	}
 	includeNotes := a.mode != pdfMode
 	includeMasks := a.mode != canvasMode
-	for _, n := range a.reciteScopeNotes() {
+	scopeNotes := a.reciteScopeNotes()
+	var notes map[string]struct{}
+	if includeNotes {
+		notes = make(map[string]struct{}, len(scopeNotes))
+	}
+	var masks map[string]struct{}
+	if includeMasks {
+		masks = make(map[string]struct{})
+	}
+	for _, n := range scopeNotes {
 		if includeNotes && isNoteMaskable(n) {
-			total++
-			if a.revealedNotes[n.ID] {
-				revealed++
+			if _, dup := notes[n.ID]; !dup {
+				notes[n.ID] = struct{}{}
+				total++
+				if a.revealedNotes[n.ID] {
+					revealed++
+				}
 			}
 		}
-		if includeMasks && a.noteMatchesPDFDoc(n, pdfDoc) {
+		if includeMasks && a.noteMatchesPDFDoc(n, key.pdfDoc) {
 			for mi, mr := range n.MaskRects {
 				if mr.Page <= 0 {
 					continue
 				}
-				total++
-				if len(a.revealedMasks) > 0 && a.revealedMasks[fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)] {
-					revealed++
+				mk := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
+				if _, dup := masks[mk]; !dup {
+					masks[mk] = struct{}{}
+					total++
+					if len(a.revealedMasks) > 0 && a.revealedMasks[mk] {
+						revealed++
+					}
 				}
 			}
 		}
@@ -1151,6 +1218,8 @@ func (a *workspace) reciteProgress() (revealed, total int) {
 	a.reciteCache = reciteProgressCache{
 		ready:    true,
 		key:      key,
+		notes:    notes,
+		masks:    masks,
 		revealed: revealed,
 		total:    total,
 	}
@@ -1160,35 +1229,56 @@ func (a *workspace) reciteProgress() (revealed, total int) {
 func (a *workspace) resetReciteProgress() {
 	includeNotes := a.mode != pdfMode
 	includeMasks := a.mode != canvasMode
-	pdfDoc := ""
-	if a.mode != canvasMode {
-		pdfDoc = a.pdf.document
-	}
+	key := a.currentReciteScopeKey()
 	scoped := a.scope != "" && a.mode != pdfMode
 	if scoped {
 		_, scoped = a.tree.notes[a.scope]
 	}
-	if !scoped && (len(a.tree.book.Documents) <= 1 || !includeMasks) {
-		if includeNotes {
-			a.revealedNotes = nil
-		}
-		if includeMasks {
-			a.revealedMasks = nil
-		}
-	} else {
-		for _, n := range a.reciteScopeNotes() {
-			if includeNotes && len(a.revealedNotes) > 0 {
-				delete(a.revealedNotes, n.ID)
+	if a.reciteCache.ready && a.reciteCache.key == key {
+		if !scoped && (len(a.tree.book.Documents) <= 1 || !includeMasks) {
+			if includeNotes {
+				a.revealedNotes = nil
 			}
-			if includeMasks && len(a.revealedMasks) > 0 && a.noteMatchesPDFDoc(n, pdfDoc) {
-				for mi, mr := range n.MaskRects {
-					if mr.Page <= 0 {
-						continue
-					}
-					delete(a.revealedMasks, fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi))
+			if includeMasks {
+				a.revealedMasks = nil
+			}
+		} else {
+			if includeNotes && len(a.revealedNotes) > 0 {
+				for id := range a.reciteCache.notes {
+					delete(a.revealedNotes, id)
+				}
+			}
+			if includeMasks && len(a.revealedMasks) > 0 {
+				for mk := range a.reciteCache.masks {
+					delete(a.revealedMasks, mk)
 				}
 			}
 		}
+		a.reciteCache.revealed = 0
+	} else {
+		if !scoped && (len(a.tree.book.Documents) <= 1 || !includeMasks) {
+			if includeNotes {
+				a.revealedNotes = nil
+			}
+			if includeMasks {
+				a.revealedMasks = nil
+			}
+		} else {
+			for _, n := range a.reciteScopeNotes() {
+				if includeNotes && len(a.revealedNotes) > 0 {
+					delete(a.revealedNotes, n.ID)
+				}
+				if includeMasks && len(a.revealedMasks) > 0 && a.noteMatchesPDFDoc(n, key.pdfDoc) {
+					for mi, mr := range n.MaskRects {
+						if mr.Page <= 0 {
+							continue
+						}
+						delete(a.revealedMasks, fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi))
+					}
+				}
+			}
+		}
+		a.invalidateReciteCache()
 	}
 	a.revealRev++
 	hapticSelection()
@@ -1198,29 +1288,41 @@ func (a *workspace) resetReciteProgress() {
 func (a *workspace) revealAllRecite() {
 	includeNotes := a.mode != pdfMode
 	includeMasks := a.mode != canvasMode
-	pdfDoc := ""
-	if a.mode != canvasMode {
-		pdfDoc = a.pdf.document
-	}
 	if includeNotes && a.revealedNotes == nil {
 		a.revealedNotes = make(map[string]bool)
 	}
 	if includeMasks && a.revealedMasks == nil {
 		a.revealedMasks = make(map[string]bool)
 	}
-	for _, n := range a.reciteScopeNotes() {
-		if includeNotes && isNoteMaskable(n) {
-			a.revealedNotes[n.ID] = true
-		}
-		if includeMasks && a.noteMatchesPDFDoc(n, pdfDoc) {
-			for mi, mr := range n.MaskRects {
-				if mr.Page <= 0 {
-					continue
-				}
-				key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
-				a.revealedMasks[key] = true
+	key := a.currentReciteScopeKey()
+	if a.reciteCache.ready && a.reciteCache.key == key {
+		if includeNotes {
+			for id := range a.reciteCache.notes {
+				a.revealedNotes[id] = true
 			}
 		}
+		if includeMasks {
+			for mk := range a.reciteCache.masks {
+				a.revealedMasks[mk] = true
+			}
+		}
+		a.reciteCache.revealed = a.reciteCache.total
+	} else {
+		for _, n := range a.reciteScopeNotes() {
+			if includeNotes && isNoteMaskable(n) {
+				a.revealedNotes[n.ID] = true
+			}
+			if includeMasks && a.noteMatchesPDFDoc(n, key.pdfDoc) {
+				for mi, mr := range n.MaskRects {
+					if mr.Page <= 0 {
+						continue
+					}
+					key := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
+					a.revealedMasks[key] = true
+				}
+			}
+		}
+		a.invalidateReciteCache()
 	}
 	a.revealRev++
 	hapticSelection()
@@ -1690,14 +1792,14 @@ func (a *workspace) flushPendingWrites() error {
 	return nil
 }
 
-func (a *workspace) handleWindowClose(quitting bool) bool {
-	if quitting {
+func (a *workspace) handleExit(force bool, intent exitIntent) bool {
+	if force {
 		_ = a.flushPendingWrites()
 		return false
 	}
 	if a.editing() && a.editorDirty() {
 		if !a.discardPrompt {
-			a.pendingExit = exitCloseWindow
+			a.pendingExit = intent
 			a.discardPrompt = true
 			a.discardShakeRun++
 			a.focusWindow()
@@ -1716,30 +1818,12 @@ func (a *workspace) handleWindowClose(quitting bool) bool {
 	return false
 }
 
+func (a *workspace) handleWindowClose(quitting bool) bool {
+	return a.handleExit(quitting, exitCloseWindow)
+}
+
 func (a *workspace) handleBeforeQuit(sessionEnding bool) bool {
-	if sessionEnding {
-		_ = a.flushPendingWrites()
-		return false
-	}
-	if a.editing() && a.editorDirty() {
-		if !a.discardPrompt {
-			a.pendingExit = exitQuitApp
-			a.discardPrompt = true
-			a.discardShakeRun++
-			a.focusWindow()
-			a.notify()
-			return true
-		}
-		a.editMode = editNone
-		a.draftTagQuery = ""
-		a.discardPrompt = false
-		a.pendingExit = exitNone
-		a.syncDocumentEdited()
-	} else {
-		a.pendingExit = exitNone
-	}
-	_ = a.flushPendingWrites()
-	return false
+	return a.handleExit(sessionEnding, exitQuitApp)
 }
 
 func (a *workspace) continueEditing() {
@@ -1854,23 +1938,12 @@ func (a *workspace) postUIUpdate(fn func()) bool {
 }
 
 func (a *workspace) updateUI(fn func()) {
-	a.importMu.Lock()
-	win := a.win
-	post := a.postUI
-	a.importMu.Unlock()
-	run := func() {
+	a.postUIUpdate(func() {
 		if fn != nil {
 			fn()
 		}
 		a.notifyAll()
-	}
-	if win != nil {
-		win.Update(run)
-		return
-	}
-	if post != nil {
-		post(run)
-	}
+	})
 }
 
 type savedWorkspaceState struct {
