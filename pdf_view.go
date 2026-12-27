@@ -781,10 +781,14 @@ func hoverPressSurfaceAttrs(p palette, active bool, baseBg, baseBorder, activeBg
 }
 
 func (a *workspace) zoomControl(p palette, scaleFn func() float32, action func(float32), setAbs func(float32)) {
-	a.zoomControlWithLabels(p, scaleFn, "", "", 10, 300, action, setAbs)
+	a.zoomControlWithLabels(p, scaleFn, "", "", 10, 300, func() bool {
+		a.trackUI()
+		a.trackPDF()
+		return a.zoomShortcutTarget() == zoomTargetCanvas
+	}, action, setAbs)
 }
 
-func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, keyPrefix, suffix string, minPct, maxPct float64, action func(float32), setAbs func(float32)) {
+func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, keyPrefix, suffix string, minPct, maxPct float64, showShortcuts func() bool, action func(float32), setAbs func(float32)) {
 	touch := a.touchUI()
 	rowH, btnSz, pctW, icSz, fontSz := float32(32), float32(26), float32(46), float32(13.5), float32(11.5)
 	if touch {
@@ -820,18 +824,22 @@ func (a *workspace) zoomControlWithLabels(p palette, scaleFn func() float32, key
 		}
 
 		zoomTip := func(base, scID string) func() string {
-			if suffix != "" && a.mode != pdfMode {
-				return func() string { return base }
+			withShortcut := a.tooltipFuncWithShortcutID(base, scID)
+			return func() string {
+				if showShortcuts != nil && showShortcuts() {
+					return withShortcut()
+				}
+				return base
 			}
-			return a.tooltipFuncWithShortcutID(base, scID)
 		}
 		zoomBtn("zoom-out", icMinus, "缩小"+suffix, zoomTip("缩小"+suffix, scZoomOut), func() bool {
 			return int(scaleFn()*100+.5) <= int(minPct)
 		}, func() { action(1 / 1.18) })
 		resetLabel := "重置为 100%" + suffix
+		resetWithShortcut := a.tooltipFuncWithShortcutID(resetLabel, scZoomReset)
 		resetTip := func() string {
-			if suffix == "" {
-				return a.tooltipFuncWithShortcutID(resetLabel, scZoomReset)() + " · 左右拖动调节"
+			if showShortcuts != nil && showShortcuts() {
+				return resetWithShortcut() + " · 左右拖动调节"
 			}
 			return resetLabel + " · 左右拖动调节"
 		}
@@ -1279,9 +1287,7 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 								ui.Text(msg).Style(s.TextColor(p.danger), s.FontSize(13), s.LineHeight(1.5), s.Align(s.Center), s.Justify(s.Center))
 								pillButton(p, "重新加载", icUpdateRefresh, true, false, func() {
 									delete(a.pdf.cache, ref)
-									if a.pdf.foreground != nil && *a.pdf.foreground == ref {
-										a.pdf.foreground = nil
-									}
+									a.cancelPDFForeground()
 									_ = a.loadPDFPage(ref, pdfVisible, p.dark && a.settings.PDFNight, renderSide)
 									a.notifyPDF()
 								})
@@ -1656,7 +1662,11 @@ func (a *workspace) pdfNavigation(p palette, barMemo *ui.Memo[pdfNavLayout], wid
 				a.zoomControlWithLabels(p, func() float32 {
 					a.trackPDF()
 					return max(1, a.pdf.zoom)
-				}, "pdf-", " PDF", 100, 400, a.zoomPDF, a.setPDFZoom)
+				}, "pdf-", " PDF", 100, 400, func() bool {
+					a.trackUI()
+					a.trackPDF()
+					return a.zoomShortcutTarget() == zoomTargetPDF
+				}, a.zoomPDF, a.setPDFZoom)
 			}
 			if k.layout.showOverflow {
 				overflowOpen := ui.NewSignal(false)
@@ -2121,13 +2131,17 @@ func (a *workspace) pdfThumbList(p palette, key string, listWFn, listHFn func() 
 				if active {
 					numColor = p.accent
 				}
+				thumbPaper := p.mediaPaper
+				if k.dark {
+					thumbPaper = p.pdfNightPaper
+				}
 				ui.ButtonBase().Key(fmt.Sprintf("thumb-%d", pageIdx)).Style(
 					s.Width(s.Fill), s.Height(itemH), s.NoShrink(true), s.Padding(4), s.Radius(8),
 					s.BorderWidth(1.5),
 					hoverPressSurfaceAttrs(p, active, p.canvas, p.rule, p.selectedBg, p.accent),
 				).Label(fmt.Sprintf("第 %d 页", pageIdx+1)).OnClick(func() { onSelect(pageIdx) }).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(3)).Children(func() {
-						ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Radius(5), s.Overflow(s.Clip), s.Background(p.mediaPaper), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Radius(5), s.Overflow(s.Clip), s.Background(thumbPaper), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							if ready && thumb.err == nil && thumb.light != nil {
 								img := thumb.light
 								if k.dark && thumb.night != nil {
@@ -2600,7 +2614,7 @@ func (a *workspace) pdfHighlights(paint *ui.Painter, p palette, original ui.Rect
 				}
 				maskKey := fmt.Sprintf("%s:%d:%d", n.ID, mr.Page, mi)
 				revealed := a.revealedMasks[maskKey]
-				prog, active := a.maskFades.progress(maskKey, paint.Now(), animFade.Duration)
+				prog, active := a.maskFades.progress(maskKey, paint.Now(), animFade.Duration, paint.Preferences().ReduceMotion)
 				if active {
 					paint.RepaintNext()
 				}
