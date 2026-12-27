@@ -248,9 +248,8 @@ func (s *pdfDaemonSlot) request(ctx context.Context, renderer string, args []str
 }
 
 type pdfDaemonPool struct {
-	slots   []*pdfDaemonSlot
-	free    chan *pdfDaemonSlot
-	idleTTL time.Duration
+	slots []*pdfDaemonSlot
+	free  chan *pdfDaemonSlot
 }
 
 func newPDFDaemonPool(size int, idleTTL time.Duration) *pdfDaemonPool {
@@ -258,9 +257,8 @@ func newPDFDaemonPool(size int, idleTTL time.Duration) *pdfDaemonPool {
 		size = 1
 	}
 	p := &pdfDaemonPool{
-		slots:   make([]*pdfDaemonSlot, size),
-		free:    make(chan *pdfDaemonSlot, size),
-		idleTTL: idleTTL,
+		slots: make([]*pdfDaemonSlot, size),
+		free:  make(chan *pdfDaemonSlot, size),
 	}
 	for i := range p.slots {
 		slot := &pdfDaemonSlot{idleTTL: idleTTL}

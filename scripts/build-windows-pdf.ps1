@@ -11,7 +11,7 @@ New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <AssemblyName>mgnote-pdf</AssemblyName>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>
@@ -25,4 +25,7 @@ New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 "@ | Set-Content -Path (Join-Path $TmpDir "mgnote-pdf.csproj") -Encoding UTF8
 
 dotnet publish (Join-Path $TmpDir "mgnote-pdf.csproj") -c Release -r win-x64 -o $OutDir
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
 Write-Host "Built $OutDir\mgnote-pdf.exe"
