@@ -522,12 +522,18 @@ func TestPDFForegroundIndependentFromBackground(t *testing.T) {
 
 	fgStarted := make(chan struct{})
 	fgRelease := make(chan struct{})
+	var fgCalls atomic.Int32
+	var fgCanceled atomic.Bool
 	var bgStarted atomic.Int32
 	bgDone := make(chan int, 2)
-	app.renderPDFFn = func(_ context.Context, _ string, page, side int, background bool) (renderedPDFPage, error) {
+	app.renderPDFFn = func(ctx context.Context, _ string, page, side int, background bool) (renderedPDFPage, error) {
 		if !background {
+			fgCalls.Add(1)
 			close(fgStarted)
 			<-fgRelease
+			if ctx.Err() != nil {
+				fgCanceled.Store(true)
+			}
 		} else {
 			bgStarted.Add(1)
 			bgDone <- page
@@ -544,9 +550,12 @@ func TestPDFForegroundIndependentFromBackground(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-fgStarted
-	// Duplicate foreground render must remain gated.
-	if err := app.loadPDFPage(pageRef{doc.ID, 1}, pdfVisible, false, 1024); err != nil {
+	// Duplicate foreground render for the same page must remain gated without cancelling.
+	if err := app.loadPDFPage(pageRef{doc.ID, 0}, pdfVisible, false, 1024); err != nil {
 		t.Fatal(err)
+	}
+	if fgCalls.Load() != 1 {
+		t.Fatalf("expected duplicate foreground render to be gated, got %d calls", fgCalls.Load())
 	}
 	// Background thumbnail and upgrade must start & finish while foreground is blocked.
 	if err := app.loadPDFPage(pageRef{doc.ID, 2}, pdfThumbnail, false, 160); err != nil {
@@ -569,6 +578,9 @@ func TestPDFForegroundIndependentFromBackground(t *testing.T) {
 	for range 3 {
 		fn := <-posted
 		fn()
+	}
+	if fgCanceled.Load() {
+		t.Fatal("duplicate same-page foreground request unexpectedly cancelled active render")
 	}
 
 	// Verify eviction limits remain 3 for full pages and 24 for thumbnails.
@@ -879,4 +891,367 @@ func TestLookupPDFHelperBinaryPrecedence(t *testing.T) {
 	if got := lookupPDFHelperBinary("", "", subdir, binaryName); got != candidateRel {
 		t.Fatalf("empty resourcesRoot: got %q, want %q", got, candidateRel)
 	}
+}
+
+func newTestPDFWorkspace(tb testing.TB, docIDs ...string) (*workspace, chan func()) {
+	tb.Helper()
+	dataDir := tb.TempDir()
+	store := notebook.NewStore(dataDir)
+	if err := os.MkdirAll(filepath.Join(dataDir, "documents"), 0700); err != nil {
+		tb.Fatal(err)
+	}
+	docs := make([]notebook.Document, 0, len(docIDs))
+	for i, id := range docIDs {
+		if err := os.WriteFile(filepath.Join(dataDir, "documents", id+".pdf"), []byte("%PDF-1.4\n"), 0600); err != nil {
+			tb.Fatal(err)
+		}
+		docs = append(docs, notebook.Document{
+			ID:       id,
+			Title:    "doc-" + string(rune('a'+i)) + ".pdf",
+			LastPage: 1,
+		})
+	}
+	app := &workspace{store: store}
+	book := notebook.Book{
+		ID:        "b-fg-cancel",
+		Title:     "前台取消测试",
+		Documents: docs,
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "笔记"}},
+	}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	posted := make(chan func(), 64)
+	app.postUI = func(fn func()) { posted <- fn }
+	return app, posted
+}
+
+func TestPDFForegroundCancelOnNavigationAndLifecycle(t *testing.T) {
+	docA := strings.Repeat("d", 64)
+	docB := strings.Repeat("e", 64)
+	app, posted := newTestPDFWorkspace(t, docA, docB)
+
+	type renderCall struct {
+		ctx  context.Context
+		page int
+		bg   bool
+		done chan struct{}
+	}
+	calls := make(chan renderCall, 16)
+	var staleReturnNil atomic.Bool
+	app.renderPDFFn = func(ctx context.Context, _ string, page, side int, background bool) (renderedPDFPage, error) {
+		done := make(chan struct{})
+		calls <- renderCall{ctx: ctx, page: page, bg: background, done: done}
+		<-done
+		if ctx.Err() != nil && !staleReturnNil.Load() {
+			return renderedPDFPage{count: 999}, ctx.Err()
+		}
+		return renderedPDFPage{
+			light:  ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 16, 20))),
+			count:  20 + page,
+			side:   side,
+			aspect: 1.25,
+		}, nil
+	}
+
+	waitCall := func(wantPage int, wantBG bool) renderCall {
+		t.Helper()
+		select {
+		case c := <-calls:
+			if c.page != wantPage || c.bg != wantBG {
+				t.Fatalf("got render call (page=%d, bg=%v), want (page=%d, bg=%v)", c.page, c.bg, wantPage, wantBG)
+			}
+			return c
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for render call (page=%d, bg=%v)", wantPage, wantBG)
+			return renderCall{}
+		}
+	}
+	drainOne := func() {
+		t.Helper()
+		select {
+		case fn := <-posted:
+			fn()
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for postUI callback")
+		}
+	}
+
+	// 1. Turning to a new page supersedes the active foreground render via loadPDFPage.
+	app.pdf.counts = map[string]int{docA: 25}
+	if err := app.loadPDFPage(pageRef{docA, 0}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	c0 := waitCall(0, false)
+
+	// Same-page re-render returns early without cancelling active ctx.
+	if err := app.loadPDFPage(pageRef{docA, 0}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if c0.ctx.Err() != nil {
+		t.Fatalf("same-page loadPDFPage cancelled active ctx: %v", c0.ctx.Err())
+	}
+
+	// Different page cancels c0 immediately and launches page 1.
+	if err := app.loadPDFPage(pageRef{docA, 1}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c0.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected page 0 ctx to be cancelled when superseded by page 1")
+	}
+	c1 := waitCall(1, false)
+	if app.pdf.foreground == nil || *app.pdf.foreground != (pageRef{docA, 1}) {
+		t.Fatalf("expected foreground to point to page 1, got %v", app.pdf.foreground)
+	}
+
+	// Release cancelled page 0 first: it must NOT clear page 1's foreground, cache context.Canceled, or overwrite counts.
+	close(c0.done)
+	drainOne()
+	if app.pdf.foreground == nil || *app.pdf.foreground != (pageRef{docA, 1}) {
+		t.Fatalf("cancelled page 0 cleared newer foreground: %v", app.pdf.foreground)
+	}
+	if _, cached := app.pdf.cache[pageRef{docA, 0}]; cached {
+		t.Fatalf("cancelled page 0 must not be written into cache: %+v", app.pdf.cache[pageRef{docA, 0}])
+	}
+	if got := app.pdf.counts[docA]; got != 25 {
+		t.Fatalf("cancelled page 0 overwrote counts: got %d, want 25", got)
+	}
+
+	// Complete page 1 normally.
+	close(c1.done)
+	drainOne()
+	if app.pdf.foreground != nil {
+		t.Fatalf("expected foreground cleared after page 1 completion, got %v", app.pdf.foreground)
+	}
+	if pg, ok := app.pdf.cache[pageRef{docA, 1}]; !ok || pg.err != nil || pg.light == nil {
+		t.Fatalf("expected page 1 cached cleanly, got ok=%v page=%+v", ok, pg)
+	}
+
+	// 2. Late nil-error completion from a cancelled foreground render must also be ignored.
+	staleReturnNil.Store(true)
+	if err := app.loadPDFPage(pageRef{docA, 2}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	c2 := waitCall(2, false)
+	app.setPDFPage(3) // setPDFPage cancels page 2 immediately.
+	select {
+	case <-c2.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected setPDFPage to cancel active foreground render for another page")
+	}
+	if app.pdf.foreground != nil {
+		t.Fatalf("expected setPDFPage to clear stale foreground, got %v", app.pdf.foreground)
+	}
+	if err := app.loadPDFPage(pageRef{docA, 3}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	c3 := waitCall(3, false)
+	close(c2.done)
+	drainOne()
+	if app.pdf.foreground == nil || *app.pdf.foreground != (pageRef{docA, 3}) {
+		t.Fatalf("late nil completion cleared newer foreground: %v", app.pdf.foreground)
+	}
+	if _, cached := app.pdf.cache[pageRef{docA, 2}]; cached {
+		t.Fatal("late nil completion from superseded page 2 must not be cached")
+	}
+	close(c3.done)
+	drainOne()
+	staleReturnNil.Store(false)
+
+	// 3. Switching to a page already queued in pdfPrefetch must still cancel stale foreground render.
+	if err := app.loadPDFPage(pageRef{docA, 4}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	c4 := waitCall(4, false)
+	if err := app.loadPDFPage(pageRef{docA, 5}, pdfPrefetch, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	c5bg := waitCall(5, true)
+	if err := app.loadPDFPage(pageRef{docA, 5}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c4.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected switching to a prefetched page to cancel stale foreground render")
+	}
+	if app.pdf.foreground != nil {
+		t.Fatalf("expected foreground cleared when returning early for prefetched page, got %v", app.pdf.foreground)
+	}
+	close(c4.done)
+	close(c5bg.done)
+	drainOne()
+	drainOne()
+
+	// 4. setPDFDocument cancels active foreground render.
+	if err := app.loadPDFPage(pageRef{docA, 6}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	c6 := waitCall(6, false)
+	app.setPDFDocument(docB)
+	select {
+	case <-c6.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected setPDFDocument to cancel active foreground render")
+	}
+	close(c6.done)
+	drainOne()
+
+	// 5. resetPDF cancels active foreground render and carries foregroundSeq monotonically.
+	if err := app.loadPDFPage(pageRef{docB, 0}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	c7 := waitCall(0, false)
+	seqBeforeReset := app.pdf.foregroundSeq
+	app.resetPDF(app.tree.book.Documents)
+	select {
+	case <-c7.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected resetPDF to cancel active foreground render")
+	}
+	if app.pdf.foregroundSeq <= seqBeforeReset {
+		t.Fatalf("expected foregroundSeq to increase monotonically across resetPDF: before=%d after=%d", seqBeforeReset, app.pdf.foregroundSeq)
+	}
+	close(c7.done)
+	drainOne()
+
+	// 6. releaseMemoryCaches cancels active foreground render.
+	if err := app.loadPDFPage(pageRef{docA, 7}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	c8 := waitCall(7, false)
+	app.releaseMemoryCaches()
+	select {
+	case <-c8.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected releaseMemoryCaches to cancel active foreground render")
+	}
+	close(c8.done)
+	drainOne()
+
+	// 7. context.Canceled error for an un-superseded foreground render is never cached.
+	app.renderPDFFn = func(_ context.Context, _ string, _, _ int, _ bool) (renderedPDFPage, error) {
+		return renderedPDFPage{count: 55}, context.Canceled
+	}
+	if err := app.loadPDFPage(pageRef{docA, 8}, pdfVisible, false, 1024); err != nil {
+		t.Fatal(err)
+	}
+	drainOne()
+	if _, cached := app.pdf.cache[pageRef{docA, 8}]; cached {
+		t.Fatalf("context.Canceled error must not be cached in p.cache: %+v", app.pdf.cache[pageRef{docA, 8}])
+	}
+	if app.pdf.foreground != nil {
+		t.Fatalf("expected foreground cleared after context.Canceled, got %v", app.pdf.foreground)
+	}
+}
+
+func measureRapidTurnLatency(tb testing.TB, slowDur, fastDur time.Duration, cancelSuperseded bool) time.Duration {
+	tb.Helper()
+	docID := strings.Repeat("f", 64)
+	app, posted := newTestPDFWorkspace(tb, docID)
+
+	page0Started := make(chan struct{})
+	app.renderPDFFn = func(ctx context.Context, _ string, page, side int, _ bool) (renderedPDFPage, error) {
+		dur := fastDur
+		if page == 0 {
+			dur = slowDur
+			close(page0Started)
+		}
+		if cancelSuperseded {
+			select {
+			case <-ctx.Done():
+				return renderedPDFPage{}, ctx.Err()
+			case <-time.After(dur):
+			}
+		} else {
+			time.Sleep(dur)
+		}
+		return renderedPDFPage{
+			light:  ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 16, 20))),
+			count:  10,
+			side:   side,
+			aspect: 1.25,
+		}, nil
+	}
+
+	if err := app.loadPDFPage(pageRef{docID, 0}, pdfVisible, false, 1024); err != nil {
+		tb.Fatal(err)
+	}
+	<-page0Started
+
+	turnStart := time.Now()
+	if cancelSuperseded {
+		app.setPDFPage(1)
+		if err := app.loadPDFPage(pageRef{docID, 1}, pdfVisible, false, 1024); err != nil {
+			tb.Fatal(err)
+		}
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+				if pg, ok := app.pdf.cache[pageRef{docID, 1}]; ok && pg.err == nil && pg.light != nil {
+					return time.Since(turnStart)
+				}
+			case <-time.After(2 * time.Second):
+				tb.Fatal("timed out waiting for target page 1 after cancelling page 0")
+			}
+		}
+	}
+
+	// Simulate pre-fix behavior: page 1 cannot start until page 0 completes.
+	fn := <-posted
+	fn()
+	if err := app.loadPDFPage(pageRef{docID, 1}, pdfVisible, false, 1024); err != nil {
+		tb.Fatal(err)
+	}
+	fn = <-posted
+	fn()
+	if pg, ok := app.pdf.cache[pageRef{docID, 1}]; !ok || pg.err != nil || pg.light == nil {
+		tb.Fatalf("expected target page 1 cached in baseline, got ok=%v page=%+v", ok, pg)
+	}
+	return time.Since(turnStart)
+}
+
+func TestPDFForegroundCancelLatency(t *testing.T) {
+	const (
+		slowDur = 250 * time.Millisecond
+		fastDur = 20 * time.Millisecond
+	)
+	baseline := measureRapidTurnLatency(t, slowDur, fastDur, false)
+	cancelled := measureRapidTurnLatency(t, slowDur, fastDur, true)
+	t.Logf("rapid turn latency: baseline=%v cancelled=%v", baseline, cancelled)
+
+	if baseline < slowDur {
+		t.Fatalf("expected baseline latency >= %v (abandoned render + target), got %v", slowDur, baseline)
+	}
+	if cancelled >= slowDur {
+		t.Fatalf("expected cancelled latency < %v (target render only), got %v", slowDur, cancelled)
+	}
+}
+
+func BenchmarkPDFForegroundTurnLatencyBaseline(b *testing.B) {
+	const (
+		slowDur = 250 * time.Millisecond
+		fastDur = 20 * time.Millisecond
+	)
+	var total time.Duration
+	b.ResetTimer()
+	for range b.N {
+		total += measureRapidTurnLatency(b, slowDur, fastDur, false)
+	}
+	b.ReportMetric(float64(total.Milliseconds())/float64(b.N), "turn_ms/op")
+}
+
+func BenchmarkPDFForegroundTurnLatencyCancelled(b *testing.B) {
+	const (
+		slowDur = 250 * time.Millisecond
+		fastDur = 20 * time.Millisecond
+	)
+	var total time.Duration
+	b.ResetTimer()
+	for range b.N {
+		total += measureRapidTurnLatency(b, slowDur, fastDur, true)
+	}
+	b.ReportMetric(float64(total.Milliseconds())/float64(b.N), "turn_ms/op")
 }

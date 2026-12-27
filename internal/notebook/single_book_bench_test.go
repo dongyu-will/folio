@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -232,4 +233,84 @@ func BenchmarkStartupAndMediaDelete(b *testing.B) {
 			b.StartTimer()
 		}
 	})
+}
+
+func BenchmarkSaveDocumentPage(b *testing.B) {
+	for _, noteCount := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("%d_notes", noteCount), func(b *testing.B) {
+			store := NewStore(b.TempDir())
+			const (
+				bookID = "bench-pdf-hash/topic-pdf"
+				docID  = "bench-doc-1"
+			)
+			notes := make([]Note, 0, noteCount)
+			roots := make([]string, 0, 1)
+			for ni := range noteCount {
+				id := fmt.Sprintf("n%d", ni)
+				n := Note{
+					ID:        id,
+					Title:     fmt.Sprintf("Study Note %d", ni),
+					Body:      fmt.Sprintf("Detailed study body for note %d with formulas, excerpts, and commentary.", ni),
+					Excerpt:   fmt.Sprintf("Highlighted passage for note %d from page %d.", ni, (ni%500)+1),
+					Tags:      []string{"bench", fmt.Sprintf("chapter-%d", ni%10)},
+					CreatedAt: 1700000000 + int64(ni),
+					UpdatedAt: 1700000000 + int64(ni),
+					HighlightRects: []HighlightRect{
+						{Page: (ni % 500) + 1, X: 0.1, Y: 0.2, W: 0.6, H: 0.05},
+					},
+				}
+				if ni == 0 {
+					roots = append(roots, id)
+					children := make([]string, 0, noteCount-1)
+					for ci := 1; ci < noteCount; ci++ {
+						children = append(children, fmt.Sprintf("n%d", ci))
+					}
+					n.Children = children
+				} else {
+					n.ParentID = "n0"
+				}
+				notes = append(notes, n)
+			}
+			book := Book{
+				ID:           bookID,
+				Title:        "Benchmark PDF Notebook",
+				Source:       "bench.marginpkg",
+				MediaVersion: mediaVersion(""),
+				PDFsScanned:  true,
+				Roots:        roots,
+				Notes:        notes,
+				Documents: []Document{
+					{ID: docID, Title: "Textbook.pdf", LastPage: 1},
+				},
+				UpdatedAt: 1700000000,
+			}
+			if err := store.writeAllShards(Library{Books: []Book{book}}, nil); err != nil {
+				b.Fatal(err)
+			}
+			// Warm shard validation cache once to measure steady-state PDF page turns.
+			if err := store.SaveDocumentPage(bookID, docID, 2); err != nil {
+				b.Fatal(err)
+			}
+
+			shardInfo, err := os.Stat(filepath.Join(store.booksDir(), bookFileName(bookID)))
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				page := (i % 500) + 3
+				if err := store.SaveDocumentPage(bookID, docID, page); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			sidecarInfo, err := os.Stat(store.readingStatePath())
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportMetric(float64(sidecarInfo.Size()), "sidecar_B")
+			b.ReportMetric(float64(shardInfo.Size()), "shard_B")
+		})
+	}
 }

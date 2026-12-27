@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -97,7 +98,7 @@ var shortcutCatalog = []shortcutSpec{
 	{
 		ID:         scZoomReset,
 		Label:      "重置 100% 缩放",
-		Hint:       "将画布恢复至 100% 原始比例",
+		Hint:       "将当前画布或 PDF 页面恢复至 100% 原始比例",
 		DefaultKey: ui.KeyShortcut{Mods: ui.Cmd, Key: ui.Key1},
 	},
 	{
@@ -492,6 +493,41 @@ func (a *workspace) shortcutSummary() string {
 		summary += fmt.Sprintf(" · 已自定义 %d 项快捷键", customCount)
 	}
 	return summary
+}
+
+type zoomTarget uint8
+
+const (
+	zoomTargetNone zoomTarget = iota
+	zoomTargetCanvas
+	zoomTargetPDF
+)
+
+func zoomShortcutTargetFor(mode workspaceMode, layout string, hasDoc bool) zoomTarget {
+	switch mode {
+	case pdfMode:
+		if hasDoc {
+			return zoomTargetPDF
+		}
+		return zoomTargetNone
+	case splitMode:
+		if layout == notebook.LayoutOutline {
+			if hasDoc {
+				return zoomTargetPDF
+			}
+			return zoomTargetNone
+		}
+		return zoomTargetCanvas
+	default:
+		if layout != notebook.LayoutOutline {
+			return zoomTargetCanvas
+		}
+		return zoomTargetNone
+	}
+}
+
+func (a *workspace) zoomShortcutTarget() zoomTarget {
+	return zoomShortcutTargetFor(a.mode, a.settings.LayoutMode(), a.pdf.document != "")
 }
 
 func (a *workspace) tooltipFuncWithShortcutID(label, id string) func() string {

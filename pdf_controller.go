@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"github.com/dongyu-will/folio/internal/mathfmt"
 	"github.com/dongyu-will/folio/internal/notebook"
@@ -34,25 +35,27 @@ const (
 )
 
 type pdfState struct {
-	document       string
-	page           int
-	displayed      pdfDisplay
-	cache          map[pageRef]renderedPDFPage
-	recent         []pageRef
-	thumbs         map[pageRef]renderedPDFPage
-	thumbRecent    []pageRef
-	foreground     *pageRef
-	background     map[pdfBackgroundKey]struct{}
-	nightWork      bool
-	prefetchRef    pageRef
-	prefetchAt     time.Time
-	prefetchCancel func()
-	qualityRef     pageRef
-	qualitySide    int
-	qualityAt      time.Time
-	qualityCancel  func()
-	counts         map[string]int
-	serial         int
+	document         string
+	page             int
+	displayed        pdfDisplay
+	cache            map[pageRef]renderedPDFPage
+	recent           []pageRef
+	thumbs           map[pageRef]renderedPDFPage
+	thumbRecent      []pageRef
+	foreground       *pageRef
+	foregroundSeq    uint64
+	foregroundCancel context.CancelFunc
+	background       map[pdfBackgroundKey]struct{}
+	nightWork        bool
+	prefetchRef      pageRef
+	prefetchAt       time.Time
+	prefetchCancel   func()
+	qualityRef       pageRef
+	qualitySide      int
+	qualityAt        time.Time
+	qualityCancel    func()
+	counts           map[string]int
+	serial           int
 
 	scroll                   *ui.ScrollState
 	zoom                     float32
@@ -115,8 +118,18 @@ func (a *workspace) setPDFTOC(open bool) {
 	}
 }
 
+func (a *workspace) cancelPDFForeground() {
+	if a.pdf.foregroundCancel != nil {
+		a.pdf.foregroundCancel()
+		a.pdf.foregroundCancel = nil
+	}
+	a.pdf.foreground = nil
+	a.pdf.foregroundSeq++
+}
+
 func (a *workspace) resetPDF(documents []notebook.Document) {
 	a.cancelPDFSearch()
+	a.cancelPDFForeground()
 	if a.pdf.prefetchCancel != nil {
 		a.pdf.prefetchCancel()
 	}
@@ -124,14 +137,15 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 		a.pdf.qualityCancel()
 	}
 	a.pdf = pdfState{
-		serial:       a.pdf.serial + 1,
-		searchSeq:    a.pdf.searchSeq,
-		marginOpen:   a.settings.PDFMarginOpen,
-		margin:       a.settings.PDFMargin,
-		scroll:       ui.NewScrollState(),
-		thumbScroll:  ui.NewScrollState(),
-		searchScroll: ui.NewScrollState(),
-		displayed:    pdfDisplay{scroll: ui.NewScrollState()},
+		serial:        a.pdf.serial + 1,
+		foregroundSeq: a.pdf.foregroundSeq,
+		searchSeq:     a.pdf.searchSeq,
+		marginOpen:    a.settings.PDFMarginOpen,
+		margin:        a.settings.PDFMargin,
+		scroll:        ui.NewScrollState(),
+		thumbScroll:   ui.NewScrollState(),
+		searchScroll:  ui.NewScrollState(),
+		displayed:     pdfDisplay{scroll: ui.NewScrollState()},
 	}
 	a.maskFades.clear()
 	a.pdfHighlightNoteID = ""
@@ -171,6 +185,7 @@ func (a *workspace) resetPDF(documents []notebook.Document) {
 // and image thumbnails without touching on-disk files or showing a toast.
 func (a *workspace) releaseMemoryCaches() {
 	a.cancelPDFSearch()
+	a.cancelPDFForeground()
 	a.pdf.searchBusy = false
 	a.pdf.searchSeq++
 	closePDFRendererCache()
@@ -271,7 +286,10 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 		}
 	} else {
 		if p.foreground != nil {
-			return nil
+			if *p.foreground == ref {
+				return nil
+			}
+			a.cancelPDFForeground()
 		}
 		if _, ok := p.background[pdfBackgroundKey{ref: ref, request: pdfPrefetch}]; ok {
 			return nil
@@ -281,14 +299,21 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 	if path == "" {
 		return fmt.Errorf("找不到所选 PDF")
 	}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	var fgSeq uint64
 	if background {
 		if p.background == nil {
 			p.background = make(map[pdfBackgroundKey]struct{}, pdfBackgroundPoolSize)
 		}
 		p.background[bgKey] = struct{}{}
 	} else {
+		p.foregroundSeq++
+		fgSeq = p.foregroundSeq
+		ctx, cancel = context.WithCancel(context.Background())
 		refCopy := ref
 		p.foreground = &refCopy
+		p.foregroundCancel = cancel
 	}
 	serial := p.serial
 	renderFn := a.renderPDFFn
@@ -296,9 +321,12 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 		renderFn = renderPDFWithContext
 	}
 	go func() {
-		item, err := renderFn(context.Background(), path, ref.page, side, background)
+		if cancel != nil {
+			defer cancel()
+		}
+		item, err := renderFn(ctx, path, ref.page, side, background)
 		item.err = err
-		if err == nil && dark && (request == pdfVisible || request == pdfUpgrade) {
+		if err == nil && ctx.Err() == nil && dark && (request == pdfVisible || request == pdfUpgrade) {
 			item.night = ui.NewBitmap(nightPDF(item.raster))
 		}
 		a.postUIUpdate(func() {
@@ -306,10 +334,19 @@ func (a *workspace) loadPDFPage(ref pageRef, request pdfRequest, dark bool, side
 				return
 			}
 			p := &a.pdf
+			if !background && fgSeq != p.foregroundSeq {
+				return
+			}
 			if background {
 				delete(p.background, bgKey)
-			} else if p.foreground != nil && *p.foreground == ref {
-				p.foreground = nil
+			} else {
+				if p.foreground != nil && *p.foreground == ref {
+					p.foreground = nil
+				}
+				p.foregroundCancel = nil
+			}
+			if !background && errors.Is(err, context.Canceled) {
+				return
 			}
 			if item.count > 0 {
 				if p.counts == nil {
@@ -447,6 +484,9 @@ func (a *workspace) setPDFPage(page int) {
 		nextPage = count - 1
 	}
 	a.pdf.page = nextPage
+	if a.pdf.foreground != nil && *a.pdf.foreground != (pageRef{a.pdf.document, nextPage}) {
+		a.cancelPDFForeground()
+	}
 	a.androidInk.pdf = penZone{}
 	ensurePDFScroll(&a.pdf.scroll).ScrollTo(0, 0)
 	a.pdf.focusedHighlightNoteID = ""
@@ -551,6 +591,7 @@ func (a *workspace) flushPendingSplitSave() {
 func (a *workspace) setPDFDocument(id string) {
 	a.flushPendingPDFPageSave()
 	if a.pdf.document != id {
+		a.cancelPDFForeground()
 		a.pdf.displayed = pdfDisplay{scroll: ui.NewScrollState()}
 		a.pdf.thumbsOpen = false
 		ensurePDFScroll(&a.pdf.thumbScroll).ScrollTo(0, 0)
