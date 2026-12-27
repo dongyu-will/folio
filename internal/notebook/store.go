@@ -2139,6 +2139,52 @@ var (
 	syncFileFn = func(f *os.File) error { return f.Sync() }
 )
 
+// mkdirAllSynced creates dir and any missing parent directories, calling
+// syncDirFn on each newly created directory's parent up to s.dir.
+// Existing directories return immediately without syncing.
+func (s *Store) mkdirAllSynced(dir string) error {
+	cleanDir := filepath.Clean(dir)
+	if info, err := os.Stat(cleanDir); err == nil {
+		if info.IsDir() {
+			return nil
+		}
+		return os.MkdirAll(cleanDir, 0700)
+	}
+	if s == nil || s.dir == "" {
+		return os.MkdirAll(cleanDir, 0700)
+	}
+	root := filepath.Clean(s.dir)
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(root, cleanDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return os.MkdirAll(cleanDir, 0700)
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		parent := cur
+		cur = filepath.Join(cur, part)
+		if err := os.Mkdir(cur, 0700); err == nil {
+			if err := syncDirFn(parent); err != nil {
+				_ = os.Remove(cur)
+				return err
+			}
+		} else if errors.Is(err, os.ErrExist) {
+			info, statErr := os.Stat(cur)
+			if statErr != nil || !info.IsDir() {
+				return err
+			}
+		} else {
+			return err
+		}
+	}
+	return nil
+}
+
 // writeImmutableFile atomically writes a content-addressed media blob without
 // per-file fsync so batch imports can flush media/ once before committing
 // shards and index.json. Returns created=true only when newly created on disk.
