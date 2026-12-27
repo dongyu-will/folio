@@ -86,6 +86,63 @@ func TestReleaseWorkflowReferencesAllGates(t *testing.T) {
 	}
 }
 
+func TestReleaseWorkflowWindowsPDFHelperDotNet10(t *testing.T) {
+	workflowRaw, err := os.ReadFile(filepath.Join(".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release.yml: %v", err)
+	}
+	workflow := string(workflowRaw)
+
+	_, afterWin, ok := strings.Cut(workflow, "  build-windows:\n")
+	if !ok {
+		t.Fatalf(".github/workflows/release.yml missing build-windows job")
+	}
+	winJob, _, ok := strings.Cut(afterWin, "\n  build-android:\n")
+	if !ok {
+		t.Fatalf(".github/workflows/release.yml missing build-android job boundary after build-windows")
+	}
+
+	for _, want := range []string{
+		`dotnet-version: "10.0.x"`,
+		`hashFiles('go.sum', 'scripts/build-windows-pdf.ps1', 'scripts/render-pdf-win.cs')`,
+		`name: Build bundled WinRT PDF helper`,
+		`pwsh -File scripts/build-windows-pdf.ps1`,
+	} {
+		if !strings.Contains(winJob, want) {
+			t.Errorf("build-windows job in .github/workflows/release.yml missing %q", want)
+		}
+	}
+	for _, forbid := range []string{
+		`dotnet-version: "8.0.x"`,
+		`continue-on-error: true`,
+		`(optional fallback exists)`,
+	} {
+		if strings.Contains(winJob, forbid) {
+			t.Errorf("build-windows job in .github/workflows/release.yml must not contain %q", forbid)
+		}
+	}
+
+	scriptRaw, err := os.ReadFile(filepath.Join("scripts", "build-windows-pdf.ps1"))
+	if err != nil {
+		t.Fatalf("read build-windows-pdf.ps1: %v", err)
+	}
+	script := string(scriptRaw)
+
+	for _, want := range []string{
+		`<TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>`,
+		`<PublishSingleFile>true</PublishSingleFile>`,
+		`<SelfContained>false</SelfContained>`,
+		`$LASTEXITCODE`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("scripts/build-windows-pdf.ps1 missing %q", want)
+		}
+	}
+	if strings.Contains(script, `net8.0-windows10.0.19041.0`) {
+		t.Errorf("scripts/build-windows-pdf.ps1 must not target net8.0-windows10.0.19041.0")
+	}
+}
+
 func TestReleaseGatesMissingKeysOnTagAndPublicRelease(t *testing.T) {
 	t.Run("macOS tag/public release fails closed without private key", func(t *testing.T) {
 		out, err := runReleaseGate(t, map[string]string{
