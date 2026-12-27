@@ -149,12 +149,16 @@ func main() {
 		}
 	}
 	app.settings = settings
-	library, err := store.Read()
+	startup, err := store.ReadStartup(settings.LastBookID)
 	if err != nil && startupErr == nil {
 		startupErr = err
 	}
-	startupBooks := slices.Clone(library.Books)
-	app.setLibrary(library, settings.LastBookID)
+	startupBooks := slices.Clone(startup.Books)
+	initialBookID := ""
+	if startup.Active != nil {
+		initialBookID = startup.Active.ID
+	}
+	app.setStartupLibrary(startup)
 	if runtime.GOOS == "android" {
 		app.androidFramePending.Store(true)
 		mygo.Native(androidopen.PluginID).On("stylus", app.onAndroidStylus)
@@ -233,10 +237,15 @@ func main() {
 					if !changed {
 						return
 					}
-					if updated, readErr := store.Read(); readErr == nil {
+					if updated, readErr := store.ReadStartup(initialBookID); readErr == nil {
 						app.updateUI(func() {
 							if !app.busy && !app.editing() {
-								app.setLibrary(updated, app.bookID)
+								if app.bookID != "" && (updated.Active == nil || updated.Active.ID != app.bookID) {
+									if reloaded, err := store.ReadStartup(app.bookID); err == nil {
+										updated = reloaded
+									}
+								}
+								app.setStartupLibrary(updated)
 							}
 						})
 					}

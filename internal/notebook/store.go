@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	userNotePrefix  = "user-"
-	topicBookPrefix = "topic:"
+	userNotePrefix      = "user-"
+	topicBookPrefix     = "topic:"
+	currentIndexVersion = 2
 )
 
 // ErrStoreIntegrity marks missing, corrupted, or mismatched local store metadata/shards.
@@ -27,17 +28,68 @@ type Library struct {
 	Books []Book `json:"books"`
 }
 
+// BookSummary holds lightweight catalog metadata stored in index.json so startup,
+// UI pickers, and media recovery do not need to deserialize inactive book shards.
+type BookSummary struct {
+	ID           string
+	Title        string
+	Source       string
+	MediaVersion int
+	PDFsScanned  bool
+	NoteCount    int
+}
+
+// StartupLibrary is returned by Store.ReadStartup with catalog summaries for all
+// notebooks and the single loaded active Book (nil when the library is empty).
+type StartupLibrary struct {
+	Books  []BookSummary
+	Active *Book
+}
+
+func (b Book) Summary() BookSummary {
+	return BookSummary{
+		ID:           b.ID,
+		Title:        b.Title,
+		Source:       b.Source,
+		MediaVersion: b.MediaVersion,
+		PDFsScanned:  b.PDFsScanned,
+		NoteCount:    len(b.Notes),
+	}
+}
+
+func BookSummaries(books []Book) []BookSummary {
+	out := make([]BookSummary, len(books))
+	for i, b := range books {
+		out[i] = b.Summary()
+	}
+	return out
+}
+
 type libraryIndex struct {
 	Version int         `json:"version"`
 	Books   []bookEntry `json:"books"`
 }
 
 type bookEntry struct {
-	ID           string `json:"id"`
-	Title        string `json:"title"`
-	Source       string `json:"source"`
-	MediaVersion int    `json:"mediaVersion,omitempty"`
-	File         string `json:"file"`
+	ID           string   `json:"id"`
+	Title        string   `json:"title"`
+	Source       string   `json:"source"`
+	MediaVersion int      `json:"mediaVersion,omitempty"`
+	PDFsScanned  bool     `json:"pdfsScanned,omitempty"`
+	NoteCount    int      `json:"noteCount,omitempty"`
+	MediaRefs    []string `json:"mediaRefs,omitempty"`
+	File         string   `json:"file"`
+}
+
+func (e bookEntry) summary() BookSummary {
+	return BookSummary{
+		ID:           e.ID,
+		Title:        e.Title,
+		Source:       e.Source,
+		MediaVersion: e.MediaVersion,
+		PDFsScanned:  e.PDFsScanned,
+		NoteCount:    e.NoteCount,
+	}
 }
 
 type Store struct {
@@ -93,6 +145,89 @@ func (s *Store) read() (Library, error) {
 	return lib, err
 }
 
+func bookSummariesFromIndex(idx libraryIndex) []BookSummary {
+	out := make([]BookSummary, len(idx.Books))
+	for i, e := range idx.Books {
+		out[i] = e.summary()
+	}
+	return out
+}
+
+func resolveIndexBookPos(entries []bookEntry, preferredBookID string) int {
+	if len(entries) == 0 {
+		return -1
+	}
+	if preferredBookID != "" {
+		if pos := slices.IndexFunc(entries, func(e bookEntry) bool { return e.ID == preferredBookID }); pos >= 0 {
+			return pos
+		}
+		if topic := BookTopicID(preferredBookID); topic != "" {
+			if pos := slices.IndexFunc(entries, func(e bookEntry) bool { return BookTopicID(e.ID) == topic }); pos >= 0 {
+				return pos
+			}
+		}
+	}
+	return 0
+}
+
+// ReadStartup loads index.json summaries for all notebooks and deserializes only
+// the single active book shard (matching preferredBookID by exact ID or topic ID,
+// falling back to the first entry). Legacy version 1 indexes lacking summary
+// metadata trigger a one-time backfill read and rewrite of index.json.
+func (s *Store) ReadStartup(preferredBookID string) (StartupLibrary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx, migrated, err := s.readIndex()
+	if err != nil {
+		return StartupLibrary{}, err
+	}
+	if migrated != nil {
+		summaries := bookSummariesFromIndex(idx)
+		pos := resolveIndexBookPos(idx.Books, preferredBookID)
+		if pos < 0 || pos >= len(migrated.Books) {
+			return StartupLibrary{Books: summaries}, nil
+		}
+		active := migrated.Books[pos]
+		return StartupLibrary{Books: summaries, Active: &active}, nil
+	}
+	if err := validateFullLibraryIndex(idx); err != nil {
+		return StartupLibrary{}, err
+	}
+	if len(idx.Books) == 0 {
+		if idx.Version < currentIndexVersion {
+			idx.Version = currentIndexVersion
+			if err := s.writeIndex(idx); err != nil {
+				return StartupLibrary{}, err
+			}
+		}
+		return StartupLibrary{Books: []BookSummary{}}, nil
+	}
+	if idx.Version < currentIndexVersion {
+		books := make([]Book, 0, len(idx.Books))
+		for _, entry := range idx.Books {
+			book, err := readValidatedBookShardFromDir(s.booksDir(), entry)
+			if err != nil {
+				return StartupLibrary{}, err
+			}
+			books = append(books, book)
+		}
+		newIdx := makeIndex(books)
+		if err := s.writeIndex(newIdx); err != nil {
+			return StartupLibrary{}, err
+		}
+		pos := resolveIndexBookPos(newIdx.Books, preferredBookID)
+		active := books[pos]
+		return StartupLibrary{Books: bookSummariesFromIndex(newIdx), Active: &active}, nil
+	}
+	pos := resolveIndexBookPos(idx.Books, preferredBookID)
+	book, err := readValidatedBookShardFromDir(s.booksDir(), idx.Books[pos])
+	if err != nil {
+		return StartupLibrary{}, err
+	}
+	return StartupLibrary{Books: bookSummariesFromIndex(idx), Active: &book}, nil
+}
+
 func validateBookEntryFile(file string) error {
 	if file == "" || file != filepath.Base(file) || strings.HasPrefix(file, ".") || !strings.HasSuffix(strings.ToLower(file), ".json") {
 		return errors.New("无效的笔记本索引路径")
@@ -101,7 +236,7 @@ func validateBookEntryFile(file string) error {
 }
 
 func validateFullLibraryIndex(idx libraryIndex) error {
-	if idx.Version < 0 || idx.Version > 1 {
+	if idx.Version < 0 || idx.Version > currentIndexVersion {
 		return fmt.Errorf("%w：不受支持的索引版本 %d", ErrStoreIntegrity, idx.Version)
 	}
 	seenID := make(map[string]bool, len(idx.Books))
@@ -209,7 +344,7 @@ func (s *Store) readIndex() (libraryIndex, *Library, error) {
 					return libraryIndex{}, nil, fmt.Errorf("%w：缺少 index.json，但本地仍存在笔记本分片文件", ErrStoreIntegrity)
 				}
 			}
-			return libraryIndex{Version: 1, Books: []bookEntry{}}, nil, nil
+			return libraryIndex{Version: currentIndexVersion, Books: []bookEntry{}}, nil, nil
 		}
 		if legacyErr != nil {
 			return libraryIndex{}, nil, legacyErr
@@ -234,24 +369,104 @@ func (s *Store) readIndex() (libraryIndex, *Library, error) {
 	if err := json.Unmarshal(data, &idx); err != nil {
 		return libraryIndex{}, nil, fmt.Errorf("%w：无法读取本地笔记索引：%w", ErrStoreIntegrity, err)
 	}
-	if idx.Version < 0 || idx.Version > 1 {
+	if idx.Version < 0 || idx.Version > currentIndexVersion {
 		return libraryIndex{}, nil, fmt.Errorf("%w：不受支持的索引版本 %d", ErrStoreIntegrity, idx.Version)
 	}
 	return idx, nil, nil
 }
 
+func noteMediaRefs(n Note) []string {
+	var refs []string
+	var seen map[string]bool
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if len(refs) == 0 {
+			refs = append(refs, name)
+			return
+		}
+		if len(refs) == 1 && refs[0] == name {
+			return
+		}
+		if seen == nil {
+			seen = make(map[string]bool, len(n.Blocks)+1)
+			for _, r := range refs {
+				seen[r] = true
+			}
+		}
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		refs = append(refs, name)
+	}
+	add(n.Clip)
+	for _, blk := range n.Blocks {
+		add(blk.Image)
+	}
+	return refs
+}
+
+func bookMediaRefs(b Book) []string {
+	var seen map[string]bool
+	var refs []string
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if seen == nil {
+			seen = make(map[string]bool)
+		}
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		refs = append(refs, name)
+	}
+	for _, n := range b.Notes {
+		add(n.Clip)
+		for _, blk := range n.Blocks {
+			add(blk.Image)
+		}
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	slices.Sort(refs)
+	return refs
+}
+
+func makeBookEntry(b Book) bookEntry {
+	return bookEntry{
+		ID:           b.ID,
+		Title:        b.Title,
+		Source:       b.Source,
+		MediaVersion: b.MediaVersion,
+		PDFsScanned:  b.PDFsScanned,
+		NoteCount:    len(b.Notes),
+		MediaRefs:    bookMediaRefs(b),
+		File:         bookFileName(b.ID),
+	}
+}
+
+func bookEntryEqual(a, b bookEntry) bool {
+	return a.ID == b.ID &&
+		a.Title == b.Title &&
+		a.Source == b.Source &&
+		a.MediaVersion == b.MediaVersion &&
+		a.PDFsScanned == b.PDFsScanned &&
+		a.NoteCount == b.NoteCount &&
+		a.File == b.File &&
+		slices.Equal(a.MediaRefs, b.MediaRefs)
+}
+
 func makeIndex(books []Book) libraryIndex {
 	entries := make([]bookEntry, 0, len(books))
 	for _, b := range books {
-		entries = append(entries, bookEntry{
-			ID:           b.ID,
-			Title:        b.Title,
-			Source:       b.Source,
-			MediaVersion: b.MediaVersion,
-			File:         bookFileName(b.ID),
-		})
+		entries = append(entries, makeBookEntry(b))
 	}
-	return libraryIndex{Version: 1, Books: entries}
+	return libraryIndex{Version: currentIndexVersion, Books: entries}
 }
 
 func (s *Store) writeIndex(idx libraryIndex) error {
@@ -854,18 +1069,6 @@ func mergeBookUpdate(target *Book, incoming Book) {
 	target.PDFsScanned = target.PDFsScanned || incoming.PDFsScanned
 }
 
-func noteHasMediaRefs(n Note) bool {
-	if n.Clip != "" {
-		return true
-	}
-	for _, blk := range n.Blocks {
-		if blk.Image != "" {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Store) RenameBook(bookID, title string) (Book, error) {
 	title = strings.TrimSpace(title)
 	if title == "" || len(title) > 1000 || strings.ContainsAny(title, "\r\n") {
@@ -882,7 +1085,6 @@ func (s *Store) RenameBook(bookID, title string) (Book, error) {
 		return Book{}, errors.New("找不到此笔记本")
 	}
 	book := shard.book
-	oldTitle := book.Title
 	if book.Title != title {
 		if book.SourceTitle == "" {
 			book.SourceTitle = book.Title
@@ -893,9 +1095,10 @@ func (s *Store) RenameBook(bookID, title string) (Book, error) {
 	if err := s.writeBook(book); err != nil {
 		return Book{}, err
 	}
-	if oldTitle != book.Title || shard.idx.Books[shard.pos].Title != book.Title {
-		// The shard owns the current title; keep the index's cached title in sync.
-		shard.idx.Books[shard.pos].Title = book.Title
+	updatedEntry := makeBookEntry(book)
+	if !bookEntryEqual(shard.idx.Books[shard.pos], updatedEntry) {
+		// The shard owns the current metadata; keep the index's cached summary in sync.
+		shard.idx.Books[shard.pos] = updatedEntry
 		if err := s.writeIndex(shard.idx); err != nil {
 			return Book{}, fmt.Errorf("无法更新笔记本索引：%w", err)
 		}
@@ -907,18 +1110,19 @@ func (s *Store) DeleteNote(bookID, noteID string) (Book, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	book, found, err := s.readBookShard(bookID)
+	shard, found, err := s.readIndexedBookShard(bookID)
 	if err != nil {
 		return Book{}, err
 	}
 	if !found {
 		return Book{}, errors.New("找不到此笔记本")
 	}
+	book := shard.book
 	idx := indexNote(&book, noteID)
 	if noteID == "" || idx < 0 {
 		return Book{}, errors.New("找不到这条笔记")
 	}
-	hadMedia := noteHasMediaRefs(book.Notes[idx])
+	deletedMedia := noteMediaRefs(book.Notes[idx])
 	now := time.Now().Unix()
 	parentID := ""
 	for _, pn := range book.Notes {
@@ -942,12 +1146,55 @@ func (s *Store) DeleteNote(bookID, noteID string) (Book, error) {
 	if err := s.writeBook(book); err != nil {
 		return Book{}, err
 	}
-	if hadMedia {
-		if library, readErr := s.read(); readErr == nil {
-			s.gcMedia(library.Books)
+	updatedEntry := makeBookEntry(book)
+	shard.idx.Books[shard.pos] = updatedEntry
+	if err := s.writeIndex(shard.idx); err != nil {
+		return Book{}, fmt.Errorf("无法更新笔记本索引：%w", err)
+	}
+	if len(deletedMedia) > 0 {
+		if shard.idx.Version < currentIndexVersion {
+			if library, readErr := s.read(); readErr == nil {
+				s.gcMedia(library.Books)
+			}
+		} else {
+			s.gcRemovedMediaFromIndex(deletedMedia, shard.idx, shard.pos)
 		}
 	}
 	return book, nil
+}
+
+func (s *Store) gcRemovedMediaFromIndex(candidates []string, idx libraryIndex, updatedPos int) {
+	remaining := make(map[string]struct{}, len(candidates))
+	for _, name := range candidates {
+		if mediaName.MatchString(name) {
+			remaining[name] = struct{}{}
+		}
+	}
+	if len(remaining) == 0 {
+		return
+	}
+	for _, ref := range idx.Books[updatedPos].MediaRefs {
+		delete(remaining, ref)
+	}
+	if len(remaining) == 0 {
+		return
+	}
+	for i, entry := range idx.Books {
+		if i == updatedPos {
+			continue
+		}
+		for _, ref := range entry.MediaRefs {
+			delete(remaining, ref)
+			if len(remaining) == 0 {
+				return
+			}
+		}
+	}
+	for name := range remaining {
+		if !s.isInFlightMedia(name) {
+			_ = os.Remove(filepath.Join(s.mediaDir(), name))
+		}
+	}
 }
 
 // removeNotes splices surviving children into the removed nodes' positions.
@@ -999,8 +1246,8 @@ func removeNotes(book *Book, ids []string) {
 
 // RecoverMedia upgrades books imported before attachments were supported.
 // Only matching archive fingerprints can change an existing notebook.
-// It inspects the already-loaded books slice and reports whether any book changed.
-func (s *Store) RecoverMedia(downloads string, books []Book) (bool, error) {
+// It inspects lightweight index summaries and reports whether any book changed.
+func (s *Store) RecoverMedia(downloads string, books []BookSummary) (bool, error) {
 	var err error
 	changed := false
 	seen := make(map[string]bool)
@@ -1328,13 +1575,14 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	book, found, err := s.readBookShard(bookID)
+	shard, found, err := s.readIndexedBookShard(bookID)
 	if err != nil {
 		return Book{}, "", err
 	}
 	if !found {
 		return Book{}, "", errors.New("找不到此笔记本")
 	}
+	book := shard.book
 	now := time.Now().Unix()
 	noteID := userNotePrefix + uuid.NewString()
 	actualParent := ""
@@ -1365,6 +1613,10 @@ func (s *Store) AddNoteWithMeta(bookID, parentID, title, body string, color *int
 	book.UpdatedAt = max(now, book.UpdatedAt)
 	if err := s.writeBook(book); err != nil {
 		return Book{}, "", err
+	}
+	shard.idx.Books[shard.pos] = makeBookEntry(book)
+	if err := s.writeIndex(shard.idx); err != nil {
+		return Book{}, "", fmt.Errorf("无法更新笔记本索引：%w", err)
 	}
 	return book, noteID, nil
 }
@@ -1429,13 +1681,14 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	book, found, err := s.readBookShard(bookID)
+	shard, found, err := s.readIndexedBookShard(bookID)
 	if err != nil {
 		return Book{}, "", err
 	}
 	if !found {
 		return Book{}, "", errors.New("找不到此笔记本")
 	}
+	book := shard.book
 
 	now := time.Now().Unix()
 	noteID := userNotePrefix + uuid.NewString()
@@ -1477,6 +1730,10 @@ func (s *Store) AddExcerptNote(bookID string, in ExcerptNoteInput) (Book, string
 		return Book{}, "", err
 	}
 	persisted = true
+	shard.idx.Books[shard.pos] = makeBookEntry(book)
+	if err := s.writeIndex(shard.idx); err != nil {
+		return Book{}, "", fmt.Errorf("无法更新笔记本索引：%w", err)
+	}
 	releaseClip()
 	return book, noteID, nil
 }

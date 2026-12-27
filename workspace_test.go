@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestSharedDAGNodeKeepsClickedBranchTrail(t *testing.T) {
@@ -487,5 +489,82 @@ func TestWorkspaceReplaceBook(t *testing.T) {
 	}
 	if app.bookID != b1.ID || app.tree.book.ID != b1.ID || app.tree.book.Title != "高等数学" {
 		t.Fatalf("replacing non-active book clobbered active tree: bookID=%q tree=%+v", app.bookID, app.tree.book)
+	}
+}
+
+func TestLazyBookSwitchViaUIAndSessionRestore(t *testing.T) {
+	dir := t.TempDir()
+	store := notebook.NewStore(dir)
+	b1 := notebook.Book{
+		ID:        "h1/t1",
+		Title:     "高数",
+		Roots:     []string{"n1"},
+		Notes:     []notebook.Note{{ID: "n1", Title: "微积分", Body: "导数"}},
+		Documents: []notebook.Document{{ID: "doc-1", Title: "高数讲义"}},
+	}
+	b2 := notebook.Book{
+		ID:        "h2/t2",
+		Title:     "线代",
+		Roots:     []string{"m1", "m2"},
+		Notes:     []notebook.Note{{ID: "m1", Title: "矩阵", Body: "行列式"}, {ID: "m2", Title: "特征值", Body: "对角化"}},
+		Documents: []notebook.Document{{ID: "doc-2", Title: "线代讲义"}},
+	}
+	legacyBytes, err := json.Marshal(notebook.Library{Books: []notebook.Book{b1, b2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "library.json"), legacyBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	startup, err := store.ReadStartup(b1.ID)
+	if err != nil {
+		t.Fatalf("ReadStartup failed: %v", err)
+	}
+	app := &workspace{store: store}
+	app.setStartupLibrary(startup)
+	tt := ui.NewTester(app.view, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+
+	if len(app.books) != 2 || app.books[0].NoteCount != 1 || app.books[1].NoteCount != 2 {
+		t.Fatalf("unexpected catalog summaries: %+v", app.books)
+	}
+	if app.bookID != b1.ID || app.tree.book.ID != b1.ID || app.pdf.document != "doc-1" {
+		t.Fatalf("unexpected initial active book: bookID=%q tree=%q pdfDoc=%q", app.bookID, app.tree.book.ID, app.pdf.document)
+	}
+
+	// 1. Switch to b2 via sigBookChoice (sidebar switcher).
+	app.sigBookChoice.Set(b2.ID)
+	tt.Frame()
+	if app.bookID != b2.ID || app.tree.book.ID != b2.ID || len(app.tree.book.Notes) != 2 || app.tree.notes["m1"].ID != "m1" || app.tree.notes["m2"].ID != "m2" || app.pdf.document != "doc-2" {
+		t.Fatalf("sigBookChoice switch failed: bookID=%q tree=%q notes=%d pdfDoc=%q", app.bookID, app.tree.book.ID, len(app.tree.book.Notes), app.pdf.document)
+	}
+	if st, err := store.ReadSettings(); err != nil || st.LastBookID != b2.ID {
+		t.Fatalf("expected LastBookID=%q after sigBookChoice, got %q (err=%v)", b2.ID, st.LastBookID, err)
+	}
+
+	// 2. Switch back to b1 via command palette.
+	app.runCommandPaletteItem("book:" + b1.ID)
+	tt.Frame()
+	if app.bookID != b1.ID || app.tree.book.ID != b1.ID || len(app.tree.book.Notes) != 1 || app.tree.notes["n1"].ID != "n1" || app.pdf.document != "doc-1" {
+		t.Fatalf("command palette switch failed: bookID=%q tree=%q notes=%d pdfDoc=%q", app.bookID, app.tree.book.ID, len(app.tree.book.Notes), app.pdf.document)
+	}
+	if st, err := store.ReadSettings(); err != nil || st.LastBookID != b1.ID {
+		t.Fatalf("expected LastBookID=%q after command palette switch, got %q (err=%v)", b1.ID, st.LastBookID, err)
+	}
+
+	// 3. Switch to b2 via restoreSessionState.
+	rawState, err := json.Marshal(savedWorkspaceState{BookID: b2.ID, Selected: "m2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.restoreSessionState(rawState)
+	tt.Frame()
+	if app.bookID != b2.ID || app.tree.book.ID != b2.ID || app.selected != "m2" || app.pdf.document != "doc-2" {
+		t.Fatalf("restoreSessionState switch failed: bookID=%q tree=%q selected=%q pdfDoc=%q", app.bookID, app.tree.book.ID, app.selected, app.pdf.document)
+	}
+	if st, err := store.ReadSettings(); err != nil || st.LastBookID != b2.ID {
+		t.Fatalf("expected LastBookID=%q after restoreSessionState, got %q (err=%v)", b2.ID, st.LastBookID, err)
 	}
 }

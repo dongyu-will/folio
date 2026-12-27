@@ -469,15 +469,13 @@ func (a *workspace) recordDocumentPage(bookID, docID string, pageNo int) {
 			break
 		}
 	}
-	for bi := range a.books {
-		if a.books[bi].ID == bookID {
-			for di := range a.books[bi].Documents {
-				if a.books[bi].Documents[di].ID == docID {
-					a.books[bi].Documents[di].LastPage = pageNo
-					break
-				}
+	if b, ok := a.loadedBooks[bookID]; ok {
+		for di := range b.Documents {
+			if b.Documents[di].ID == docID {
+				b.Documents[di].LastPage = pageNo
+				a.loadedBooks[bookID] = b
+				break
 			}
-			break
 		}
 	}
 	if a.store == nil {

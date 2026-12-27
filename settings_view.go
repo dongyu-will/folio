@@ -663,7 +663,7 @@ func (a *workspace) storageSettings(p palette, compact bool) {
 			a.trackUI()
 			count := 0
 			for _, book := range a.books {
-				count += len(book.Notes)
+				count += book.NoteCount
 			}
 			usage := fmt.Sprintf("%d 本笔记本 · %d 条笔记", len(a.books), count)
 			if a.storageBytes > 0 {

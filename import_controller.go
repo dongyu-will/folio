@@ -310,13 +310,12 @@ func (a *workspace) onAndroidImportProgress(raw []byte) {
 }
 
 func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
-	var before notebook.Library
-	var beforeBook string
+	var before librarySnapshot
 	previewed := false
 	previewCb := func(preview notebook.ImportResult) {
 		a.updateUI(func() {
 			if !previewed {
-				before, beforeBook = notebook.Library{Books: slices.Clone(a.books)}, a.bookID
+				before = a.snapshotLibrary()
 				previewed = true
 			}
 			a.setLibrary(preview.Library, preview.BookID)
@@ -407,14 +406,14 @@ func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
 	return func() {
 		if wasCanceled {
 			if previewed {
-				a.replaceImportPreview(before, beforeBook)
+				a.restoreImportPreviewSnapshot(before)
 			}
 			a.showMessage("已取消导入", false)
 			return
 		}
 		if err != nil {
 			if previewed {
-				a.replaceImportPreview(before, beforeBook)
+				a.restoreImportPreviewSnapshot(before)
 			}
 			if batchActive && !moreQueued {
 				a.showBatchSummary(doneCount, failedCount, booksCount, firstErr)
@@ -467,12 +466,37 @@ func (a *workspace) showBatchSummary(done, failed, books int, firstErr error) {
 	}
 }
 
+func (a *workspace) restoreImportPreviewSnapshot(snap librarySnapshot) {
+	preferred := a.bookChoice
+	a.books = snap.books
+	a.loadedBooks = snap.loadedBooks
+	a.invalidateSearch()
+	if preferred != "" && preferred != snap.bookID && slices.ContainsFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == preferred }) {
+		if !a.selectBook(preferred) {
+			if snap.active != nil {
+				a.setActiveBook(*snap.active)
+			} else {
+				a.clearActiveBook()
+			}
+		}
+	} else if snap.active != nil {
+		a.setActiveBook(*snap.active)
+	} else {
+		a.clearActiveBook()
+	}
+	a.reconcileAfterPreview()
+}
+
 func (a *workspace) replaceImportPreview(library notebook.Library, fallback string) {
 	preferred := a.bookChoice
 	if !slices.ContainsFunc(library.Books, func(book notebook.Book) bool { return book.ID == preferred }) {
 		preferred = fallback
 	}
 	a.setLibrary(library, preferred)
+	a.reconcileAfterPreview()
+}
+
+func (a *workspace) reconcileAfterPreview() {
 	if _, ok := a.tree.notes[a.scope]; !ok {
 		a.scope = ""
 	}

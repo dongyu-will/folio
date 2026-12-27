@@ -468,8 +468,8 @@ func (a *workspace) commandPaletteItems(includeNotes bool, cache *commandPalette
 			title = "未命名笔记本"
 		}
 		detail := "切换笔记本"
-		if len(b.Notes) > 0 {
-			detail = fmt.Sprintf("切换笔记本 · %d 条笔记", len(b.Notes))
+		if b.NoteCount > 0 {
+			detail = fmt.Sprintf("切换笔记本 · %d 条笔记", b.NoteCount)
 		}
 		items = append(items, command.Item{
 			ID:       "book:" + b.ID,
@@ -711,7 +711,7 @@ func (a *workspace) runCommandPaletteItem(id string) {
 		case strings.HasPrefix(id, "book:"):
 			bookID := strings.TrimPrefix(id, "book:")
 			if bookID != "" && bookID != a.bookID {
-				a.setLibrary(notebook.Library{Books: a.books}, bookID)
+				a.selectBook(bookID)
 			}
 		case strings.HasPrefix(id, "group:"):
 			groupID := strings.TrimPrefix(id, "group:")

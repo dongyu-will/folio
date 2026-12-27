@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"log"
+	"maps"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -46,7 +49,8 @@ const (
 type workspace struct {
 	store              *notebook.Store
 	win                *mygo.Window
-	books              []notebook.Book
+	books              []notebook.BookSummary
+	loadedBooks        map[string]notebook.Book
 	tree               noteTree
 	settings           notebook.Settings
 	preferencesOpen    bool
@@ -859,38 +863,39 @@ func (a *workspace) closeFigraPreview() {
 	a.notify()
 }
 
-func (a *workspace) setLibrary(library notebook.Library, preferred string) {
-	a.books = library.Books
-	a.invalidateSearch()
+func (a *workspace) resolveBookIndex(preferred string) int {
 	if preferred == "" {
 		preferred = a.bookID
 	}
-	i := slices.IndexFunc(a.books, func(b notebook.Book) bool { return b.ID == preferred })
+	i := slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == preferred })
 	if i < 0 {
 		if preferredTopic := notebook.BookTopicID(preferred); preferredTopic != "" {
-			i = slices.IndexFunc(a.books, func(b notebook.Book) bool { return notebook.BookTopicID(b.ID) == preferredTopic })
+			i = slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return notebook.BookTopicID(b.ID) == preferredTopic })
 		}
 	}
 	if i < 0 && len(a.books) > 0 {
 		i = 0
 	}
-	if i < 0 {
-		a.bookID, a.bookChoice, a.scope, a.selected, a.query = "", "", "", "", ""
-		a.activeTrail = nil
-		a.clearMediaCache()
-		a.clearActiveMediaDims()
-		a.cardMenuOpen = false
-		a.pdfHighlightNoteID = ""
-		a.pdfTOCOpen = false
-		a.preview = ""
-		a.figraPreview = ""
-		a.tree = noteTree{}
-		a.loadDrawing("")
-		a.resetPDF(nil)
-		a.page = browse
-		return
-	}
-	book := a.books[i]
+	return i
+}
+
+func (a *workspace) clearActiveBook() {
+	a.bookID, a.bookChoice, a.scope, a.selected, a.query = "", "", "", "", ""
+	a.activeTrail = nil
+	a.clearMediaCache()
+	a.clearActiveMediaDims()
+	a.cardMenuOpen = false
+	a.pdfHighlightNoteID = ""
+	a.pdfTOCOpen = false
+	a.preview = ""
+	a.figraPreview = ""
+	a.tree = noteTree{}
+	a.loadDrawing("")
+	a.resetPDF(nil)
+	a.page = browse
+}
+
+func (a *workspace) setActiveBook(book notebook.Book) {
 	a.bookChoice = book.ID
 	a.tree = buildTree(book)
 	if a.bookID != book.ID {
@@ -939,21 +944,135 @@ func (a *workspace) setLibrary(library notebook.Library, preferred string) {
 	}
 }
 
-func (a *workspace) replaceBook(book notebook.Book) {
-	if i := slices.IndexFunc(a.books, func(b notebook.Book) bool { return b.ID == book.ID }); i >= 0 {
-		a.books[i] = book
+func (a *workspace) setStartupLibrary(startup notebook.StartupLibrary) {
+	a.books = startup.Books
+	a.loadedBooks = nil
+	a.invalidateSearch()
+	if startup.Active == nil {
+		a.clearActiveBook()
+		return
+	}
+	a.setActiveBook(*startup.Active)
+}
+
+func (a *workspace) setLibrary(library notebook.Library, preferred string) {
+	a.books = notebook.BookSummaries(library.Books)
+	if len(library.Books) > 0 {
+		loaded := make(map[string]notebook.Book, len(library.Books))
+		for _, b := range library.Books {
+			loaded[b.ID] = b
+		}
+		a.loadedBooks = loaded
 	} else {
-		a.books = append(a.books, book)
+		a.loadedBooks = nil
+	}
+	a.invalidateSearch()
+	i := a.resolveBookIndex(preferred)
+	if i < 0 {
+		a.clearActiveBook()
+		return
+	}
+	a.setActiveBook(library.Books[i])
+}
+
+func (a *workspace) selectBook(preferred string) bool {
+	if preferred == "" {
+		return false
+	}
+	i := slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == preferred })
+	if i < 0 {
+		if preferredTopic := notebook.BookTopicID(preferred); preferredTopic != "" {
+			i = slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return notebook.BookTopicID(b.ID) == preferredTopic })
+		}
+	}
+	if i < 0 {
+		return false
+	}
+	targetID := a.books[i].ID
+	if targetID == a.bookID {
+		a.bookChoice = targetID
+		return true
+	}
+	var (
+		book notebook.Book
+		ok   bool
+	)
+	if a.store != nil {
+		a.flushPendingPDFPageSave()
+		loaded, err := a.store.Book(targetID)
+		if err == nil {
+			book = loaded
+			ok = true
+			a.books[i] = loaded.Summary()
+			if a.loadedBooks != nil {
+				a.loadedBooks[targetID] = loaded
+			}
+		} else {
+			// Fall back to in-memory loadedBooks only for synthetic tests that called
+			// setLibrary without persisting shards to disk; never mask integrity or I/O errors.
+			if !errors.Is(err, notebook.ErrStoreIntegrity) && !errors.Is(err, os.ErrNotExist) {
+				if cached, found := a.loadedBooks[targetID]; found {
+					book = cached
+					ok = true
+				}
+			}
+			if !ok {
+				a.bookChoice = a.bookID
+				a.showError(err)
+				return false
+			}
+		}
+	} else if cached, found := a.loadedBooks[targetID]; found {
+		book = cached
+		ok = true
+	}
+	if !ok {
+		return false
+	}
+	a.invalidateSearch()
+	a.setActiveBook(book)
+	return true
+}
+
+func (a *workspace) replaceBook(book notebook.Book) {
+	summary := book.Summary()
+	if i := slices.IndexFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == book.ID }); i >= 0 {
+		a.books[i] = summary
+	} else {
+		a.books = append(a.books, summary)
+	}
+	if a.loadedBooks != nil {
+		a.loadedBooks[book.ID] = book
 	}
 	a.invalidateSearch()
 	if a.bookID == "" {
-		a.setLibrary(notebook.Library{Books: a.books}, book.ID)
+		a.setActiveBook(book)
 		return
 	}
 	if a.bookID == book.ID {
 		a.bookChoice = book.ID
 		a.tree = buildTree(book)
 	}
+}
+
+type librarySnapshot struct {
+	books       []notebook.BookSummary
+	loadedBooks map[string]notebook.Book
+	active      *notebook.Book
+	bookID      string
+}
+
+func (a *workspace) snapshotLibrary() librarySnapshot {
+	snap := librarySnapshot{
+		books:       slices.Clone(a.books),
+		loadedBooks: maps.Clone(a.loadedBooks),
+		bookID:      a.bookID,
+	}
+	if a.bookID != "" {
+		active := a.tree.book
+		snap.active = &active
+	}
+	return snap
 }
 
 func (a *workspace) firstNote() string {
@@ -1521,7 +1640,7 @@ func (a *workspace) ensureReactive() {
 	a.sigBookChoice = bindStr(a.bookChoice, func() string { return a.bookChoice }, func(v string) {
 		a.bookChoice = v
 		if !a.editing() && v != a.bookID {
-			a.setLibrary(notebook.Library{Books: a.books}, v)
+			a.selectBook(v)
 		}
 	})
 	a.sigQuery = bindStr(a.query, func() string { return a.query }, func(v string) { a.query = v })
@@ -1914,10 +2033,12 @@ func (a *workspace) restoreSessionState(raw []byte) {
 	if err := json.Unmarshal(raw, &state); err != nil || state.BookID == "" {
 		return
 	}
-	if !slices.ContainsFunc(a.books, func(b notebook.Book) bool { return b.ID == state.BookID }) {
+	if !slices.ContainsFunc(a.books, func(b notebook.BookSummary) bool { return b.ID == state.BookID }) {
 		return
 	}
-	a.setLibrary(notebook.Library{Books: a.books}, state.BookID)
+	if !a.selectBook(state.BookID) {
+		return
+	}
 	if state.Scope != "" {
 		if _, ok := a.tree.notes[state.Scope]; ok {
 			a.scope = state.Scope

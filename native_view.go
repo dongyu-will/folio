@@ -18,7 +18,7 @@ func (a *workspace) view() {
 
 	ui.Watch(a.sigBookChoice.Get, func(choice, _ string) {
 		if choice != "" && choice != a.bookID && !a.editing() {
-			a.setLibrary(notebook.Library{Books: a.books}, choice)
+			a.selectBook(choice)
 		}
 	})
 	ui.Watch(func() bool {

@@ -374,6 +374,7 @@ func TestAddExcerptNoteSyncsClipAndMediaBeforeBook(t *testing.T) {
 
 	mediaDir := filepath.Clean(store.mediaDir())
 	booksDir := filepath.Clean(store.booksDir())
+	rootDir := filepath.Clean(storeDir)
 	clipPNG := makePNG(t, 8, 8, 7)
 
 	var events []string
@@ -395,7 +396,7 @@ func TestAddExcerptNoteSyncsClipAndMediaBeforeBook(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddExcerptNote first failed: %v", err)
 	}
-	wantFirst := []string{"file:" + mediaDir, "dir:" + mediaDir, "file:" + booksDir, "dir:" + booksDir}
+	wantFirst := []string{"file:" + mediaDir, "dir:" + mediaDir, "file:" + booksDir, "dir:" + booksDir, "file:" + rootDir, "dir:" + rootDir}
 	if !slices.Equal(events, wantFirst) {
 		t.Fatalf("first AddExcerptNote sync events = %v, want %v", events, wantFirst)
 	}
@@ -408,7 +409,7 @@ func TestAddExcerptNoteSyncsClipAndMediaBeforeBook(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddExcerptNote second failed: %v", err)
 	}
-	wantSecond := []string{"file:" + booksDir, "dir:" + booksDir}
+	wantSecond := []string{"file:" + booksDir, "dir:" + booksDir, "file:" + rootDir, "dir:" + rootDir}
 	if !slices.Equal(events, wantSecond) {
 		t.Fatalf("second AddExcerptNote sync events = %v, want %v", events, wantSecond)
 	}
