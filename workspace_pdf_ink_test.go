@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/dongyu-will/folio/internal/notebook"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -15,6 +16,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2887,6 +2889,725 @@ func TestBatch3PDFInkAndStylusUX(t *testing.T) {
 	}
 
 	assertReactiveClean(t, tester)
+}
+
+func makeInkBenchStrokes(count int) []inkStroke {
+	strokes := make([]inkStroke, 0, count)
+	for i := range count {
+		col := i % 20
+		row := i / 20
+		gx := float32(20 + col*42)
+		gy := float32(20 + (row%16)*40)
+		pts := make([]inkPoint, 16)
+		for k := range pts {
+			t := float32(k) / 15
+			pts[k] = inkPoint{
+				X:        gx + 34*t,
+				Y:        gy + 6*float32(math.Sin(float64(t)*2*math.Pi)),
+				Pressure: 0.35 + 0.45*t,
+			}
+		}
+		marker := i%4 == 0
+		colorHex := penColors[i%len(penColors)]
+		width := float32(3.5)
+		if marker {
+			colorHex = markerColors[i%len(markerColors)]
+			width = 14
+		}
+		strokes = append(strokes, inkStroke{
+			Points: pts,
+			Width:  width,
+			Color:  colorHex,
+			Marker: marker,
+		})
+	}
+	return strokes
+}
+
+func BenchmarkInkLayerRepaint(b *testing.B) {
+	for _, n := range []int{200, 500} {
+		b.Run(fmt.Sprintf("CachedFrame_%d", n), func(b *testing.B) {
+			data := drawingState{data: notebook.Drawing{Ink: makeInkBenchStrokes(n)}}
+			var el ui.Element
+			tester := ui.NewTester(func() {
+				el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+					data.drawInk(p, rect, light, "", rect.X, rect.Y, 1, &data.canvas)
+				})
+			}, 900, 700)
+			tester.Frame()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				el.Repaint()
+				tester.Frame()
+			}
+		})
+
+		b.Run(fmt.Sprintf("LiveHighlighterMove_%d", n), func(b *testing.B) {
+			data := drawingState{data: notebook.Drawing{Ink: makeInkBenchStrokes(n)}}
+			data.gesture = inkGesture{
+				tool: markerTool,
+				stroke: inkStroke{
+					Color:  "#F4C545",
+					Width:  14,
+					Marker: true,
+					Points: []inkPoint{{X: 100, Y: 100}, {X: 140, Y: 105}},
+				},
+			}
+			var el ui.Element
+			tester := ui.NewTester(func() {
+				el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+					data.drawInk(p, rect, light, "", rect.X, rect.Y, 1, &data.canvas)
+				})
+			}, 900, 700)
+			tester.Frame()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				x := float32(150 + (i%200)*2)
+				data.gesture.stroke.Points = []inkPoint{{X: 100, Y: 100}, {X: x, Y: 105}}
+				el.Repaint()
+				tester.Frame()
+			}
+		})
+
+		b.Run(fmt.Sprintf("CommitPenWith_%dExisting", n), func(b *testing.B) {
+			base := makeInkBenchStrokes(n)
+			extra := inkStroke{
+				Color:  "#0A66FF",
+				Width:  3.5,
+				Points: []inkPoint{{X: 120, Y: 120, Pressure: 0.5}, {X: 160, Y: 135, Pressure: 0.7}, {X: 200, Y: 125, Pressure: 0.6}},
+			}
+			data := drawingState{data: notebook.Drawing{Ink: slices.Clone(base)}}
+			var el ui.Element
+			tester := ui.NewTester(func() {
+				el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+					data.drawInk(p, rect, light, "", rect.X, rect.Y, 1, &data.canvas)
+				})
+			}, 900, 700)
+			tester.Frame()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				if i%64 == 0 {
+					b.StopTimer()
+					data.data.Ink = slices.Clone(base)
+					data.canvas = inkLayers{}
+					el.Repaint()
+					tester.Frame()
+					b.StartTimer()
+				}
+				data.data.Ink = append(slices.Clone(data.data.Ink), extra)
+				el.Repaint()
+				tester.Frame()
+			}
+		})
+
+		b.Run(fmt.Sprintf("PanFrame_%d", n), func(b *testing.B) {
+			data := drawingState{data: notebook.Drawing{Ink: makeInkBenchStrokes(n)}}
+			var panX, panY float32
+			var el ui.Element
+			tester := ui.NewTester(func() {
+				el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+					data.drawInk(p, rect, light, "", rect.X+panX, rect.Y+panY, 1, &data.canvas)
+				})
+			}, 900, 700)
+			tester.Frame()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				if i%2 == 0 {
+					panX += 4
+					panY += 3
+				} else {
+					panX -= 4
+					panY -= 3
+				}
+				el.Repaint()
+				tester.Frame()
+			}
+		})
+	}
+}
+
+func renderInkFullRef(strokes []inkStroke, gesture inkGesture, p palette, ox, oy, scale, w, h float32) *image.RGBA {
+	ref := drawingState{data: notebook.Drawing{Ink: strokes}, gesture: gesture}
+	bg := style.Hex("#ffffff")
+	if p.dark {
+		bg = style.Hex("#1e1e1e")
+	}
+	tester := ui.NewTester(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(bg)).Draw(func(painter *ui.Painter, rect ui.Rect) {
+			ref.drawInk(painter, rect, p, "", rect.X+ox, rect.Y+oy, scale, &ref.canvas)
+		})
+	}, w, h)
+	tester.Frame()
+	return tester.Image()
+}
+
+func assertImagesPixelEqual(t *testing.T, label string, got, want *image.RGBA) {
+	t.Helper()
+	if got.Bounds() != want.Bounds() {
+		t.Fatalf("%s: bounds mismatch got=%v want=%v", label, got.Bounds(), want.Bounds())
+	}
+	if bytes.Equal(got.Pix, want.Pix) {
+		return
+	}
+	b := got.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			g, w := got.RGBAAt(x, y), want.RGBAAt(x, y)
+			if g != w {
+				t.Fatalf("%s: first pixel mismatch at (%d,%d): got=%v want=%v", label, x, y, g, w)
+			}
+		}
+	}
+}
+
+func TestInkLayerIncrementalPixelEquivalence(t *testing.T) {
+	t.Run("LiveHighlighterOverlap", func(t *testing.T) {
+		first := inkStroke{Color: "#F4C545", Width: 14, Marker: true, Points: []inkPoint{{X: 25, Y: 50}, {X: 160, Y: 50}}}
+		data := drawingState{data: notebook.Drawing{Ink: []inkStroke{first}}}
+		var el ui.Element
+		tester := ui.NewTester(func() {
+			el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+				data.drawInk(p, rect, light, "", rect.X, rect.Y, 1, &data.canvas)
+			})
+		}, 200, 120)
+		tester.Frame()
+		_ = tester.Image()
+
+		markerStrokesBefore := data.canvas.stats.markerStrokes
+		markerFullBefore := data.canvas.stats.markerFull
+		for _, endY := range []float32{60, 75, 92} {
+			data.gesture = inkGesture{
+				tool: markerTool,
+				stroke: inkStroke{
+					Color:  first.Color,
+					Width:  14,
+					Marker: true,
+					Points: []inkPoint{{X: 90, Y: 20}, {X: 90, Y: endY}},
+				},
+			}
+			el.Repaint()
+			tester.Frame()
+			got := tester.Image()
+			want := renderInkFullRef(data.data.Ink, data.gesture, light, 0, 0, 1, 200, 120)
+			assertImagesPixelEqual(t, fmt.Sprintf("liveMarker endY=%.0f", endY), got, want)
+			single, overlap := got.RGBAAt(55, 50), got.RGBAAt(90, 50)
+			if single == (color.RGBA{255, 255, 255, 255}) || single != overlap {
+				t.Fatalf("live marker overlap opacity changed: single=%v overlap=%v", single, overlap)
+			}
+		}
+		if data.canvas.stats.markerStrokes != markerStrokesBefore || data.canvas.stats.markerFull != markerFullBefore {
+			t.Fatalf("live highlighter moves repainted committed markers: stats=%+v", data.canvas.stats)
+		}
+		// Releasing live highlighter frees liveMarkers canvas.
+		data.gesture = inkGesture{}
+		el.Repaint()
+		tester.Frame()
+		if data.canvas.liveMarkers != nil {
+			t.Fatal("expected liveMarkers canvas to be released when liveMarker becomes false")
+		}
+	})
+
+	t.Run("IncrementalAppendCommit", func(t *testing.T) {
+		base := makeInkBenchStrokes(40)
+		data := drawingState{data: notebook.Drawing{Ink: slices.Clone(base)}}
+		var el ui.Element
+		tester := ui.NewTester(func() {
+			el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+				data.drawInk(p, rect, light, "", rect.X, rect.Y, 1, &data.canvas)
+			})
+		}, 320, 220)
+		tester.Frame()
+		_ = tester.Image()
+
+		before := data.canvas.stats
+		newPen := inkStroke{Color: "#DF343B", Width: 4, Points: []inkPoint{{X: 30, Y: 30, Pressure: 0.6}, {X: 180, Y: 140, Pressure: 0.8}}}
+		data.data.Ink = append(slices.Clone(data.data.Ink), newPen)
+		el.Repaint()
+		tester.Frame()
+		assertImagesPixelEqual(t, "append pen", tester.Image(), renderInkFullRef(data.data.Ink, inkGesture{}, light, 0, 0, 1, 320, 220))
+		if data.canvas.stats.penAppend != before.penAppend+1 || data.canvas.stats.penFull != before.penFull ||
+			data.canvas.stats.penTileDraws != before.penTileDraws+1 || data.canvas.stats.markerStrokes != before.markerStrokes {
+			t.Fatalf("expected dirty-tile pen append without marker repaint: before=%+v after=%+v", before, data.canvas.stats)
+		}
+
+		before = data.canvas.stats
+		newMarker := inkStroke{Color: "#36BF97", Width: 14, Marker: true, Points: []inkPoint{{X: 40, Y: 100}, {X: 220, Y: 110}}}
+		data.data.Ink = append(slices.Clone(data.data.Ink), newMarker)
+		el.Repaint()
+		tester.Frame()
+		assertImagesPixelEqual(t, "append marker", tester.Image(), renderInkFullRef(data.data.Ink, inkGesture{}, light, 0, 0, 1, 320, 220))
+		if data.canvas.stats.markerAppend != before.markerAppend+1 || data.canvas.stats.markerFull != before.markerFull ||
+			data.canvas.stats.markerTileDraws != before.markerTileDraws+1 || data.canvas.stats.penStrokes != before.penStrokes {
+			t.Fatalf("expected dirty-tile marker append without pen repaint: before=%+v after=%+v", before, data.canvas.stats)
+		}
+	})
+
+	t.Run("PanTileReuseAndSubpixel", func(t *testing.T) {
+		strokes := makeInkBenchStrokes(120)
+		data := drawingState{data: notebook.Drawing{Ink: strokes}}
+		var ox, oy float32
+		var el ui.Element
+		tester := ui.NewTester(func() {
+			el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+				data.drawInk(p, rect, light, "", rect.X+ox, rect.Y+oy, 1, &data.canvas)
+			})
+		}, 320, 220)
+		tester.Frame()
+		_ = tester.Image()
+
+		steps := []struct {
+			name   string
+			dx, dy float32
+		}{
+			{"horizontal_pos", 17, 0},
+			{"horizontal_neg", -11, 0},
+			{"vertical_pos", 0, 15},
+			{"vertical_neg", 0, -13},
+			{"diagonal", -9, 11},
+			{"subpixel_same_int", 0.35, 0.4},
+			{"subpixel_cross_int", 0.9, 0.8},
+			{"pan_back_to_cached", -10, -10},
+		}
+		for _, st := range steps {
+			before := data.canvas.stats
+			ox += st.dx
+			oy += st.dy
+			el.Repaint()
+			tester.Frame()
+			got := tester.Image()
+			want := renderInkFullRef(strokes, inkGesture{}, light, ox, oy, 1, 320, 220)
+			assertImagesPixelEqual(t, st.name, got, want)
+			if data.canvas.stats.penFull != before.penFull || data.canvas.stats.markerFull != before.markerFull {
+				t.Fatalf("%s: same-scale pan should not trigger full invalidation: before=%+v after=%+v", st.name, before, data.canvas.stats)
+			}
+		}
+
+		// Simulate PDF viewport clipping changing vis rect Y and height during scrolling.
+		clipData := drawingState{data: notebook.Drawing{Pages: map[string][]inkStroke{"doc:0": strokes}}}
+		vis := ui.Rect{X: 0, Y: 0, W: 320, H: 180}
+		var sheetY float32
+		var clipEl ui.Element
+		clipTester := ui.NewTester(func() {
+			clipEl = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+				clipData.drawInk(p, vis, light, "doc:0", 0, sheetY, 1, &clipData.canvas)
+			})
+		}, 320, 220)
+		clipTester.Frame()
+		_ = clipTester.Image()
+		beforeClip := clipData.canvas.stats
+		vis = ui.Rect{X: 0, Y: 20, W: 320, H: 200}
+		sheetY = -12
+		clipEl.Repaint()
+		clipTester.Frame()
+		gotClip := clipTester.Image()
+		refClip := drawingState{data: notebook.Drawing{Pages: map[string][]inkStroke{"doc:0": strokes}}}
+		refTester := ui.NewTester(func() {
+			ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+				refClip.drawInk(p, vis, light, "doc:0", 0, sheetY, 1, &refClip.canvas)
+			})
+		}, 320, 220)
+		refTester.Frame()
+		assertImagesPixelEqual(t, "pdf_vis_resize_scroll", gotClip, refTester.Image())
+		if clipData.canvas.stats.penFull != beforeClip.penFull || clipData.canvas.stats.markerFull != beforeClip.markerFull {
+			t.Fatalf("pdf_vis_resize_scroll: expected tile reuse on viewport height change: before=%+v after=%+v", beforeClip, clipData.canvas.stats)
+		}
+	})
+
+	t.Run("FullRepaintFallbacksAndRelease", func(t *testing.T) {
+		strokes := []inkStroke{
+			{Color: "#0A66FF", Width: 4, Points: []inkPoint{{X: 20, Y: 40}, {X: 140, Y: 40}}},
+			{Color: "#F4C545", Width: 14, Marker: true, Points: []inkPoint{{X: 20, Y: 80}, {X: 140, Y: 80}}},
+		}
+		data := drawingState{data: notebook.Drawing{Ink: strokes}}
+		pal := light
+		var ox, oy float32
+		scale := float32(1)
+		var el ui.Element
+		tester := ui.NewTester(func() {
+			el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+				if pal.dark {
+					p.Fill(rect, style.Hex("#1e1e1e"), 0)
+				}
+				data.drawInk(p, rect, pal, "", rect.X+ox, rect.Y+oy, scale, &data.canvas)
+			})
+		}, 200, 140)
+		tester.Frame()
+		_ = tester.Image()
+
+		// Lasso recolor (same Points backing array).
+		recolored := slices.Clone(data.data.Ink)
+		recolored[0].Color = "#DF343B"
+		data.data.Ink = recolored
+		el.Repaint()
+		tester.Frame()
+		assertImagesPixelEqual(t, "lasso recolor", tester.Image(), renderInkFullRef(data.data.Ink, inkGesture{}, pal, ox, oy, scale, 200, 140))
+
+		// Zoom change.
+		scale = 1.5
+		el.Repaint()
+		tester.Frame()
+		assertImagesPixelEqual(t, "zoom", tester.Image(), renderInkFullRef(data.data.Ink, inkGesture{}, pal, ox, oy, scale, 200, 140))
+
+		// Dark theme toggle.
+		pal = dark
+		el.Repaint()
+		tester.Frame()
+		assertImagesPixelEqual(t, "dark theme", tester.Image(), renderInkFullRef(data.data.Ink, inkGesture{}, pal, ox, oy, scale, 200, 140))
+
+		// Non-overlapping pan jump.
+		ox, oy = 500, 500
+		el.Repaint()
+		tester.Frame()
+		assertImagesPixelEqual(t, "non-overlapping pan", tester.Image(), renderInkFullRef(data.data.Ink, inkGesture{}, pal, ox, oy, scale, 200, 140))
+
+		// Deleting all strokes releases all offscreen canvases and tile maps.
+		data.data.Ink = nil
+		el.Repaint()
+		tester.Frame()
+		if len(data.canvas.markers.tiles) != 0 || len(data.canvas.pens.tiles) != 0 || data.canvas.liveMarkers != nil {
+			t.Fatal("expected all offscreen tile caches and liveMarkers to be released when stroke list is empty")
+		}
+	})
+
+	t.Run("SeamlessAcrossTileBoundaries", func(t *testing.T) {
+		// Strokes crossing both x=256 and y=256 tile seams (including overlapping markers).
+		strokes := []inkStroke{
+			{Color: "#F4C545", Width: 18, Marker: true, Points: []inkPoint{{X: 200, Y: 256}, {X: 300, Y: 256}}},
+			{Color: "#F4C545", Width: 18, Marker: true, Points: []inkPoint{{X: 256, Y: 200}, {X: 256, Y: 270}}},
+			{Color: "#0A66FF", Width: 4.5, Points: []inkPoint{{X: 210, Y: 210, Pressure: 0.6}, {X: 295, Y: 272, Pressure: 0.9}}},
+		}
+		renderUntiledRef := func(ox, oy float32) *image.RGBA {
+			tester := ui.NewTester(func() {
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+					visPlaneX, visPlaneY := (rect.X - ox), (rect.Y - oy)
+					baseX, baseY := int(math.Floor(float64(visPlaneX))), int(math.Floor(float64(visPlaneY)))
+					fx, fy := visPlaneX-float32(baseX), visPlaneY-float32(baseY)
+					cw, ch := int(math.Ceil(float64(rect.W)))+2, int(math.Ceil(float64(rect.H)))+2
+					dx, dy := float32(1-baseX), float32(1-baseY)
+					src := ui.Rect{X: 1 + fx, Y: 1 + fy, W: rect.W, H: rect.H}
+					mc := ui.NewCanvas(cw, ch)
+					mc.Draw(p, func(cp *ui.Painter) {
+						for _, st := range strokes {
+							if st.Marker {
+								paintStroke(cp, st, dx, dy, 1, strokeColor(st, light))
+							}
+						}
+					})
+					p.ImageRegion(mc.Bitmap(), src, rect, ui.ImageOptions{Tint: light.mediaPaper.Alpha(.37)})
+					pc := ui.NewCanvas(cw, ch)
+					pc.Draw(p, func(cp *ui.Painter) {
+						for _, st := range strokes {
+							if !st.Marker {
+								paintStroke(cp, st, dx, dy, 1, strokeColor(st, light))
+							}
+						}
+					})
+					p.ImageRegion(pc.Bitmap(), src, rect)
+				})
+			}, 320, 280)
+			tester.Frame()
+			return tester.Image()
+		}
+		for _, off := range []struct {
+			name   string
+			ox, oy float32
+			maxDif int
+		}{
+			{"aligned", 0, 0, 0},
+			{"fractional_pos", 12.35, 7.65, 1},
+			{"fractional_neg", -14.7, -9.25, 1},
+		} {
+			got := renderInkFullRef(strokes, inkGesture{}, light, off.ox, off.oy, 1, 320, 280)
+			want := renderUntiledRef(off.ox, off.oy)
+			if off.maxDif == 0 {
+				assertImagesPixelEqual(t, "seamless_"+off.name, got, want)
+				continue
+			}
+			b := got.Bounds()
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					g, w := got.RGBAAt(x, y), want.RGBAAt(x, y)
+					dr := int(g.R) - int(w.R)
+					dg := int(g.G) - int(w.G)
+					db := int(g.B) - int(w.B)
+					da := int(g.A) - int(w.A)
+					if dr < -off.maxDif || dr > off.maxDif || dg < -off.maxDif || dg > off.maxDif ||
+						db < -off.maxDif || db > off.maxDif || da < -off.maxDif || da > off.maxDif {
+						t.Fatalf("seamless_%s: pixel mismatch >%d at (%d,%d): got=%v want=%v", off.name, off.maxDif, x, y, g, w)
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestInkLayerIncrementalRegressionCounts(t *testing.T) {
+	strokes := makeInkBenchStrokes(200)
+	data := drawingState{data: notebook.Drawing{Ink: slices.Clone(strokes)}}
+	var panX, panY float32
+	var el ui.Element
+	tester := ui.NewTester(func() {
+		el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+			data.drawInk(p, rect, light, "", rect.X+panX, rect.Y+panY, 1, &data.canvas)
+		})
+	}, 900, 700)
+	tester.Frame()
+	_ = tester.Image()
+
+	// 1. Live highlighter move must paint 0 committed markers and 0 committed pens.
+	before := data.canvas.stats
+	data.gesture = inkGesture{
+		tool: markerTool,
+		stroke: inkStroke{
+			Color: "#F4C545", Width: 14, Marker: true,
+			Points: []inkPoint{{X: 100, Y: 100}, {X: 180, Y: 110}},
+		},
+	}
+	el.Repaint()
+	tester.Frame()
+	_ = tester.Image()
+	if data.canvas.stats.markerStrokes != before.markerStrokes || data.canvas.stats.penStrokes != before.penStrokes ||
+		data.canvas.stats.markerFull != before.markerFull || data.canvas.stats.liveMarkerStrokes != before.liveMarkerStrokes+1 {
+		t.Fatalf("LiveHighlighterMove repainted committed strokes: before=%+v after=%+v", before, data.canvas.stats)
+	}
+	data.gesture = inkGesture{}
+	el.Repaint()
+	tester.Frame()
+
+	// 2. Single-stroke pen commit must dirty only the overlapped tile(s), not all viewport tiles or any marker tiles.
+	before = data.canvas.stats
+	data.data.Ink = append(slices.Clone(data.data.Ink), inkStroke{
+		Color: "#0A66FF", Width: 3.5,
+		Points: []inkPoint{{X: 120, Y: 120, Pressure: 0.5}, {X: 160, Y: 135, Pressure: 0.7}},
+	})
+	el.Repaint()
+	tester.Frame()
+	_ = tester.Image()
+	if data.canvas.stats.penAppend != before.penAppend+1 || data.canvas.stats.penFull != before.penFull ||
+		data.canvas.stats.penTileDraws != before.penTileDraws+1 || data.canvas.stats.markerStrokes != before.markerStrokes {
+		t.Fatalf("Single pen Commit repainted too many tiles: before=%+v after=%+v", before, data.canvas.stats)
+	}
+	if penDelta := data.canvas.stats.penStrokes - before.penStrokes; penDelta >= 40 {
+		t.Fatalf("Single pen Commit painted too many strokes in single tile: penDelta=%d", penDelta)
+	}
+
+	// 3. Small-delta pan must reuse existing tiles and paint far fewer strokes than a full repaint.
+	before = data.canvas.stats
+	panX, panY = -4, -3
+	el.Repaint()
+	tester.Frame()
+	_ = tester.Image()
+	penDelta := data.canvas.stats.penStrokes - before.penStrokes
+	markerDelta := data.canvas.stats.markerStrokes - before.markerStrokes
+	if data.canvas.stats.penFull != before.penFull || data.canvas.stats.markerFull != before.markerFull {
+		t.Fatalf("PanFrame triggered full invalidation: before=%+v after=%+v", before, data.canvas.stats)
+	}
+	if penDelta >= 100 || markerDelta >= 50 {
+		t.Fatalf("PanFrame painted too many strokes for 4x3px shift: penDelta=%d markerDelta=%d", penDelta, markerDelta)
+	}
+	// Panning back to already-cached region must paint 0 strokes.
+	beforeBack := data.canvas.stats
+	panX, panY = 0, 0
+	el.Repaint()
+	tester.Frame()
+	_ = tester.Image()
+	if data.canvas.stats.penStrokes != beforeBack.penStrokes || data.canvas.stats.markerStrokes != beforeBack.markerStrokes {
+		t.Fatalf("PanFrame back to cached region repainted strokes: before=%+v after=%+v", beforeBack, data.canvas.stats)
+	}
+}
+
+func TestInkLayerCrossLayerUndoEraseThenAppend(t *testing.T) {
+	p1 := inkStroke{Color: "#0A66FF", Width: 4, Points: []inkPoint{{X: 20, Y: 30, Pressure: 0.7}, {X: 160, Y: 30, Pressure: 0.7}}}
+	m1 := inkStroke{Color: "#F4C545", Width: 14, Marker: true, Points: []inkPoint{{X: 20, Y: 60}, {X: 160, Y: 60}}}
+	p2 := inkStroke{Color: "#DF343B", Width: 4, Points: []inkPoint{{X: 20, Y: 90, Pressure: 0.7}, {X: 160, Y: 90, Pressure: 0.7}}}
+	m2 := inkStroke{Color: "#36BF97", Width: 14, Marker: true, Points: []inkPoint{{X: 20, Y: 120}, {X: 160, Y: 120}}}
+	p3 := inkStroke{Color: "#149B79", Width: 4, Points: []inkPoint{{X: 20, Y: 150, Pressure: 0.7}, {X: 160, Y: 150, Pressure: 0.7}}}
+
+	white := color.RGBA{255, 255, 255, 255}
+
+	for _, paintAfterUndo := range []bool{true, false} {
+		name := "with_intervening_frame"
+		if !paintAfterUndo {
+			name = "without_intervening_frame"
+		}
+		t.Run("UndoPenThenDrawMarker_"+name, func(t *testing.T) {
+			data := drawingState{data: notebook.Drawing{Ink: []inkStroke{p1, m1, p2}}}
+			var el ui.Element
+			tester := ui.NewTester(func() {
+				el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+					data.drawInk(p, rect, light, "", rect.X, rect.Y, 1, &data.canvas)
+				})
+			}, 220, 190)
+			tester.Frame()
+			_ = tester.Image()
+
+			// Undo trailing pen stroke p2 (len shrinks 3 -> 2).
+			data.data.Ink = []inkStroke{p1, m1}
+			if paintAfterUndo {
+				el.Repaint()
+				tester.Frame()
+				assertImagesPixelEqual(t, "after undo p2", tester.Image(), renderInkFullRef(data.data.Ink, inkGesture{}, light, 0, 0, 1, 220, 190))
+			} else {
+				data.canvas.bounds.update(data.data.Ink)
+			}
+
+			// Commit new marker stroke m2 (len returns to 3 == old markerFrame.drawnIndex).
+			// Without cross-layer cursor invalidation, m2 would be skipped and vanish on lift.
+			data.data.Ink = []inkStroke{p1, m1, m2}
+			el.Repaint()
+			tester.Frame()
+			got := tester.Image()
+			want := renderInkFullRef(data.data.Ink, inkGesture{}, light, 0, 0, 1, 220, 190)
+			assertImagesPixelEqual(t, "after append m2", got, want)
+			if got.RGBAAt(90, 120) == white {
+				t.Fatal("newly drawn marker m2 vanished after undoing pen stroke p2")
+			}
+			if got.RGBAAt(90, 30) == white || got.RGBAAt(90, 60) == white {
+				t.Fatal("surviving strokes p1/m1 missing after undo+append")
+			}
+		})
+	}
+
+	t.Run("EraseMarkerThenDrawPen", func(t *testing.T) {
+		data := drawingState{data: notebook.Drawing{Ink: []inkStroke{p1, m1, p2, m2}}}
+		var el ui.Element
+		tester := ui.NewTester(func() {
+			el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+				data.drawInk(p, rect, light, "", rect.X, rect.Y, 1, &data.canvas)
+			})
+		}, 220, 190)
+		tester.Frame()
+		_ = tester.Image()
+
+		// Erase m2 via whole-stroke eraser (len shrinks 4 -> 3).
+		erased, changed := eraseStrokes(data.data.Ink, []inkPoint{{X: 90, Y: 120}}, 8, true)
+		if !changed || len(erased) != 3 {
+			t.Fatalf("expected eraser to remove m2: changed=%v len=%d", changed, len(erased))
+		}
+		data.data.Ink = erased
+		el.Repaint()
+		tester.Frame()
+		assertImagesPixelEqual(t, "after erase m2", tester.Image(), renderInkFullRef(data.data.Ink, inkGesture{}, light, 0, 0, 1, 220, 190))
+
+		// Draw new pen stroke p3 (len returns to 4).
+		data.data.Ink = append(slices.Clone(data.data.Ink), p3)
+		el.Repaint()
+		tester.Frame()
+		got := tester.Image()
+		want := renderInkFullRef(data.data.Ink, inkGesture{}, light, 0, 0, 1, 220, 190)
+		assertImagesPixelEqual(t, "after append p3", got, want)
+		if got.RGBAAt(90, 150) == white {
+			t.Fatal("newly drawn pen p3 vanished after erasing marker m2")
+		}
+		if got.RGBAAt(90, 30) == white || got.RGBAAt(90, 60) == white || got.RGBAAt(90, 90) == white {
+			t.Fatal("surviving strokes p1/m1/p2 missing after erase+append")
+		}
+	})
+}
+
+func TestInkLayerAcyclicColdTextureReplay(t *testing.T) {
+	// Exercise repeated incremental appends, pans, and live highlighter moves,
+	// then composite the cached inkLayers on a brand-new ui.NewTester (empty GPU/CPU
+	// texture cache) without redrawing any committed tiles. Any Canvas->Canvas ping-pong
+	// cycle would lose historical strokes when the fresh renderer replays retained Scenes.
+	strokes := []inkStroke{
+		{Color: "#0A66FF", Width: 4, Points: []inkPoint{{X: 20, Y: 30, Pressure: 0.7}, {X: 180, Y: 30, Pressure: 0.7}}},
+		{Color: "#F4C545", Width: 14, Marker: true, Points: []inkPoint{{X: 20, Y: 60}, {X: 180, Y: 60}}},
+	}
+	data := drawingState{data: notebook.Drawing{Ink: slices.Clone(strokes)}}
+	var ox, oy float32
+	var el ui.Element
+	tester := ui.NewTester(func() {
+		el = ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+			data.drawInk(p, rect, light, "", rect.X+ox, rect.Y+oy, 1, &data.canvas)
+		})
+	}, 300, 240)
+	tester.Frame()
+	_ = tester.Image()
+
+	// Perform 6 sequential appends (alternating pen & marker) and pans.
+	for i := range 6 {
+		y := float32(85 + i*22)
+		if i%2 == 0 {
+			data.data.Ink = append(slices.Clone(data.data.Ink), inkStroke{
+				Color: "#DF343B", Width: 4,
+				Points: []inkPoint{{X: 25, Y: y, Pressure: 0.7}, {X: 220, Y: y, Pressure: 0.7}},
+			})
+		} else {
+			data.data.Ink = append(slices.Clone(data.data.Ink), inkStroke{
+				Color: "#36BF97", Width: 14, Marker: true,
+				Points: []inkPoint{{X: 25, Y: y}, {X: 220, Y: y}},
+			})
+		}
+		ox += 3.25
+		oy -= 2.5
+		el.Repaint()
+		tester.Frame()
+		_ = tester.Image()
+	}
+
+	// Verify all non-empty committed tiles hold distinct Canvas instances.
+	seen := map[*ui.Canvas]bool{}
+	for _, layer := range []*inkTileLayer{&data.canvas.markers, &data.canvas.pens} {
+		for k, tile := range layer.tiles {
+			if tile == nil || tile.empty {
+				continue
+			}
+			if tile.canvas == nil {
+				t.Fatalf("non-empty tile %v has nil canvas", k)
+			}
+			if seen[tile.canvas] {
+				t.Fatalf("duplicate Canvas pointer across tiles: %v", k)
+			}
+			seen[tile.canvas] = true
+		}
+	}
+	if len(seen) == 0 {
+		t.Fatal("expected non-empty committed tiles before cold replay")
+	}
+
+	// Cold-renderer replay #1: committed layers only (simulates GPU texture eviction after idle).
+	statsBefore := data.canvas.stats
+	coldTester := ui.NewTester(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+			data.drawInk(p, rect, light, "", rect.X+ox, rect.Y+oy, 1, &data.canvas)
+		})
+	}, 300, 240)
+	coldTester.Frame()
+	coldImg := coldTester.Image()
+	if data.canvas.stats.penTileDraws != statsBefore.penTileDraws || data.canvas.stats.markerTileDraws != statsBefore.markerTileDraws {
+		t.Fatalf("cold replay unexpectedly redrew tiles instead of replaying retained Scenes: before=%+v after=%+v", statsBefore, data.canvas.stats)
+	}
+	assertImagesPixelEqual(t, "cold texture replay (committed)", coldImg, renderInkFullRef(data.data.Ink, inkGesture{}, light, ox, oy, 1, 300, 240))
+
+	// Cold-renderer replay #2: with active liveMarker (verifies liveMarkers -> markerTiles DAG).
+	data.gesture = inkGesture{
+		tool: markerTool,
+		stroke: inkStroke{
+			Color: "#F4C545", Width: 14, Marker: true,
+			Points: []inkPoint{{X: 100, Y: 20}, {X: 100, Y: 200}},
+		},
+	}
+	el.Repaint()
+	tester.Frame()
+	_ = tester.Image()
+
+	statsBeforeLive := data.canvas.stats
+	coldLiveTester := ui.NewTester(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Hex("#ffffff"))).Draw(func(p *ui.Painter, rect ui.Rect) {
+			data.drawInk(p, rect, light, "", rect.X+ox, rect.Y+oy, 1, &data.canvas)
+		})
+	}, 300, 240)
+	coldLiveTester.Frame()
+	coldLiveImg := coldLiveTester.Image()
+	if data.canvas.stats.markerTileDraws != statsBeforeLive.markerTileDraws || data.canvas.stats.penTileDraws != statsBeforeLive.penTileDraws {
+		t.Fatalf("cold live replay unexpectedly redrew committed tiles: before=%+v after=%+v", statsBeforeLive, data.canvas.stats)
+	}
+	assertImagesPixelEqual(t, "cold texture replay (liveMarker)", coldLiveImg, renderInkFullRef(data.data.Ink, data.gesture, light, ox, oy, 1, 300, 240))
 }
 
 func TestExcerptTargetParentPinningAndStrip(t *testing.T) {

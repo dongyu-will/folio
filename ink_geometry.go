@@ -42,22 +42,80 @@ func inkBounds(points []inkPoint) ui.Rect {
 }
 
 type strokeBoundsCache struct {
-	strokes  []inkStroke
-	boxes    []ui.Rect
-	extent   ui.Rect
-	revision uint64
+	strokes        []inkStroke
+	boxes          []ui.Rect
+	extent         ui.Rect
+	revision       uint64
+	markerRev      uint64
+	penRev         uint64
+	markerResetRev uint64
+	penResetRev    uint64
+	sliceResetRev  uint64
+	markerCount    int
+	penCount       int
+	markerAppended bool
+	penAppended    bool
+}
+
+func sameStrokePoints(a, b []inkPoint) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || &a[0] == &b[0]
+}
+
+func sameStrokeIdentity(a, b inkStroke) bool {
+	return a.Marker == b.Marker && a.Color == b.Color && a.Width == b.Width && sameStrokePoints(a.Points, b.Points)
 }
 
 func (c *strokeBoundsCache) update(strokes []inkStroke) {
 	if len(c.strokes) == len(strokes) && (len(strokes) == 0 || &c.strokes[0] == &strokes[0]) {
 		return
 	}
+	prevLen := len(c.strokes)
+	shared := min(prevLen, len(strokes))
+	markerPrefixSame := true
+	penPrefixSame := true
+	for i := range shared {
+		prev, cur := c.strokes[i], strokes[i]
+		if prev.Marker != cur.Marker {
+			markerPrefixSame = false
+			penPrefixSame = false
+		} else if !sameStrokeIdentity(prev, cur) {
+			if cur.Marker {
+				markerPrefixSame = false
+			} else {
+				penPrefixSame = false
+			}
+		}
+	}
+	for i := shared; i < prevLen; i++ {
+		if c.strokes[i].Marker {
+			markerPrefixSame = false
+		} else {
+			penPrefixSame = false
+		}
+	}
+	var addedMarkers, addedPens int
+	for i := shared; i < len(strokes); i++ {
+		if strokes[i].Marker {
+			addedMarkers++
+		} else {
+			addedPens++
+		}
+	}
+
 	c.boxes = slices.Grow(c.boxes, max(0, len(strokes)-len(c.boxes)))[:len(strokes)]
 	c.extent = ui.Rect{}
+	markerCount, penCount := 0, 0
 	for i, stroke := range strokes {
+		if stroke.Marker {
+			markerCount++
+		} else {
+			penCount++
+		}
 		points := stroke.Points
-		same := i < len(c.strokes) && len(c.strokes[i].Points) == len(points) &&
-			(len(points) == 0 || &c.strokes[i].Points[0] == &points[0])
+		same := i < prevLen && sameStrokePoints(c.strokes[i].Points, points)
 		if !same {
 			c.boxes[i] = inkBounds(points)
 		}
@@ -69,6 +127,26 @@ func (c *strokeBoundsCache) update(strokes []inkStroke) {
 	}
 	c.strokes = strokes
 	c.revision++
+	c.markerCount = markerCount
+	c.penCount = penCount
+	pureTailAppend := len(strokes) >= prevLen && markerPrefixSame && penPrefixSame
+	if !pureTailAppend {
+		c.sliceResetRev++
+	}
+	c.markerAppended = pureTailAppend && addedMarkers > 0
+	c.penAppended = pureTailAppend && addedPens > 0
+	if !markerPrefixSame {
+		c.markerResetRev++
+		c.markerRev++
+	} else if addedMarkers > 0 {
+		c.markerRev++
+	}
+	if !penPrefixSame {
+		c.penResetRev++
+		c.penRev++
+	} else if addedPens > 0 {
+		c.penRev++
+	}
 }
 
 func unionRect(a, b ui.Rect) ui.Rect {
@@ -159,14 +237,17 @@ func paintStroke(paint *ui.Painter, stroke inkStroke, ox, oy, scale float32, col
 	paintBoundedStroke(paint, stroke, inkBounds(stroke.Points), ox, oy, scale, color)
 }
 
-func paintBoundedStroke(paint *ui.Painter, stroke inkStroke, b ui.Rect, ox, oy, scale float32, color s.Color) {
-	if len(stroke.Points) == 0 {
-		return
+func strokeOverlapsRect(stroke inkStroke, b ui.Rect, ox, oy, scale float32, r ui.Rect) bool {
+	if len(stroke.Points) == 0 || r.W <= 0 || r.H <= 0 {
+		return false
 	}
 	margin := stroke.Width * scale
-	vis := paint.Visible()
-	if ox+(b.X+b.W)*scale+margin < vis.X || ox+b.X*scale-margin > vis.X+vis.W ||
-		oy+(b.Y+b.H)*scale+margin < vis.Y || oy+b.Y*scale-margin > vis.Y+vis.H {
+	return !(ox+(b.X+b.W)*scale+margin < r.X || ox+b.X*scale-margin > r.X+r.W ||
+		oy+(b.Y+b.H)*scale+margin < r.Y || oy+b.Y*scale-margin > r.Y+r.H)
+}
+
+func paintBoundedStroke(paint *ui.Painter, stroke inkStroke, b ui.Rect, ox, oy, scale float32, color s.Color) {
+	if !strokeOverlapsRect(stroke, b, ox, oy, scale, paint.Visible()) {
 		return
 	}
 	radius := func(p inkPoint) float32 {
