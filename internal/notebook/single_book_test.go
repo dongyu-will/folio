@@ -3,12 +3,15 @@ package notebook
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestSingleBookOpsDoNotReadUnrelatedShards(t *testing.T) {
@@ -409,5 +412,240 @@ func TestMissingBookStatesDistinct(t *testing.T) {
 	}
 	if len(gotKept.Documents) != 1 || gotKept.Documents[0].LastPage != 7 {
 		t.Fatalf("keptBook LastPage not persisted: %+v", gotKept.Documents)
+	}
+}
+
+func TestSaveDocumentPageSidecarPersistenceAndNoShardRewrite(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+
+	book := Book{
+		ID:        "hash-sidecar/topic-sidecar",
+		Title:     "侧车测试本",
+		Roots:     []string{"n1"},
+		Notes:     []Note{{ID: "n1", Title: "笔记 1", Body: "正文内容"}},
+		Documents: []Document{{ID: "doc-1", Title: "讲义.pdf", LastPage: 1, LastPageUpdatedAt: 100}},
+	}
+	if err := store.writeAllShards(Library{Books: []Book{book}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	shardPath := filepath.Join(store.booksDir(), bookFileName(book.ID))
+	fixedTime := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(shardPath, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	origShardBytes, err := os.ReadFile(shardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Stat(shardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cold call validates shard and writes reading_state.json; warm calls reuse cached binding.
+	for _, page := range []int{5, 8, 12, 12} {
+		if err := store.SaveDocumentPage(book.ID, "doc-1", page); err != nil {
+			t.Fatalf("SaveDocumentPage(%d) failed: %v", page, err)
+		}
+	}
+
+	// Verify books/<hash>.json was NOT rewritten (unchanged mtime and exact bytes).
+	afterInfo, err := os.Stat(shardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(origInfo.ModTime()) {
+		t.Fatalf("book shard mtime changed: want %v, got %v", origInfo.ModTime(), afterInfo.ModTime())
+	}
+	afterShardBytes, err := os.ReadFile(shardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(origShardBytes, afterShardBytes) {
+		t.Fatal("book shard bytes were modified by SaveDocumentPage")
+	}
+
+	// Verify reading_state.json exists and has versioned compact content.
+	sidecarData, err := os.ReadFile(store.readingStatePath())
+	if err != nil {
+		t.Fatalf("expected reading_state.json on disk: %v", err)
+	}
+	var state readingStateFile
+	if err := json.Unmarshal(sidecarData, &state); err != nil {
+		t.Fatalf("invalid reading_state.json: %v", err)
+	}
+	if state.Version != readingStateVersion || state.Books[book.ID]["doc-1"].LastPage != 12 {
+		t.Fatalf("unexpected reading_state.json content: %+v", state)
+	}
+
+	// Verify both Store.Book and Store.Read overlay the sidecar position on current and fresh Store instances.
+	for _, st := range []*Store{store, NewStore(dir)} {
+		gotBook, err := st.Book(book.ID)
+		if err != nil {
+			t.Fatalf("Store.Book failed: %v", err)
+		}
+		if len(gotBook.Documents) != 1 || gotBook.Documents[0].LastPage != 12 {
+			t.Fatalf("Store.Book LastPage = %+v, want 12", gotBook.Documents)
+		}
+		gotLib, err := st.Read()
+		if err != nil {
+			t.Fatalf("Store.Read failed: %v", err)
+		}
+		if len(gotLib.Books) != 1 || len(gotLib.Books[0].Documents) != 1 || gotLib.Books[0].Documents[0].LastPage != 12 {
+			t.Fatalf("Store.Read LastPage = %+v, want 12", gotLib.Books)
+		}
+	}
+
+	// Subsequent writeBook via SaveNote naturally coalesces the latest LastPage into the shard.
+	if _, err := store.SaveNote(book.ID, "n1", "笔记 1-已改", "新正文"); err != nil {
+		t.Fatalf("SaveNote failed: %v", err)
+	}
+	if err := os.Remove(store.readingStatePath()); err != nil {
+		t.Fatalf("remove reading_state.json: %v", err)
+	}
+	coalesced, err := NewStore(dir).Book(book.ID)
+	if err != nil {
+		t.Fatalf("Book after coalescing failed: %v", err)
+	}
+	if len(coalesced.Documents) != 1 || coalesced.Documents[0].LastPage != 12 {
+		t.Fatalf("expected coalesced LastPage=12 in shard, got %+v", coalesced.Documents)
+	}
+}
+
+func TestReadingStateFallbackAndCorruptSidecar(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+
+	book := Book{
+		ID:        "hash-legacy/topic-legacy",
+		Title:     "旧分片测试本",
+		Roots:     []string{"n1"},
+		Notes:     []Note{{ID: "n1", Title: "笔记", Body: "正文"}},
+		Documents: []Document{{ID: "doc-legacy", Title: "讲义.pdf", LastPage: 6, LastPageUpdatedAt: 500}},
+	}
+	if err := store.writeAllShards(Library{Books: []Book{book}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing reading_state.json falls back to shard LastPage.
+	got, err := store.Book(book.ID)
+	if err != nil || got.Documents[0].LastPage != 6 {
+		t.Fatalf("missing sidecar fallback failed: got=%+v err=%v", got.Documents, err)
+	}
+
+	// 2. Older sidecar timestamp does not overwrite newer shard LastPage.
+	older, err := json.Marshal(readingStateFile{
+		Version: readingStateVersion,
+		Books: map[string]map[string]documentReadingPos{
+			book.ID: {"doc-legacy": {LastPage: 2, LastPageUpdatedAt: 400}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.readingStatePath(), older, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Book(book.ID)
+	if err != nil || got.Documents[0].LastPage != 6 {
+		t.Fatalf("older sidecar should not override shard: got=%+v err=%v", got.Documents, err)
+	}
+	lib, err := store.Read()
+	if err != nil || lib.Books[0].Documents[0].LastPage != 6 {
+		t.Fatalf("Read with older sidecar should keep shard page 6: got=%+v err=%v", lib.Books, err)
+	}
+
+	// 3. Corrupt reading_state.json falls back cleanly to shard values without losing book data.
+	if err := os.WriteFile(store.readingStatePath(), []byte("{corrupt-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Book(book.ID)
+	if err != nil || got.Documents[0].LastPage != 6 || got.Notes[0].Title != "笔记" {
+		t.Fatalf("corrupt sidecar should fall back cleanly on Book(): got=%+v err=%v", got, err)
+	}
+	lib, err = store.Read()
+	if err != nil || len(lib.Books) != 1 || lib.Books[0].Documents[0].LastPage != 6 {
+		t.Fatalf("corrupt sidecar should fall back cleanly on Read(): got=%+v err=%v", lib.Books, err)
+	}
+
+	// 4. Subsequent SaveDocumentPage recovers by atomically replacing corrupt reading_state.json.
+	if err := store.SaveDocumentPage(book.ID, "doc-legacy", 9); err != nil {
+		t.Fatalf("SaveDocumentPage recovery failed: %v", err)
+	}
+	got, err = NewStore(dir).Book(book.ID)
+	if err != nil || got.Documents[0].LastPage != 9 {
+		t.Fatalf("expected recovered LastPage=9, got=%+v err=%v", got.Documents, err)
+	}
+}
+
+func TestDeleteBookPrunesReadingStateAndConcurrentSave(t *testing.T) {
+	store := NewStore(t.TempDir())
+	bookA := Book{
+		ID:        "hash-a/topic-a",
+		Title:     "本 A",
+		Documents: []Document{{ID: "doc-a", Title: "A.pdf", LastPage: 1}},
+	}
+	bookB := Book{
+		ID:        "hash-b/topic-b",
+		Title:     "本 B",
+		Documents: []Document{{ID: "doc-b", Title: "B.pdf", LastPage: 1}},
+	}
+	if err := store.writeAllShards(Library{Books: []Book{bookA, bookB}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveDocumentPage(bookA.ID, "doc-a", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveDocumentPage(bookB.ID, "doc-b", 20); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete A: A is pruned from reading_state.json while B remains intact.
+	if _, err := store.DeleteBook(bookA.ID); err != nil {
+		t.Fatalf("DeleteBook(A) failed: %v", err)
+	}
+	data, err := os.ReadFile(store.readingStatePath())
+	if err != nil {
+		t.Fatalf("expected reading_state.json to remain for book B: %v", err)
+	}
+	var state readingStateFile
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := state.Books[bookA.ID]; exists {
+		t.Fatalf("deleted book A still present in reading_state.json: %+v", state.Books)
+	}
+	if state.Books[bookB.ID]["doc-b"].LastPage != 20 {
+		t.Fatalf("book B reading state damaged after DeleteBook(A): %+v", state.Books)
+	}
+
+	// Concurrent SaveDocumentPage and DeleteBook on B must not race or leave B in reading_state.json.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for p := 21; ; p++ {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = store.SaveDocumentPage(bookB.ID, "doc-b", (p%100)+1)
+			}
+		}
+	}()
+	if _, err := store.DeleteBook(bookB.ID); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("DeleteBook(B) failed: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+
+	if _, err := os.Stat(store.readingStatePath()); !errors.Is(err, os.ErrNotExist) {
+		raw, _ := os.ReadFile(store.readingStatePath())
+		t.Fatalf("expected reading_state.json removed after deleting all books, stat err=%v content=%s", err, raw)
 	}
 }
