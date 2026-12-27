@@ -81,6 +81,46 @@ func (b *backupBudget) add(size int64, export bool) error {
 	return nil
 }
 
+type backupDrawingSnapshot struct {
+	name    string
+	drawing Drawing
+}
+
+type backupBlobEntry struct {
+	name    string
+	size    int64
+	modTime time.Time
+}
+
+func statCommittedBlobs(names []string, resolve func(string) (diskPath, entryName string, ok bool)) ([]backupBlobEntry, []string, error) {
+	slices.Sort(names)
+	blobs := make([]backupBlobEntry, 0, len(names))
+	keys := make([]string, 0, len(names))
+	for _, key := range names {
+		diskPath, entryName, ok := resolve(key)
+		if !ok || diskPath == "" {
+			continue
+		}
+		info, err := os.Lstat(diskPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		blobs = append(blobs, backupBlobEntry{
+			name:    entryName,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+		keys = append(keys, key)
+	}
+	return blobs, keys, nil
+}
+
 // ExportBackupZIP writes a full self-contained archive of the library index,
 // book shards, normalized drawings, settings, media attachments, and PDFs.
 func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
@@ -91,19 +131,163 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 		return errors.New("导出目标为空")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.settingsMu.Lock()
-	defer s.settingsMu.Unlock()
-	s.drawingMu.Lock()
-	defer s.drawingMu.Unlock()
-	s.readingMu.Lock()
-	defer s.readingMu.Unlock()
+	s.layoutMu.RLock()
+	defer s.layoutMu.RUnlock()
 
-	_, lib, err := s.readIndexAndLibraryWithReadingLocked()
-	if err != nil {
-		return fmt.Errorf("读取笔记本库失败：%w", err)
+	var pinnedMedia []string
+	var pinnedDocs []string
+	defer func() {
+		for _, name := range pinnedMedia {
+			s.releaseInFlightMedia(name)
+		}
+		for _, id := range pinnedDocs {
+			s.releaseInFlightDocument(id)
+		}
+	}()
+
+	var (
+		lib           Library
+		cleanSettings []byte
+		hasSettings   bool
+		drawings      []backupDrawingSnapshot
+		mediaFiles    []backupBlobEntry
+		docFiles      []backupBlobEntry
+	)
+
+	// Short locked snapshot phase: capture validated metadata (including reading_state.json
+	// sidecar positions via readIndexAndLibraryWithReadingLocked), sanitized settings,
+	// normalized drawings, and pin only committed media/PDF blobs referenced by lib.Books
+	// before releasing locks.
+	if err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		if err := func() error {
+			s.readingMu.Lock()
+			defer s.readingMu.Unlock()
+			var readErr error
+			_, lib, readErr = s.readIndexAndLibraryWithReadingLocked()
+			if readErr != nil {
+				return fmt.Errorf("读取笔记本库失败：%w", readErr)
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+
+		// Read and sanitize settings.json, releasing settingsMu immediately after.
+		if err := func() error {
+			s.settingsMu.Lock()
+			defer s.settingsMu.Unlock()
+			if settingsData, err := os.ReadFile(filepath.Join(s.dir, "settings.json")); err == nil {
+				var st Settings
+				if err := json.Unmarshal(settingsData, &st); err != nil {
+					return fmt.Errorf("无法解析设置文件，已中止备份：%w", err)
+				}
+				// Re-marshal through Settings so deprecated legacy keys (e.g. webdavUrl
+				// with embedded credentials or tokens) are never propagated into backups.
+				cleanSettings, err = json.MarshalIndent(st, "", "  ")
+				if err != nil {
+					return fmt.Errorf("无法序列化设置文件，已中止备份：%w", err)
+				}
+				hasSettings = true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("读取设置文件失败：%w", err)
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+
+		// Materialize drawings (replaying any uncheckpointed journal patches) into
+		// normalized drawing structs, releasing drawingMu immediately after.
+		if err := func() error {
+			s.drawingMu.Lock()
+			defer s.drawingMu.Unlock()
+			drawingsDir := filepath.Join(s.dir, "drawings")
+			entries, err := os.ReadDir(drawingsDir)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("读取手写目录失败：%w", err)
+			}
+			if err == nil {
+				seenDrawings := map[string]bool{}
+				for _, entry := range entries {
+					name := entry.Name()
+					if strings.HasPrefix(name, ".") {
+						continue
+					}
+					var baseFile string
+					if !entry.IsDir() && strings.HasSuffix(name, ".json") {
+						baseFile = name
+					} else if entry.IsDir() && strings.HasSuffix(name, ".journal") {
+						baseFile = strings.TrimSuffix(name, ".journal") + ".json"
+					} else {
+						continue
+					}
+					if seenDrawings[baseFile] {
+						continue
+					}
+					seenDrawings[baseFile] = true
+					drawing, _, err := s.readDrawing(filepath.Join(drawingsDir, baseFile))
+					if err != nil {
+						return fmt.Errorf("读取手写数据失败：%w", err)
+					}
+					drawings = append(drawings, backupDrawingSnapshot{
+						name:    baseFile,
+						drawing: drawing,
+					})
+				}
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+
+		// Stat and pin only committed media and PDF blobs referenced by lib.Books
+		// before releasing s.mu so uncommitted or orphaned files from concurrent
+		// imports are neither pinned nor packed into the archive.
+		refMedia := referencedMedia(lib.Books)
+		mediaNames := make([]string, 0, len(refMedia))
+		for name := range refMedia {
+			mediaNames = append(mediaNames, name)
+		}
+		var mediaKeys []string
+		var err error
+		mediaFiles, mediaKeys, err = statCommittedBlobs(mediaNames, func(name string) (string, string, bool) {
+			p := s.MediaPath(name)
+			return p, name, p != ""
+		})
+		if err != nil {
+			return mapDiskSpaceError(err)
+		}
+		for _, name := range mediaKeys {
+			s.addInFlightMedia(name)
+			pinnedMedia = append(pinnedMedia, name)
+		}
+
+		refDocs := referencedDocuments(lib.Books)
+		docIDs := make([]string, 0, len(refDocs))
+		for id := range refDocs {
+			docIDs = append(docIDs, id)
+		}
+		var docKeys []string
+		docFiles, docKeys, err = statCommittedBlobs(docIDs, func(id string) (string, string, bool) {
+			p := s.DocumentPath(id)
+			return p, id + ".pdf", p != ""
+		})
+		if err != nil {
+			return mapDiskSpaceError(err)
+		}
+		for _, id := range docKeys {
+			s.addInFlightDocument(id)
+			pinnedDocs = append(pinnedDocs, id)
+		}
+		return nil
+	}(); err != nil {
+		return err
 	}
+
+	// Unlocked ZIP streaming phase (protected by layoutMu.RLock and in-flight blob pins).
 	idxData, err := json.Marshal(makeIndex(lib.Books))
 	if err != nil {
 		return err
@@ -146,22 +330,10 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 	if err := writeBytes("index.json", idxData, zip.Deflate); err != nil {
 		return err
 	}
-	if settingsData, err := os.ReadFile(filepath.Join(s.dir, "settings.json")); err == nil {
-		var st Settings
-		if err := json.Unmarshal(settingsData, &st); err != nil {
-			return fmt.Errorf("无法解析设置文件，已中止备份：%w", err)
-		}
-		// Re-marshal through Settings so deprecated legacy keys (e.g. webdavUrl
-		// with embedded credentials or tokens) are never propagated into backups.
-		cleanSettings, err := json.MarshalIndent(st, "", "  ")
-		if err != nil {
-			return fmt.Errorf("无法序列化设置文件，已中止备份：%w", err)
-		}
+	if hasSettings {
 		if err := writeBytes("settings.json", cleanSettings, zip.Deflate); err != nil {
 			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("读取设置文件失败：%w", err)
 	}
 
 	for _, book := range lib.Books {
@@ -170,46 +342,16 @@ func (s *Store) ExportBackupZIP(out io.Writer) (retErr error) {
 		}
 	}
 
-	// Materialize drawings (replaying any uncheckpointed journal patches) into
-	// normalized drawing files so restored backups do not depend on journals.
-	drawingsDir := filepath.Join(s.dir, "drawings")
-	entries, err := os.ReadDir(drawingsDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("读取手写目录失败：%w", err)
-	}
-	if err == nil {
-		seenDrawings := map[string]bool{}
-		for _, entry := range entries {
-			name := entry.Name()
-			if strings.HasPrefix(name, ".") {
-				continue
-			}
-			var baseFile string
-			if !entry.IsDir() && strings.HasSuffix(name, ".json") {
-				baseFile = name
-			} else if entry.IsDir() && strings.HasSuffix(name, ".journal") {
-				baseFile = strings.TrimSuffix(name, ".journal") + ".json"
-			} else {
-				continue
-			}
-			if seenDrawings[baseFile] {
-				continue
-			}
-			seenDrawings[baseFile] = true
-			drawing, _, err := s.readDrawing(filepath.Join(drawingsDir, baseFile))
-			if err != nil {
-				return fmt.Errorf("读取手写数据失败：%w", err)
-			}
-			if err := writeJSON("drawings/"+baseFile, drawing); err != nil {
-				return mapDiskSpaceError(err)
-			}
+	for _, d := range drawings {
+		if err := writeJSON("drawings/"+d.name, d.drawing); err != nil {
+			return mapDiskSpaceError(err)
 		}
 	}
 
-	if err := copyDirToZip(zw, s.mediaDir(), "media", zip.Store, &budget); err != nil {
+	if err := copyBlobEntriesToZip(zw, s.mediaDir(), "media", mediaFiles, zip.Store, &budget); err != nil {
 		return mapDiskSpaceError(err)
 	}
-	if err := copyDirToZip(zw, filepath.Join(s.dir, "documents"), "documents", zip.Store, &budget); err != nil {
+	if err := copyBlobEntriesToZip(zw, filepath.Join(s.dir, "documents"), "documents", docFiles, zip.Store, &budget); err != nil {
 		return mapDiskSpaceError(err)
 	}
 
@@ -230,39 +372,25 @@ func writeZipBytes(zw *zip.Writer, name string, data []byte, method uint16, mod 
 	return err
 }
 
-func copyDirToZip(zw *zip.Writer, diskDir, zipPrefix string, method uint16, budget *backupBudget) error {
-	entries, err := os.ReadDir(diskDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if err := budget.add(info.Size(), true); err != nil {
+func copyBlobEntriesToZip(zw *zip.Writer, diskDir, zipPrefix string, blobs []backupBlobEntry, method uint16, budget *backupBudget) error {
+	for _, blob := range blobs {
+		if err := budget.add(blob.size, true); err != nil {
 			return err
 		}
-		f, err := os.Open(filepath.Join(diskDir, entry.Name()))
+		f, err := os.Open(filepath.Join(diskDir, blob.name))
 		if err != nil {
 			return err
 		}
 		w, err := zw.CreateHeader(&zip.FileHeader{
-			Name:     zipPrefix + "/" + entry.Name(),
+			Name:     zipPrefix + "/" + blob.name,
 			Method:   method,
-			Modified: info.ModTime(),
+			Modified: blob.modTime,
 		})
 		if err != nil {
 			_ = f.Close()
 			return err
 		}
-		limit := min(backupMaxEntryBytes, backupMaxTotalBytes-(budget.total-info.Size()))
+		limit := min(backupMaxEntryBytes, backupMaxTotalBytes-(budget.total-blob.size))
 		n, copyErr := io.Copy(w, io.LimitReader(f, limit+1))
 		if err := errors.Join(copyErr, f.Close()); err != nil {
 			return err
@@ -273,7 +401,7 @@ func copyDirToZip(zw *zip.Writer, diskDir, zipPrefix string, method uint16, budg
 			}
 			return errors.New("笔记库总大小超出备份上限")
 		}
-		budget.total += n - info.Size()
+		budget.total += n - blob.size
 	}
 	return nil
 }
@@ -560,6 +688,8 @@ func (s *Store) RestoreBackupZIP(zipPath string) (Library, Settings, error) {
 		return Library{}, Settings{}, err
 	}
 
+	s.layoutMu.Lock()
+	defer s.layoutMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.settingsMu.Lock()

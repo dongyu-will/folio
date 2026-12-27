@@ -692,10 +692,29 @@ func TestWave3ImportQueueCancelAndEditingGuard(t *testing.T) {
 		t.Fatalf("expected batch summary toast, got err=%v msg=%q", app.messageError, app.message)
 	}
 
-	// 3. Cancel active import cleanly.
+	// 3. Cancel active import cleanly (including preview rollback on context.Canceled).
+	beforeBookID := app.bookID
+	beforeBooks := slices.Clone(app.books)
+	beforeBooksCount := len(beforeBooks)
+	previewBooks := make([]notebook.Book, 0, len(beforeBooks)+1)
+	for _, b := range beforeBooks {
+		previewBooks = append(previewBooks, notebook.Book{ID: b.ID, Title: b.Title})
+	}
+	previewBooks = append(previewBooks, notebook.Book{
+		ID:    "preview-cancel",
+		Title: "预览取消",
+		Roots: []string{"pn1"},
+		Notes: []notebook.Note{{ID: "pn1", Title: "预览"}},
+	})
 	started := make(chan struct{})
 	release := make(chan struct{})
-	app.importFileFn = func(path string, _ func(notebook.ImportResult)) (notebook.ImportResult, error) {
+	app.importFileFn = func(path string, preview func(notebook.ImportResult)) (notebook.ImportResult, error) {
+		if preview != nil {
+			preview(notebook.ImportResult{
+				Library: notebook.Library{Books: slices.Clone(previewBooks)},
+				BookID:  "preview-cancel",
+			})
+		}
 		close(started)
 		<-release
 		return notebook.ImportResult{}, context.Canceled
@@ -703,11 +722,62 @@ func TestWave3ImportQueueCancelAndEditingGuard(t *testing.T) {
 	app.enqueueImport("/tmp/cancel.marginnotes")
 	drain("start cancelable import")
 	<-started
+	drain("apply preview before cancel")
 	app.cancelImport()
 	close(release)
 	drain("finish canceled import")
 	if app.message != "已取消导入" || app.messageError {
 		t.Fatalf("expected 已取消导入 non-error toast, got err=%v msg=%q", app.messageError, app.message)
+	}
+	if app.bookID != beforeBookID || len(app.books) != beforeBooksCount {
+		t.Fatalf("expected preview rolled back to bookID=%q (len=%d), got bookID=%q (len=%d)", beforeBookID, beforeBooksCount, app.bookID, len(app.books))
+	}
+
+	// 4. Late cancel right before store returns committed result (err == nil) must apply committed result and clear queued batch items.
+	lateStarted := make(chan struct{})
+	lateRelease := make(chan struct{})
+	lateCalls := 0
+	committedBook := notebook.Book{
+		ID:    "b-late-committed",
+		Title: "已落盘笔记本",
+		Roots: []string{"ln1"},
+		Notes: []notebook.Note{{ID: "ln1", Title: "已保存节点"}},
+	}
+	app.importFileFn = func(path string, _ func(notebook.ImportResult)) (notebook.ImportResult, error) {
+		mu.Lock()
+		lateCalls++
+		mu.Unlock()
+		close(lateStarted)
+		<-lateRelease
+		return notebook.ImportResult{
+			Library: notebook.Library{Books: []notebook.Book{committedBook}},
+			BookID:  committedBook.ID,
+			Added:   1,
+		}, nil
+	}
+	app.enqueueImport("/tmp/late-committed-1.marginnotes", "/tmp/late-queued-2.marginnotes")
+	drain("start late-cancel batch import")
+	<-lateStarted
+	app.cancelImport()
+	close(lateRelease)
+	drain("finish late-cancel committed import")
+	if app.bookID != committedBook.ID || len(app.books) != 1 || app.books[0].ID != committedBook.ID {
+		t.Fatalf("expected committed book %q applied to UI on late cancel, got bookID=%q books=%d", committedBook.ID, app.bookID, len(app.books))
+	}
+	if app.message == "已取消导入" || app.messageError || !strings.Contains(app.message, "已导入") {
+		t.Fatalf("expected committed import toast instead of cancel message, got err=%v msg=%q", app.messageError, app.message)
+	}
+	app.importMu.Lock()
+	remainingQueued := len(app.importPaths)
+	app.importMu.Unlock()
+	if remainingQueued != 0 {
+		t.Fatalf("expected remaining queued batch items cleared on late cancel, got %d", remainingQueued)
+	}
+	mu.Lock()
+	gotLateCalls := lateCalls
+	mu.Unlock()
+	if gotLateCalls != 1 {
+		t.Fatalf("expected second queued item dropped after cancelImport, got %d importFileFn calls", gotLateCalls)
 	}
 }
 

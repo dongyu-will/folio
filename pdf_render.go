@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -459,7 +460,281 @@ var (
 	pdfInfoPageSizeRe = regexp.MustCompile(`(?m)^Page size:\s*([0-9.]+)\s*x\s*([0-9.]+)`)
 	mutoolPagesRe     = regexp.MustCompile(`(?i)Pages:\s*(\d+)`)
 	mutoolBoxRe       = regexp.MustCompile(`\[\s*([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s*\]`)
+
+	errNoWindowsPDFRenderer = errors.New("找不到可用 PDF 渲染器（请确认系统支持 Windows WinRT PDF 或安装 MuPDF/Poppler）")
+	windowsWinRTDisabled    atomic.Bool
 )
+
+const pdfCLIMetaCacheMaxEntries = 64
+
+type windowsPDFRenderBackends struct {
+	helperPath    func() string
+	lookPath      func(name string) (string, error)
+	winrtDisabled *atomic.Bool
+	runHelper     func(ctx context.Context, helper string) (pdfRenderResult, error)
+	runWinRT      func(ctx context.Context, powershell string) (pdfRenderResult, error)
+	runMutool     func(ctx context.Context, mutool string) (pdfRenderResult, error)
+	runPdftoppm   func(ctx context.Context, pdftoppm string) (pdfRenderResult, error)
+}
+
+func renderWindowsPDFWithFallback(ctx context.Context, b windowsPDFRenderBackends) (pdfRenderResult, error) {
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
+	}
+	var lastErr error
+	recordErr := func(res pdfRenderResult, err error) {
+		if err != nil {
+			lastErr = err
+		} else if res.Error != "" {
+			lastErr = errors.New(res.Error)
+		}
+	}
+	// 1. Prefer bundled WinRT C# helper daemon when packaged alongside the app.
+	if b.helperPath != nil && b.runHelper != nil {
+		if helper := b.helperPath(); helper != "" {
+			res, err := b.runHelper(ctx, helper)
+			if err == nil && res.Error == "" {
+				return res, nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pdfRenderResult{}, ctxErr
+			}
+			recordErr(res, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
+	}
+	// 2. Prefer built-in zero-dependency Windows 10/11 WinRT PdfDocument PowerShell daemon,
+	// unless WinRT was previously tripped as unavailable in this session.
+	if b.lookPath != nil && b.runWinRT != nil && (b.winrtDisabled == nil || !b.winrtDisabled.Load()) {
+		if ps, err := b.lookPath("powershell"); err == nil && ps != "" {
+			res, err := b.runWinRT(ctx, ps)
+			if err == nil && res.Error == "" {
+				return res, nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pdfRenderResult{}, ctxErr
+			}
+			// Trip the session circuit breaker only on environment/init/transport failures
+			// (non-nil error), not on per-document JSON errors (res.Error != "").
+			if err != nil && b.winrtDisabled != nil {
+				b.winrtDisabled.Store(true)
+			}
+			recordErr(res, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
+	}
+	// 3. Fallback to installed CLI PDF tools if present on PATH.
+	if b.lookPath != nil && b.runMutool != nil {
+		if mutool, err := b.lookPath("mutool"); err == nil && mutool != "" {
+			res, err := b.runMutool(ctx, mutool)
+			if err == nil && res.Error == "" {
+				return res, nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pdfRenderResult{}, ctxErr
+			}
+			recordErr(res, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
+	}
+	if b.lookPath != nil && b.runPdftoppm != nil {
+		if pdftoppm, err := b.lookPath("pdftoppm"); err == nil && pdftoppm != "" {
+			res, err := b.runPdftoppm(ctx, pdftoppm)
+			if err == nil && res.Error == "" {
+				return res, nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pdfRenderResult{}, ctxErr
+			}
+			recordErr(res, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return pdfRenderResult{}, err
+	}
+	if lastErr != nil {
+		return pdfRenderResult{}, lastErr
+	}
+	return pdfRenderResult{}, errNoWindowsPDFRenderer
+}
+
+type pdfExecLookupResult struct {
+	path string
+	err  error
+}
+
+type pdfExecPathCache struct {
+	mu      sync.RWMutex
+	gen     uint64
+	entries map[string]pdfExecLookupResult
+	lookup  func(string) (string, error)
+}
+
+func newPDFExecPathCache(lookup func(string) (string, error)) *pdfExecPathCache {
+	if lookup == nil {
+		lookup = exec.LookPath
+	}
+	return &pdfExecPathCache{
+		entries: make(map[string]pdfExecLookupResult),
+		lookup:  lookup,
+	}
+}
+
+func (c *pdfExecPathCache) lookPath(name string) (string, error) {
+	c.mu.RLock()
+	gen := c.gen
+	if res, ok := c.entries[name]; ok {
+		c.mu.RUnlock()
+		return res.path, res.err
+	}
+	c.mu.RUnlock()
+
+	lookup := c.lookup
+	if lookup == nil {
+		lookup = exec.LookPath
+	}
+	path, err := lookup(name)
+
+	c.mu.Lock()
+	if c.gen == gen {
+		if c.entries == nil {
+			c.entries = make(map[string]pdfExecLookupResult)
+		}
+		if existing, ok := c.entries[name]; ok {
+			c.mu.Unlock()
+			return existing.path, existing.err
+		}
+		c.entries[name] = pdfExecLookupResult{path: path, err: err}
+	}
+	c.mu.Unlock()
+	return path, err
+}
+
+func (c *pdfExecPathCache) reset() {
+	c.mu.Lock()
+	c.gen++
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+type pdfCLIMetaKey struct {
+	tool    string
+	path    string
+	size    int64
+	modNano int64
+}
+
+type pdfCLIMeta struct {
+	count  int
+	width  float32
+	height float32
+}
+
+type pdfCLIMetaCache struct {
+	mu      sync.Mutex
+	gen     uint64
+	maxSize int
+	entries map[pdfCLIMetaKey]pdfCLIMeta
+	order   []pdfCLIMetaKey
+}
+
+func newPDFCLIMetaCache(maxSize int) *pdfCLIMetaCache {
+	if maxSize <= 0 {
+		maxSize = pdfCLIMetaCacheMaxEntries
+	}
+	return &pdfCLIMetaCache{
+		maxSize: maxSize,
+		entries: make(map[pdfCLIMetaKey]pdfCLIMeta),
+	}
+}
+
+func pdfCLIMetaKeyForFile(tool, path string) (pdfCLIMetaKey, bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return pdfCLIMetaKey{}, false
+	}
+	return pdfCLIMetaKey{
+		tool:    tool,
+		path:    path,
+		size:    fi.Size(),
+		modNano: fi.ModTime().UnixNano(),
+	}, true
+}
+
+func (c *pdfCLIMetaCache) get(key pdfCLIMetaKey) (pdfCLIMeta, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	meta, ok := c.entries[key]
+	return meta, ok
+}
+
+func (c *pdfCLIMetaCache) put(key pdfCLIMetaKey, meta pdfCLIMeta) {
+	if meta.count <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.putLocked(key, meta)
+}
+
+func (c *pdfCLIMetaCache) putLocked(key pdfCLIMetaKey, meta pdfCLIMeta) {
+	if c.entries == nil {
+		c.entries = make(map[pdfCLIMetaKey]pdfCLIMeta)
+	}
+	if _, exists := c.entries[key]; exists {
+		c.entries[key] = meta
+		return
+	}
+	maxSize := c.maxSize
+	if maxSize <= 0 {
+		maxSize = pdfCLIMetaCacheMaxEntries
+	}
+	for len(c.entries) >= maxSize && len(c.order) > 0 {
+		oldest := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order = c.order[:len(c.order)-1]
+		delete(c.entries, oldest)
+	}
+	c.entries[key] = meta
+	c.order = append(c.order, key)
+}
+
+func (c *pdfCLIMetaCache) getOrProbe(tool, path string, probe func() (pdfCLIMeta, bool)) pdfCLIMeta {
+	key, hasKey := pdfCLIMetaKeyForFile(tool, path)
+	var gen uint64
+	if hasKey {
+		c.mu.Lock()
+		gen = c.gen
+		if meta, ok := c.entries[key]; ok {
+			c.mu.Unlock()
+			return meta
+		}
+		c.mu.Unlock()
+	}
+	meta, ok := probe()
+	if ok && meta.count > 0 && hasKey {
+		c.mu.Lock()
+		if c.gen == gen {
+			c.putLocked(key, meta)
+		}
+		c.mu.Unlock()
+	}
+	return meta
+}
+
+func (c *pdfCLIMetaCache) reset() {
+	c.mu.Lock()
+	c.gen++
+	clear(c.entries)
+	c.order = c.order[:0]
+	c.mu.Unlock()
+}
 
 func parsePDFInfoOutput(raw string) (count int, width, height float32) {
 	if m := pdfInfoPagesRe.FindStringSubmatch(raw); len(m) == 2 {

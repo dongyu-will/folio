@@ -471,3 +471,151 @@ func TestAddExcerptNotePersistsClipAndGCCleansUp(t *testing.T) {
 		t.Fatalf("expected orphaned excerpt clip %s to be GC'd, stat err=%v", mediaPath, err)
 	}
 }
+
+func TestExportMarkdownZIPAllowsConcurrentSaveDocumentPage(t *testing.T) {
+	store, book, _, docID := seedStoreForBackupTest(t, t.TempDir())
+	w := &blockingZipWriter{
+		pauseAt: 1,
+		paused:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	type exportRes struct {
+		missing int
+		err     error
+	}
+	exportCh := make(chan exportRes, 1)
+	go func() {
+		missing, err := store.ExportMarkdownZIPWithStats(book.ID, w)
+		exportCh <- exportRes{missing: missing, err: err}
+	}()
+
+	select {
+	case <-w.paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ExportMarkdownZIPWithStats to pause mid-stream")
+	}
+
+	saveDone := make(chan error, 1)
+	go func() {
+		saveDone <- store.SaveDocumentPage(book.ID, docID, 9)
+	}()
+
+	select {
+	case err := <-saveDone:
+		if err != nil {
+			close(w.release)
+			<-exportCh
+			t.Fatalf("concurrent SaveDocumentPage failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(w.release)
+		<-exportCh
+		t.Fatal("SaveDocumentPage blocked on paused ExportMarkdownZIPWithStats")
+	}
+
+	close(w.release)
+	res := <-exportCh
+	if res.err != nil {
+		t.Fatalf("ExportMarkdownZIPWithStats failed: %v", res.err)
+	}
+	if res.missing != 0 {
+		t.Fatalf("expected missing=0, got %d", res.missing)
+	}
+	data := w.Bytes()
+	if _, err := zip.NewReader(bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatalf("invalid Markdown ZIP: %v", err)
+	}
+}
+
+func TestExportMarkdownZIPSurvivesConcurrentDeleteBookAndReleasesPins(t *testing.T) {
+	store, book, mediaFile, _ := seedStoreForBackupTest(t, t.TempDir())
+	w := &blockingZipWriter{
+		pauseAt: 1,
+		paused:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	type exportRes struct {
+		missing int
+		err     error
+	}
+	exportCh := make(chan exportRes, 1)
+	go func() {
+		missing, err := store.ExportMarkdownZIPWithStats(book.ID, w)
+		exportCh <- exportRes{missing: missing, err: err}
+	}()
+
+	select {
+	case <-w.paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ExportMarkdownZIPWithStats to pause mid-stream")
+	}
+
+	if !store.isInFlightMedia(mediaFile) {
+		close(w.release)
+		<-exportCh
+		t.Fatalf("expected media %s to be pinned during ExportMarkdownZIPWithStats", mediaFile)
+	}
+
+	if _, err := store.DeleteBook(book.ID); err != nil {
+		close(w.release)
+		<-exportCh
+		t.Fatalf("concurrent DeleteBook failed: %v", err)
+	}
+	if _, err := os.Stat(store.MediaPath(mediaFile)); err != nil {
+		close(w.release)
+		<-exportCh
+		t.Fatalf("pinned media %s was deleted by concurrent DeleteBook: %v", mediaFile, err)
+	}
+
+	close(w.release)
+	res := <-exportCh
+	if res.err != nil {
+		t.Fatalf("ExportMarkdownZIPWithStats failed: %v", res.err)
+	}
+	if res.missing != 0 {
+		t.Fatalf("expected missing=0, got %d", res.missing)
+	}
+	if store.isInFlightMedia(mediaFile) {
+		t.Fatalf("media pin %s leaked after ExportMarkdownZIPWithStats", mediaFile)
+	}
+
+	data := w.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("invalid Markdown ZIP: %v", err)
+	}
+	wantImg := SanitizeName(book.Title) + "/images/" + mediaFile
+	foundImg := false
+	for _, f := range zr.File {
+		if f.Name == wantImg {
+			foundImg = true
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, readErr := io.ReadAll(rc)
+			_ = rc.Close()
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(body) != "png-payload" {
+				t.Fatalf("unexpected image payload: %q", body)
+			}
+		}
+	}
+	if !foundImg {
+		t.Fatalf("expected %s in exported Markdown ZIP", wantImg)
+	}
+
+	// Writer error must also release media pins.
+	s2, b2, m2, _ := seedStoreForBackupTest(t, t.TempDir())
+	errW := &blockingZipWriter{failAfter: 16}
+	if _, err := s2.ExportMarkdownZIPWithStats(b2.ID, errW); err == nil {
+		t.Fatal("expected writer error")
+	}
+	if s2.isInFlightMedia(m2) {
+		t.Fatalf("media pin %s leaked on writer error", m2)
+	}
+}

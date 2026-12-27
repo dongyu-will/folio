@@ -13,6 +13,7 @@ import (
 )
 
 func closePDFRendererCachePlatform() {
+	windowsWinRTDisabled.Store(false)
 	if runtime.GOOS == "android" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = mygo.Native(androidopen.PluginID).Call(ctx, "closePDFCache", nil, nil)

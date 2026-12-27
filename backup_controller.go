@@ -14,14 +14,22 @@ import (
 )
 
 func (a *workspace) exportBackup() {
-	if a.busy || a.store == nil {
+	if a.busy || a.store == nil || !a.hasUI() {
 		return
 	}
+	a.flushPendingSplitSave()
+	a.flushPendingPDFPageSave()
 	fileName := "folio-backup-" + time.Now().Format("20060102-1504") + ".zip"
+	saveCopyFn := a.saveBackupDialogFn
+	if saveCopyFn == nil {
+		saveCopyFn = mygo.Dialog.SaveCopy
+	}
 	a.setWorkProgress(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	a.showProgress("正在打包整库备份…")
 	a.work(func() func() {
-		a.drawingWrites.wait()
+		if err := a.flushBackgroundWrites(); err != nil {
+			return func() { a.showError(err) }
+		}
 		if err := notebook.CheckAvailableSpace(os.TempDir(), a.store.StorageBytes()); err != nil {
 			return func() { a.showError(err) }
 		}
@@ -39,7 +47,7 @@ func (a *workspace) exportBackup() {
 			a.clearWorkProgress()
 			a.clearPendingMessage()
 		})
-		saved, err := mygo.Dialog.SaveCopy(tmpPath, fileName)
+		saved, err := saveCopyFn(tmpPath, fileName)
 		return func() {
 			if err != nil {
 				a.showError(err)
@@ -63,12 +71,16 @@ func (a *workspace) restoreBackup() {
 	}
 	win := a.window()
 	localCount := len(a.books)
+	openFn := a.openBackupDialogFn
+	if openFn == nil {
+		openFn = mygo.Dialog.Open
+	}
 	a.work(func() func() {
 		var filters []mygo.FileFilter
 		if runtime.GOOS != "android" {
 			filters = []mygo.FileFilter{{Name: "Folio 备份压缩包", Extensions: []string{"zip"}}}
 		}
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		paths, err := openFn(mygo.OpenDialogOptions{
 			Parent:  win,
 			Title:   "选择整库备份压缩包",
 			Filters: filters,
@@ -134,7 +146,11 @@ func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *
 		msgOpts.Type = mygo.MessageInfo
 		msgOpts.Detail = fmt.Sprintf("将从「%s」（%s）恢复笔记库与设置。", baseName, metaDesc)
 	}
-	res, msgErr := mygo.Dialog.Message(msgOpts)
+	messageFn := a.messageBackupDialogFn
+	if messageFn == nil {
+		messageFn = mygo.Dialog.Message
+	}
+	res, msgErr := messageFn(msgOpts)
 	if msgErr != nil {
 		return func() { a.showError(msgErr) }
 	}
@@ -164,7 +180,7 @@ func (a *workspace) confirmAndRestoreBackup(chosen string, localCount int, win *
 	} else {
 		var partialRollback *notebook.PartialRollbackError
 		if errors.As(err, &partialRollback) {
-			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+			_, _ = messageFn(mygo.MessageOptions{
 				Parent:  win,
 				Type:    mygo.MessageError,
 				Title:   "恢复备份未完成",

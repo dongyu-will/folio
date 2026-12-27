@@ -368,15 +368,21 @@ func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
 	var dropped []queuedImport
 	a.importMu.Lock()
 	a.importCancel = nil
-	wasCanceled := a.importCanceled || errors.Is(err, context.Canceled)
+	importCanceled := errors.Is(err, context.Canceled)
+	cancelRequested := a.importCanceled || importCanceled
 	batchActive := a.importBatchActive
 	moreQueued := len(a.importPaths) > 0
-	if wasCanceled {
+	if cancelRequested {
 		dropped = a.importPaths
 		a.importPaths = nil
 		a.importBatchActive = false
 		a.importBatchTotal = 0
+		a.importBatchDone = 0
+		a.importBatchFailed = 0
+		a.importBatchBooks = 0
+		a.importBatchFirstErr = nil
 		a.importCanceled = false
+		batchActive = false
 	} else if batchActive {
 		if err != nil {
 			a.importBatchFailed++
@@ -404,7 +410,7 @@ func (a *workspace) importPathWithOptions(path string, canMove bool) func() {
 	cleanupQueuedImports(dropped)
 
 	return func() {
-		if wasCanceled {
+		if importCanceled {
 			if previewed {
 				a.restoreImportPreviewSnapshot(before)
 			}

@@ -11,6 +11,7 @@ type appMenuRefs struct {
 	menu           *mygo.Menu
 	checkUpdate    *mygo.MenuItem
 	prefs          *mygo.MenuItem
+	newNote        *mygo.MenuItem
 	importItem     *mygo.MenuItem
 	exportMD       *mygo.MenuItem
 	exportBackup   *mygo.MenuItem
@@ -24,17 +25,18 @@ type appMenuRefs struct {
 }
 
 type appMenuState struct {
-	busy           bool
-	editing        bool
-	previewOpen    bool
-	hasBook        bool
-	canExportMD    bool
-	hasStore       bool
-	hasDocs        bool
-	sidebarVisible bool
-	reciteMode     bool
-	updateBusy     bool
-	mode           workspaceMode
+	busy            bool
+	editing         bool
+	previewOpen     bool
+	preferencesOpen bool
+	hasBook         bool
+	canExportMD     bool
+	hasStore        bool
+	hasDocs         bool
+	sidebarVisible  bool
+	reciteMode      bool
+	updateBusy      bool
+	mode            workspaceMode
 }
 
 func (a *workspace) buildMacAppMenu() *appMenuRefs {
@@ -69,6 +71,18 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		Click: runUI(func() {
 			if !a.editing() && a.preview == "" && a.figraPreview == "" {
 				a.openPreferences()
+			} else {
+				a.forceSyncAppMenu()
+			}
+		}),
+	}
+	refs.newNote = &mygo.MenuItem{
+		Label:   "新建笔记",
+		ToolTip: "在当前笔记本或分组中新建一条笔记",
+		Icon:    miChild,
+		Click: runUI(func() {
+			if !a.editing() && !a.busy && a.bookID != "" && !a.preferencesOpen && a.preview == "" && a.figraPreview == "" {
+				a.startAddNote()
 			} else {
 				a.forceSyncAppMenu()
 			}
@@ -235,6 +249,8 @@ func (a *workspace) buildMacAppMenu() *appMenuRefs {
 		{
 			Label: "文件",
 			Submenu: []*mygo.MenuItem{
+				refs.newNote,
+				mygo.Separator(),
 				refs.importItem,
 				mygo.Separator(),
 				refs.exportMD,
@@ -275,17 +291,18 @@ func (a *workspace) currentAppMenuState() appMenuState {
 
 	hasBook := a.bookID != ""
 	return appMenuState{
-		busy:           a.busy,
-		editing:        a.editing(),
-		previewOpen:    a.preview != "" || a.figraPreview != "",
-		hasBook:        hasBook,
-		canExportMD:    hasBook && len(a.tree.book.Notes) > 0,
-		hasStore:       a.store != nil,
-		hasDocs:        hasBook && a.pdf.document != "",
-		sidebarVisible: hasBook && !a.settings.SidebarCollapsed && !a.sidebarHiddenForSplit,
-		reciteMode:     hasBook && a.reciteMode,
-		updateBusy:     updateBusy,
-		mode:           a.mode,
+		busy:            a.busy,
+		editing:         a.editing(),
+		previewOpen:     a.preview != "" || a.figraPreview != "",
+		preferencesOpen: a.preferencesOpen,
+		hasBook:         hasBook,
+		canExportMD:     hasBook && len(a.tree.book.Notes) > 0,
+		hasStore:        a.store != nil,
+		hasDocs:         hasBook && a.pdf.document != "",
+		sidebarVisible:  hasBook && !a.settings.SidebarCollapsed && !a.sidebarHiddenForSplit,
+		reciteMode:      hasBook && a.reciteMode,
+		updateBusy:      updateBusy,
+		mode:            a.mode,
 	}
 }
 
@@ -313,6 +330,7 @@ func (a *workspace) syncAppMenuInternal(force bool) {
 	refs.checkUpdate.SetEnabled(!next.editing && !next.previewOpen && !next.updateBusy)
 	refs.prefs.SetEnabled(!next.editing && !next.previewOpen)
 	refs.commandPalette.SetEnabled(!next.editing)
+	refs.newNote.SetEnabled(idle && next.hasBook && !next.previewOpen && !next.preferencesOpen)
 	refs.importItem.SetEnabled(idle && next.hasStore)
 	refs.exportMD.SetEnabled(idle && next.canExportMD)
 	refs.exportBackup.SetEnabled(idle && next.hasStore)

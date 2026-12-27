@@ -65,6 +65,7 @@ type workspace struct {
 	activeTrail                    []string
 	page                           screen
 	editMode                       editorMode
+	editReturnPage                 screen
 	draftTitle, draftBody          string
 	origTitle, origBody            string
 	draftColorSet, origColorSet    bool
@@ -123,12 +124,16 @@ type workspace struct {
 	cachedFilterSig  string
 	cachedQueryReady bool
 	cachedHits       []string
+	cachedHitSet     map[string]bool
+	cachedSearchGen  uint64
 
 	readerScroll           *ui.ScrollState
 	outlineScroll          *ui.ScrollState
 	settingsScroll         *ui.ScrollState
 	settingsStorageReq     int
 	settingsStorageHandled int
+	settingsBookReq        int
+	settingsBookHandled    int
 	settingsUpdateReq      int
 	settingsUpdateHandled  int
 
@@ -178,28 +183,31 @@ type workspace struct {
 
 	busy bool
 
-	importMu            sync.Mutex
-	postUI              func(func())
-	downloadsPending    bool
-	downloadsPolling    bool
-	importPaths         []queuedImport
-	importingPath       string
-	importCancel        context.CancelFunc
-	importCanceled      bool
-	importBatchActive   bool
-	importBatchTotal    int
-	importBatchDone     int
-	importBatchFailed   int
-	importBatchBooks    int
-	importBatchFirstErr error
-	takeDownloadFn      func(context.Context) (*pendingAndroidDownload, error)
-	importFileFn        func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
-	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
-	writeClipboardFn    func(string)
-	onSearchSubtitle    func(id string)
-	onParentCandidates  func(noteID string)
-	renderPDFFn         func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
-	searchPDFFn         func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
+	importMu              sync.Mutex
+	postUI                func(func())
+	downloadsPending      bool
+	downloadsPolling      bool
+	importPaths           []queuedImport
+	importingPath         string
+	importCancel          context.CancelFunc
+	importCanceled        bool
+	importBatchActive     bool
+	importBatchTotal      int
+	importBatchDone       int
+	importBatchFailed     int
+	importBatchBooks      int
+	importBatchFirstErr   error
+	takeDownloadFn        func(context.Context) (*pendingAndroidDownload, error)
+	importFileFn          func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
+	openImportDialogFn    func(mygo.OpenDialogOptions) ([]string, error)
+	saveBackupDialogFn    func(string, string) (string, error)
+	openBackupDialogFn    func(mygo.OpenDialogOptions) ([]string, error)
+	messageBackupDialogFn func(mygo.MessageOptions) (mygo.MessageResult, error)
+	writeClipboardFn      func(string)
+	onSearchSubtitle      func(id string)
+	onParentCandidates    func(noteID string)
+	renderPDFFn           func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
+	searchPDFFn           func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
 
 	updateMu                    sync.Mutex
 	update                      updateUIState
@@ -714,10 +722,24 @@ func (a *workspace) invalidateSearch() {
 	a.cachedQueryReady = false
 	a.cachedFilterSig = ""
 	a.cachedHits = nil
+	a.cachedHitSet = nil
+	a.cachedSearchGen++
 }
 
 func (a *workspace) hasActiveFilter() bool {
 	return a.filterColorSet || a.filterTag != "" || a.filterHasImage || a.filterHasPage
+}
+
+func (a *workspace) hasActiveLookup() bool {
+	return strings.TrimSpace(a.query) != "" || a.hasActiveFilter()
+}
+
+func (a *workspace) clearLookup() {
+	a.query = ""
+	if a.sigQuery != nil {
+		a.sigQuery.Set("")
+	}
+	a.clearFilters()
 }
 
 func (a *workspace) activeFilterCount() int {
@@ -839,8 +861,78 @@ func (a *workspace) searchNotesFor(query string) []string {
 	a.cachedQuery = query
 	a.cachedFilterSig = sig
 	a.cachedHits = ids
+	a.cachedHitSet = nil
+	a.cachedSearchGen++
 	a.cachedQueryReady = true
 	return ids
+}
+
+func (a *workspace) searchMatchSet() (active bool, hits []string, hitSet map[string]bool, gen uint64) {
+	if !a.hasActiveLookup() {
+		return false, nil, nil, a.cachedSearchGen
+	}
+	hits = a.searchNotes()
+	if a.cachedHitSet == nil {
+		a.cachedHitSet = make(map[string]bool, len(hits))
+		for _, id := range hits {
+			a.cachedHitSet[id] = true
+		}
+	}
+	return true, hits, a.cachedHitSet, a.cachedSearchGen
+}
+
+func (a *workspace) isLookupMatch(id string) bool {
+	active, _, hitSet, _ := a.searchMatchSet()
+	return active && hitSet[id]
+}
+
+func (a *workspace) focusMatchNote(id string) {
+	if a.editing() {
+		return
+	}
+	if _, ok := a.tree.notes[id]; !ok {
+		return
+	}
+	a.cardMenuOpen = false
+	trail := a.tree.trail(id)
+	a.ensureExpanded(trail)
+	for i := 0; i < len(trail)-1; i++ {
+		a.setExpanded(trail[i], true)
+	}
+	if a.scope != "" && !slices.Contains(trail, a.scope) {
+		a.scope = ""
+	}
+	a.setNoteAt(id, trail, false)
+	a.focusSelected = true
+	a.outlineFocusID = id
+	a.outlineFocusRev++
+	a.notify()
+	a.notifyCanvas()
+}
+
+func (a *workspace) stepLookupMatch(delta int) {
+	if a.editing() {
+		return
+	}
+	active, hits, _, _ := a.searchMatchSet()
+	if !active || len(hits) == 0 {
+		return
+	}
+	idx := slices.Index(hits, a.selected)
+	var next int
+	if idx < 0 {
+		if delta < 0 {
+			next = len(hits) - 1
+		} else {
+			next = 0
+		}
+	} else {
+		next = (idx + delta) % len(hits)
+		if next < 0 {
+			next += len(hits)
+		}
+	}
+	a.focusMatchNote(hits[next])
 }
 
 func (a *workspace) queryTerms() []string {
@@ -1934,7 +2026,8 @@ func (a *workspace) clearPendingSaves() {
 	a.splitSaveMu.Unlock()
 }
 
-func (a *workspace) flushPendingWrites() error {
+// flushBackgroundWrites flushes background-safe pending writes without touching UI state or MyGo signals.
+func (a *workspace) flushBackgroundWrites() error {
 	if a.restoreInFlight.Load() {
 		return nil
 	}
@@ -1942,8 +2035,6 @@ func (a *workspace) flushPendingWrites() error {
 		release := mygo.Power.KeepRunning("正在保存手写与阅读进度")
 		defer release()
 	}
-	a.flushPendingPDFPageSave()
-	a.flushPendingSplitSave()
 	if a.store == nil {
 		return nil
 	}
@@ -1952,6 +2043,15 @@ func (a *workspace) flushPendingWrites() error {
 		return err
 	}
 	return nil
+}
+
+func (a *workspace) flushPendingWrites() error {
+	if a.restoreInFlight.Load() {
+		return nil
+	}
+	a.flushPendingPDFPageSave()
+	a.flushPendingSplitSave()
+	return a.flushBackgroundWrites()
 }
 
 func (a *workspace) handleExit(force bool, intent exitIntent) bool {
@@ -1969,6 +2069,7 @@ func (a *workspace) handleExit(force bool, intent exitIntent) bool {
 			return true
 		}
 		a.editMode = editNone
+		a.editReturnPage = browse
 		a.draftTagQuery = ""
 		a.discardPrompt = false
 		a.pendingExit = exitNone
@@ -1998,7 +2099,10 @@ func (a *workspace) continueEditing() {
 func (a *workspace) confirmDiscardEdit() {
 	intent := a.pendingExit
 	closeDetail := a.pendingCloseDetail
+	wasNew := a.editMode == editNewChild
+	returnPage := a.editReturnPage
 	a.editMode = editNone
+	a.editReturnPage = browse
 	a.draftTagQuery = ""
 	a.discardPrompt = false
 	a.pendingExit = exitNone
@@ -2023,8 +2127,10 @@ func (a *workspace) confirmDiscardEdit() {
 		}
 		return
 	}
-	if closeDetail {
+	if closeDetail || a.selected == "" {
 		a.page = browse
+	} else if wasNew && returnPage != detail {
+		a.page = returnPage
 	}
 	a.flushImports()
 	a.notify()
