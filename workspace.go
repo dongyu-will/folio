@@ -95,6 +95,10 @@ type workspace struct {
 	mediaDimsRev                   uint64
 	layoutCache                    mindmapLayoutCache
 	minimapBuilds                  uint64
+	cardActionBarMounts            uint64
+	lassoMenuMounts                uint64
+	graphMounts                    uint64
+	outlineViewMounts              uint64
 	measureCache                   map[cardMeasureKey]cardMeasure
 	measureCacheByRef              map[string][]cardMeasureKey
 	measureCacheTreeID             uint64
