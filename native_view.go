@@ -433,12 +433,6 @@ func (a *workspace) view() {
 									a.noteModal(p, paneW, paneH)
 								})
 							})
-							ui.Box().Key("settings-modal-host").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.ZIndex(20), s.Align(s.Center), s.Justify(s.Center)).
-								IgnoreInput(func() bool { a.trackUI(); return !a.preferencesOpen }).Children(func() {
-								ui.Show(func() bool { a.trackUI(); return a.preferencesOpen }, func() {
-									a.settingsCard(p, paneW, paneH)
-								})
-							})
 						})
 					})
 				})
@@ -648,23 +642,35 @@ func (a *workspace) view() {
 			})
 		})
 
-		wideEmptyPrefs := ui.NewMemo(func() bool {
+		wideSettingsOpen := ui.NewMemo(func() bool {
 			a.trackUI()
 			_, _, _, _, wide, _ := getMetrics()
-			return a.preferencesOpen && wide && a.bookID == ""
+			return wide && a.preferencesOpen
 		})
-		ui.Show(wideEmptyPrefs, func() {
-			ui.Box().Key("settings-modal-host").Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.ZIndex(20), s.Align(s.Center), s.Justify(s.Center)).
-				Children(func() {
-					ui.Dynamic(func() {
-						dk := dimsKey.Get()
-						p := light
-						if dk.dark {
-							p = dark
-						}
-						a.settingsCard(p, dk.width, dk.height)
+		ui.Show(wideSettingsOpen, func() {
+			closeSettings := func() {
+				a.preferencesOpen = false
+				a.notify()
+			}
+			ui.Overlay(func() {
+				trackOverlayMount()
+				ui.Box().Key("settings-modal-host").Style(s.Dynamic(func() s.Attr {
+					in := safe.Get()
+					return s.Of(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Padding(in.Top, in.Right, in.Bottom, in.Left))
+				})).Modal().
+					OverlayShortcut(0, ui.KeyEscape, closeSettings).
+					OverlayShortcut(0, ui.KeyBack, closeSettings).
+					Children(func() {
+						ui.Dynamic(func() {
+							dk := dimsKey.Get()
+							p := light
+							if dk.dark {
+								p = dark
+							}
+							a.settingsCard(p, dk.width, dk.height)
+						})
 					})
-				})
+			})
 		})
 
 		previewOpenMemo := ui.NewMemo(func() bool {
