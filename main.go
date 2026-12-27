@@ -72,6 +72,17 @@ func enqueueManualImportArgs(app *workspace, args []string, workingDir string) {
 	}
 }
 
+func runStartupTempCleanup(app *workspace, maxAge time.Duration) {
+	if app == nil || app.store == nil {
+		return
+	}
+	app.store.CleanupStaleTempFiles(maxAge)
+	if runtime.GOOS == "android" {
+		cleanupStaleAndroidPicked(androidCacheDirs(), maxAge)
+	}
+	app.refreshStorageBytes()
+}
+
 func main() {
 	mygo.App.SetName("Folio")
 	if !isMobilePlatform() && !mygo.App.RequestSingleInstanceLock() {
@@ -105,16 +116,11 @@ func main() {
 			}
 		}
 	}
+	app := &workspace{store: store}
 	if os.Getenv("MYGO_GENERATE") == "" {
 		mathfmt.Warmup()
-		go func() {
-			store.CleanupStaleTempFiles(time.Hour)
-			if runtime.GOOS == "android" {
-				cleanupStaleAndroidPicked(androidCacheDirs(), time.Hour)
-			}
-		}()
+		go runStartupTempCleanup(app, time.Hour)
 	}
-	app := &workspace{store: store}
 	wd, _ := os.Getwd()
 	enqueueManualImportArgs(app, os.Args[1:], wd)
 
