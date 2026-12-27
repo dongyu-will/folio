@@ -1289,9 +1289,7 @@ func (a *workspace) pdfPane(p palette, widthFn, heightFn func() float32) {
 								ui.Text(msg).Style(s.TextColor(p.danger), s.FontSize(13), s.LineHeight(1.5), s.Align(s.Center), s.Justify(s.Center))
 								pillButton(p, "重新加载", icUpdateRefresh, true, false, func() {
 									delete(a.pdf.cache, ref)
-									if a.pdf.foreground != nil && *a.pdf.foreground == ref {
-										a.pdf.foreground = nil
-									}
+									a.cancelPDFForeground()
 									_ = a.loadPDFPage(ref, pdfVisible, p.dark && a.settings.PDFNight, renderSide)
 									a.notifyPDF()
 								})
