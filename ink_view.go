@@ -37,20 +37,40 @@ type inkGesture struct {
 	regularized []inkPoint
 }
 
-type inkFrame struct {
-	key           string
-	revision      uint64
-	ox, oy, scale float32
-	dpi           float32
-	width, height int
-	dark          bool
+type inkLayerFrame struct {
+	key        string
+	rev        uint64
+	resetRev   uint64
+	drawnIndex int
+	ix, iy     int
+	scale, dpi float32
+	width      int
+	height     int
+	dark       bool
+}
+
+type inkPaintStats struct {
+	markerStrokes     int
+	penStrokes        int
+	liveMarkerStrokes int
+	markerFull        int
+	markerAppend      int
+	markerScroll      int
+	penFull           int
+	penAppend         int
+	penScroll         int
 }
 
 type inkLayers struct {
-	markers, pens *ui.Canvas
-	frame         inkFrame
+	markers       *ui.Canvas
+	markerScratch *ui.Canvas
+	liveMarkers   *ui.Canvas
+	pens          *ui.Canvas
+	penScratch    *ui.Canvas
+	markerFrame   inkLayerFrame
+	penFrame      inkLayerFrame
 	bounds        strokeBoundsCache
-	hadLiveMarker bool
+	stats         inkPaintStats
 }
 
 type drawingState struct {
@@ -709,65 +729,189 @@ func (d *drawingState) drawInk(paint *ui.Painter, rect ui.Rect, p palette, key s
 	}
 }
 
+func ensureCanvasSize(cv **ui.Canvas, w, h int) {
+	if *cv == nil {
+		*cv = ui.NewCanvas(w, h)
+		return
+	}
+	if cw, ch := (*cv).Size(); cw != w || ch != h {
+		*cv = ui.NewCanvas(w, h)
+	}
+}
+
 func paintStrokes(paint *ui.Painter, rect ui.Rect, p palette, strokes []inkStroke, active inkStroke, liveMarker bool, key string, ox, oy, scale float32, layers *inkLayers) {
 	if rect.W <= 0 || rect.H <= 0 {
 		return
 	}
 	dpi := min(paint.Scale(), 2, 3000/max(rect.W, rect.H))
 	x, y := (ox-rect.X)*dpi, (oy-rect.Y)*dpi
-	frame := inkFrame{key: key, revision: layers.bounds.revision, ox: x, oy: y, scale: scale * dpi, dpi: dpi, dark: p.dark,
-		width: int(math.Ceil(float64(rect.W * dpi))), height: int(math.Ceil(float64(rect.H * dpi)))}
-	updated := frame != layers.frame
-	hasMarker, hasPen := liveMarker, false
-	if updated {
-		for _, stroke := range strokes {
-			hasMarker = hasMarker || stroke.Marker
-			hasPen = hasPen || !stroke.Marker
+	ix, iy := int(math.Floor(float64(x))), int(math.Floor(float64(y)))
+	fx, fy := x-float32(ix), y-float32(iy)
+	visW, visH := rect.W*dpi, rect.H*dpi
+	canvasW := int(math.Ceil(float64(visW))) + 2
+	canvasH := int(math.Ceil(float64(visH))) + 2
+	drawX, drawY := float32(ix)+1, float32(iy)+1
+	scaled := scale * dpi
+	canvasRect := ui.Rect{W: float32(canvasW), H: float32(canvasH)}
+	src := ui.Rect{X: 1 - fx, Y: 1 - fy, W: visW, H: visH}
+
+	updateCommittedLayer := func(layer, scratch **ui.Canvas, prev *inkLayerFrame, marker bool, rev, resetRev uint64, count int) {
+		if count == 0 {
+			*layer = nil
+			*scratch = nil
+			*prev = inkLayerFrame{}
+			return
 		}
-		if !hasMarker {
-			layers.markers = nil
+		target := inkLayerFrame{
+			key:        key,
+			rev:        rev,
+			resetRev:   resetRev,
+			drawnIndex: len(strokes),
+			ix:         ix,
+			iy:         iy,
+			scale:      scaled,
+			dpi:        dpi,
+			width:      canvasW,
+			height:     canvasH,
+			dark:       p.dark,
 		}
-		if !hasPen {
-			layers.pens = nil
+		sameView := *layer != nil &&
+			prev.key == target.key &&
+			prev.scale == target.scale &&
+			prev.dpi == target.dpi &&
+			prev.dark == target.dark
+
+		if sameView && prev.rev == target.rev && prev.ix == target.ix && prev.iy == target.iy &&
+			prev.width == target.width && prev.height == target.height {
+			return
 		}
-	} else {
-		hasMarker, hasPen = liveMarker || layers.markers != nil, layers.pens != nil
-	}
-	drawLayer := func(layer **ui.Canvas, marker, live bool) {
-		repaint := updated || live
-		if *layer == nil {
-			*layer = ui.NewCanvas(frame.width, frame.height)
-			repaint = true
-		} else if w, h := (*layer).Size(); w != frame.width || h != frame.height {
-			*layer = ui.NewCanvas(frame.width, frame.height)
-			repaint = true
+
+		addStrokeStat := func(n int) {
+			if marker {
+				layers.stats.markerStrokes += n
+			} else {
+				layers.stats.penStrokes += n
+			}
 		}
-		if repaint {
-			(*layer).Draw(paint, func(cp *ui.Painter) {
-				for i, stroke := range strokes {
-					if stroke.Marker == marker {
-						paintBoundedStroke(cp, stroke, layers.bounds.boxes[i], x, y, frame.scale, strokeColor(stroke, p))
+
+		if sameView && prev.resetRev == target.resetRev && prev.drawnIndex <= len(strokes) &&
+			prev.ix == target.ix && prev.iy == target.iy &&
+			prev.width == target.width && prev.height == target.height {
+			ensureCanvasSize(scratch, canvasW, canvasH)
+			prevCanvas := *layer
+			startIdx := prev.drawnIndex
+			painted := 0
+			(*scratch).Draw(paint, func(cp *ui.Painter) {
+				cp.ImageRegion(prevCanvas.Bitmap(), ui.Rect{}, canvasRect)
+				for i := startIdx; i < len(strokes); i++ {
+					stroke := strokes[i]
+					if stroke.Marker == marker && strokeOverlapsRect(stroke, layers.bounds.boxes[i], drawX, drawY, scaled, canvasRect) {
+						paintBoundedStroke(cp, stroke, layers.bounds.boxes[i], drawX, drawY, scaled, strokeColor(stroke, p))
+						painted++
 					}
 				}
-				if marker && liveMarker {
-					paintStroke(cp, active, x, y, frame.scale, strokeColor(active, p))
-				}
 			})
+			*layer, *scratch = *scratch, *layer
+			*prev = target
+			addStrokeStat(painted)
+			if marker {
+				layers.stats.markerAppend++
+			} else {
+				layers.stats.penAppend++
+			}
+			return
 		}
-		options := ui.ImageOptions{}
+
+		if sameView && prev.rev == target.rev {
+			shiftX, shiftY := target.ix-prev.ix, target.iy-prev.iy
+			dstX0 := max(0, shiftX)
+			dstY0 := max(0, shiftY)
+			dstX1 := min(canvasW, shiftX+prev.width)
+			dstY1 := min(canvasH, shiftY+prev.height)
+			if dstX0 < dstX1 && dstY0 < dstY1 {
+				ensureCanvasSize(scratch, canvasW, canvasH)
+				prevCanvas := *layer
+				overlapW, overlapH := float32(dstX1-dstX0), float32(dstY1-dstY0)
+				overlapSrc := ui.Rect{X: float32(dstX0 - shiftX), Y: float32(dstY0 - shiftY), W: overlapW, H: overlapH}
+				overlapDst := ui.Rect{X: float32(dstX0), Y: float32(dstY0), W: overlapW, H: overlapH}
+				strips := [4]ui.Rect{
+					{X: 0, Y: 0, W: float32(canvasW), H: float32(dstY0)},
+					{X: 0, Y: float32(dstY1), W: float32(canvasW), H: float32(canvasH - dstY1)},
+					{X: 0, Y: float32(dstY0), W: float32(dstX0), H: overlapH},
+					{X: float32(dstX1), Y: float32(dstY0), W: float32(canvasW - dstX1), H: overlapH},
+				}
+				painted := 0
+				(*scratch).Draw(paint, func(cp *ui.Painter) {
+					cp.ImageRegion(prevCanvas.Bitmap(), overlapSrc, overlapDst)
+					for _, strip := range strips {
+						if strip.W <= 0 || strip.H <= 0 {
+							continue
+						}
+						cp.Clip(strip, 0, func() {
+							for i, stroke := range strokes {
+								if stroke.Marker == marker && strokeOverlapsRect(stroke, layers.bounds.boxes[i], drawX, drawY, scaled, strip) {
+									paintBoundedStroke(cp, stroke, layers.bounds.boxes[i], drawX, drawY, scaled, strokeColor(stroke, p))
+									painted++
+								}
+							}
+						})
+					}
+				})
+				*layer, *scratch = *scratch, *layer
+				*prev = target
+				addStrokeStat(painted)
+				if marker {
+					layers.stats.markerScroll++
+				} else {
+					layers.stats.penScroll++
+				}
+				return
+			}
+		}
+
+		ensureCanvasSize(layer, canvasW, canvasH)
+		painted := 0
+		(*layer).Draw(paint, func(cp *ui.Painter) {
+			for i, stroke := range strokes {
+				if stroke.Marker == marker && strokeOverlapsRect(stroke, layers.bounds.boxes[i], drawX, drawY, scaled, canvasRect) {
+					paintBoundedStroke(cp, stroke, layers.bounds.boxes[i], drawX, drawY, scaled, strokeColor(stroke, p))
+					painted++
+				}
+			}
+		})
+		*prev = target
+		addStrokeStat(painted)
 		if marker {
-			// Composite the opaque marker layer once so overlaps keep their opacity.
-			options.Tint = p.mediaPaper.Alpha(.37)
+			layers.stats.markerFull++
+		} else {
+			layers.stats.penFull++
 		}
-		paint.ImageRegion((*layer).Bitmap(), ui.Rect{}, rect, options)
 	}
-	if hasMarker {
-		drawLayer(&layers.markers, true, liveMarker || layers.hadLiveMarker)
+
+	updateCommittedLayer(&layers.markers, &layers.markerScratch, &layers.markerFrame, true, layers.bounds.markerRev, layers.bounds.markerResetRev, layers.bounds.markerCount)
+	if liveMarker {
+		ensureCanvasSize(&layers.liveMarkers, canvasW, canvasH)
+		layers.liveMarkers.Draw(paint, func(cp *ui.Painter) {
+			if layers.markers != nil {
+				cp.ImageRegion(layers.markers.Bitmap(), ui.Rect{}, canvasRect)
+			}
+			paintStroke(cp, active, drawX, drawY, scaled, strokeColor(active, p))
+		})
+		layers.stats.liveMarkerStrokes++
+		// Composite the opaque marker layer once so overlaps keep their opacity.
+		paint.ImageRegion(layers.liveMarkers.Bitmap(), src, rect, ui.ImageOptions{Tint: p.mediaPaper.Alpha(.37)})
+	} else {
+		layers.liveMarkers = nil
+		if layers.markers != nil {
+			// Composite the opaque marker layer once so overlaps keep their opacity.
+			paint.ImageRegion(layers.markers.Bitmap(), src, rect, ui.ImageOptions{Tint: p.mediaPaper.Alpha(.37)})
+		}
 	}
-	if hasPen {
-		drawLayer(&layers.pens, false, false)
+
+	updateCommittedLayer(&layers.pens, &layers.penScratch, &layers.penFrame, false, layers.bounds.penRev, layers.bounds.penResetRev, layers.bounds.penCount)
+	if layers.pens != nil {
+		paint.ImageRegion(layers.pens.Bitmap(), src, rect)
 	}
-	layers.frame, layers.hadLiveMarker = frame, liveMarker
 }
 
 func (a *workspace) renderInkRetryPills(p palette) {
