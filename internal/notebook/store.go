@@ -1840,7 +1840,7 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 	if entries, err := os.ReadDir(drawingsDir); err == nil {
 		for _, entry := range entries {
 			name := entry.Name()
-			if entry.IsDir() && !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".journal") {
+			if entry.Type()&os.ModeSymlink == 0 && entry.IsDir() && !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".journal") {
 				dirs = append(dirs, filepath.Join(drawingsDir, name))
 			}
 		}
@@ -1852,10 +1852,19 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 			continue
 		}
 		for _, entry := range entries {
-			if entry.IsDir() {
+			if entry.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			name := entry.Name()
+			if entry.IsDir() {
+				if dir == s.dir && strings.HasPrefix(name, ".mgnote-restore-") {
+					info, err := entry.Info()
+					if err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 && !info.ModTime().After(cutoff) {
+						_ = os.RemoveAll(filepath.Join(dir, name))
+					}
+				}
+				continue
+			}
 			if !slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) }) {
 				continue
 			}
@@ -1868,7 +1877,7 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 			}
 		}
 	}
-	// Sweep legacy .marginnotes temp databases created in os.TempDir() by earlier versions.
+	// Sweep stale import/backup/export temp files created in os.TempDir().
 	if tmpDir := osTempDirFn(); tmpDir != "" {
 		if entries, err := os.ReadDir(tmpDir); err == nil {
 			for _, entry := range entries {
@@ -1876,7 +1885,10 @@ func (s *Store) CleanupStaleTempFiles(maxAge time.Duration) {
 					continue
 				}
 				name := entry.Name()
-				if !strings.HasPrefix(name, "mgnote-import-") || !strings.HasSuffix(name, ".sqlite") {
+				isStaleTmp := (strings.HasPrefix(name, "mgnote-import-") && strings.HasSuffix(name, ".sqlite")) ||
+					(strings.HasPrefix(name, "folio-backup-") && strings.HasSuffix(name, ".zip")) ||
+					(strings.HasPrefix(name, "mgnote-export-") && strings.HasSuffix(name, ".zip"))
+				if !isStaleTmp {
 					continue
 				}
 				info, err := entry.Info()

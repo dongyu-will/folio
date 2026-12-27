@@ -168,27 +168,30 @@ type workspace struct {
 
 	busy bool
 
-	importMu            sync.Mutex
-	postUI              func(func())
-	downloadsPending    bool
-	downloadsPolling    bool
-	importPaths         []queuedImport
-	importingPath       string
-	importCancel        context.CancelFunc
-	importCanceled      bool
-	importBatchActive   bool
-	importBatchTotal    int
-	importBatchDone     int
-	importBatchFailed   int
-	importBatchBooks    int
-	importBatchFirstErr error
-	takeDownloadFn      func(context.Context) (*pendingAndroidDownload, error)
-	importFileFn        func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
-	openImportDialogFn  func(mygo.OpenDialogOptions) ([]string, error)
-	writeClipboardFn    func(string)
-	onSearchSubtitle    func(id string)
-	renderPDFFn         func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
-	searchPDFFn         func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
+	importMu              sync.Mutex
+	postUI                func(func())
+	downloadsPending      bool
+	downloadsPolling      bool
+	importPaths           []queuedImport
+	importingPath         string
+	importCancel          context.CancelFunc
+	importCanceled        bool
+	importBatchActive     bool
+	importBatchTotal      int
+	importBatchDone       int
+	importBatchFailed     int
+	importBatchBooks      int
+	importBatchFirstErr   error
+	takeDownloadFn        func(context.Context) (*pendingAndroidDownload, error)
+	importFileFn          func(string, func(notebook.ImportResult)) (notebook.ImportResult, error)
+	openImportDialogFn    func(mygo.OpenDialogOptions) ([]string, error)
+	saveBackupDialogFn    func(string, string) (string, error)
+	openBackupDialogFn    func(mygo.OpenDialogOptions) ([]string, error)
+	messageBackupDialogFn func(mygo.MessageOptions) (mygo.MessageResult, error)
+	writeClipboardFn      func(string)
+	onSearchSubtitle      func(id string)
+	renderPDFFn           func(ctx context.Context, path string, page, maxSide int, background bool) (renderedPDFPage, error)
+	searchPDFFn           func(ctx context.Context, docPath, query string, maxHits int) ([]pdfSearchHit, bool, error)
 
 	updateMu                    sync.Mutex
 	update                      updateUIState
