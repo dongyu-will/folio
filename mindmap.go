@@ -651,16 +651,6 @@ func (a *workspace) branchState() (hasExpand, hasCollapsed bool) {
 	return hasExpand, hasCollapsed
 }
 
-func (a *workspace) hasExpandableBranches() bool {
-	hasExpand, _ := a.branchState()
-	return hasExpand
-}
-
-func (a *workspace) hasCollapsedBranches() bool {
-	_, hasCollapsed := a.branchState()
-	return hasCollapsed
-}
-
 func (a *workspace) toggleBranch(id string) {
 	trail := a.currentTrail()
 	a.ensureExpanded(trail)

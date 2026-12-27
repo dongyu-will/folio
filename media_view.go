@@ -839,8 +839,3 @@ func decodeMediaBitmapWithKind(path string, maxSide int) (*ui.Bitmap, mediaFailK
 	bitmap, fail, _ := decodeMediaBitmapMeta(path, maxSide)
 	return bitmap, fail
 }
-
-func decodeMediaBitmap(path string, maxSide int) *ui.Bitmap {
-	bitmap, _ := decodeMediaBitmapWithKind(path, maxSide)
-	return bitmap
-}
