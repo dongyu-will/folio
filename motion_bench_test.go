@@ -211,3 +211,90 @@ func BenchmarkSidebarSearch1000NotesSelect(b *testing.B) {
 		tt.Frame()
 	}
 }
+
+func newReciteBenchWorkspace(b *testing.B, noteCount int) *workspace {
+	b.Helper()
+	const branches = 10
+	roots := make([]string, 0, branches)
+	notes := make([]notebook.Note, 0, noteCount)
+	perBranch := max(1, noteCount/branches)
+	idx := 0
+	for br := 0; br < branches && idx < noteCount; br++ {
+		rootID := fmt.Sprintf("root-%d", br)
+		roots = append(roots, rootID)
+		idx++
+		var kids []string
+		for c := 1; c < perBranch && idx < noteCount; c++ {
+			cid := fmt.Sprintf("note-%d", idx)
+			idx++
+			kids = append(kids, cid)
+			color := idx % 8
+			page := int64((idx % 50) + 1)
+			notes = append(notes, notebook.Note{
+				ID:    cid,
+				Title: fmt.Sprintf("背诵卡片 %d", idx),
+				Body:  "第一行：用于背诵基准测试的多行正文内容\n第二行：包含公式与要点归纳\n第三行：验证单卡揭晓性能",
+				Color: &color,
+				Page:  &page,
+				MaskRects: []notebook.HighlightRect{
+					{Page: int(page), X: 0.1, Y: 0.2, W: 0.35, H: 0.08},
+				},
+			})
+		}
+		color := br % 8
+		notes = append(notes, notebook.Note{
+			ID:       rootID,
+			Title:    fmt.Sprintf("背诵主题 %d", br),
+			Body:     "主题分支摘要\n包含多行复习提示",
+			Color:    &color,
+			Children: kids,
+		})
+	}
+	book := notebook.Book{
+		ID:        "bench/recite-book",
+		Title:     "背诵性能基准笔记本",
+		Documents: []notebook.Document{{ID: "doc-1", Title: "示例教材.pdf"}},
+		Roots:     roots,
+		Notes:     notes,
+	}
+	app := &workspace{store: notebook.NewStore(b.TempDir())}
+	app.setLibrary(notebook.Library{Books: []notebook.Book{book}}, book.ID)
+	app.reciteMode = true
+	return app
+}
+
+func BenchmarkReciteProgressReveal1000Notes(b *testing.B) {
+	app := newReciteBenchWorkspace(b, 1000)
+	app.mode = splitMode
+	app.pdf.document = "doc-1"
+	targetID := app.tree.order[1]
+	// Warm up cache and revealedNotes map bucket so toggling measures steady-state reveal cost.
+	app.setNoteRevealed(targetID, true)
+	app.setNoteRevealed(targetID, false)
+	_, _ = app.reciteProgress()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		app.setNoteRevealed(targetID, i%2 == 0)
+		_, _ = app.reciteProgress()
+	}
+}
+
+func BenchmarkOutlineReciteReveal1000Notes(b *testing.B) {
+	app := newReciteBenchWorkspace(b, 1000)
+	app.settings.GraphLayout = notebook.LayoutOutline
+	app.setAllExpanded(true)
+	tt := ui.NewTester(app.view, 1280, 800)
+	tt.Frame()
+	targetID := app.tree.order[1]
+	app.setNoteRevealed(targetID, true)
+	app.setNoteRevealed(targetID, false)
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		app.setNoteRevealed(targetID, i%2 == 0)
+		app.notify()
+		tt.Frame()
+	}
+}

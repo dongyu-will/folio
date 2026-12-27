@@ -1180,26 +1180,6 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-func boolMapSignature(m map[string]bool) uint64 {
-	if len(m) == 0 {
-		return 0
-	}
-	var h uint64 = 0x9e3779b97f4a7c15
-	var count uint64
-	for k, v := range m {
-		if v {
-			count++
-			var kh uint64 = 14695981039346656037
-			for i := 0; i < len(k); i++ {
-				kh ^= uint64(k[i])
-				kh *= 1099511628211
-			}
-			h ^= kh
-		}
-	}
-	return h ^ (count * 0xbf58476d1ce4e5b9)
-}
-
 func (a *workspace) invalidateMeasureCacheForRef(ref string) {
 	if ref == "" || len(a.measureCacheByRef) == 0 {
 		return
